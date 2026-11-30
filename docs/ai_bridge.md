@@ -28,7 +28,8 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_new_project` | 新建空工程（默认放在 `文档\Cubase Projects\<名字>`）；默认先关掉其他工程，结果的 `closed` 列出关掉了哪些 |
 | `cubase_save_project` / `cubase_close_project` | 保存 / 关闭当前工程；有未保存改动时关闭要明确 `save=true/false` |
 | `cubase_add_track` | 加轨：audio、instrument、midi、group、fx、folder 等，可命名、可一次加多条。FX 轨加好后是空的：Cubase「添加 FX 轨」对话框预选的效果器（默认 REVerence）会被删掉，列在 `removed_dialog_effects`，之后 `cubase_load_plugin` 装进第 1 槽｜删除需 Cubase 15 |
-| `cubase_rename_track` / `cubase_duplicate_track` | 改名（中文也行）/ 复制轨道 |
+| `cubase_rename_track` / `cubase_duplicate_track` | 改名（中文也行；Cubase 15 直接写通道名参数，不用选中轨道）/ 复制轨道 |
+| `cubase_create_bus` | 从某条轨道新建并接好一条通道：`type="fx"` 新建 FX 通道并从该轨道开一路发送（可设 `level_db`、`pre_fader`）；`type="group"` 新建编组并把该轨道的输出路由进去。可命名，`plugin` 换掉 FX 通道第 1 槽的效果器（默认是「添加 FX 轨」对话框预选的，通常 REVerence）｜Cubase 15 |
 | `cubase_remove_track` | 删除轨道，需 `confirm=true` |
 | `cubase_answer_dialog` | 按按钮文字回答 Cubase 的对话框（只在意图明确时用） |
 
@@ -47,7 +48,12 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_get_plugin_params` | 插件参数名、当前值、显示文字；`query` 按名字筛选（乐器常有几千个参数） |
 | `cubase_set_plugin_param` | 按参数名或序号设置：0–1 原值、显示数值（如 -4.5 dB、800 Hz、25 %）或文字（如 Peak） |
 | `cubase_set_insert_state` | 插件开关、旁通 |
-| `cubase_direct_access` | 底层对象树访问（通道 EQ、通道条、发送等暂无专用工具的部分）｜Cubase 15 |
+| `cubase_get_channel_strip` | 一条通道的通道条：前置滤波（低切/高切的开关、频率、斜率，前级增益，反相）、通道 EQ 4 段（开关、类型、增益、频率、Q）、通道条模块（6 个槽里装了什么、开关、旁通）、发送（目标、开关、电平、推子前）和输出路由｜Cubase 15 |
+| `cubase_set_channel_filter` | 前置滤波：`low_cut`=高通（切低频，"低切/高通"），`high_cut`=低通（切高频，"高切/低通"）；`*_hz` 频率、`*_slope` 6/12/24/36/48 dB/oct。给了频率或斜率就自动打开该滤波器｜Cubase 15 |
+| `cubase_set_channel_eq` | 通道 EQ 某一段（1–4）：`gain_db`、`freq_hz`、`q`、`type`（如 Parametric II、Low Shelf II；写错会列出可选值）、`on`。改了参数自动打开该段｜Cubase 15 |
+| `cubase_set_strip_module` | 通道条里**已加载**的模块（gate/compressor/eq/tools/saturation/limiter，或 门/压缩/均衡/饱和/限制，或槽号 1–6）：开关、旁通、参数（`params={"Threshold": -20}`）｜Cubase 15 |
+| `cubase_set_send` | 已有发送（槽号 1–8 或目标名）：`level_db`（≤ -120 为 -∞，给电平会自动打开发送）、`on`、`pre_fader`｜Cubase 15 |
+| `cubase_direct_access` | 底层对象树访问（专用工具没覆盖的部分）；不要写路由参数（通道输出、发送目标的值是索引）｜Cubase 15 |
 | `cubase_get_transport` / `cubase_set_transport` | 播放/停止/循环/节拍器/速度/位置；录音需要显式确认 |
 | `cubase_search_commands` / `cubase_run_command` | 按名字执行 Cubase 快捷键命令（1592 条）；关闭、删除、保存类命令需要确认 |
 
@@ -73,11 +79,24 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
   采样率与声卡不同时默认停下来问（`sample_rate="adjust"` 或 `"keep"`），新建工程自动选"调整"。
 - 删除有内容的轨道会弹"是/否"确认，`confirm=true` 时自动选"是"。
 
+## 混音工具实测（2026-12-01，测试曲01）
+
+- 人声低切 100 Hz / 24 dB/oct、高切 12 kHz；EQ 第 2 段 -3 dB @ 400 Hz、Q 2.0，类型换成 Parametric I；发送电平 -12 dB：都按显示值一步写入，读回一致。读一条通道的通道条约 0.8 秒。
+- 斜率、EQ 类型这类选项列表用扫一遍的方式选（Cubase 的文字解析会选错，"24 dB/Oct" 会变成 "48 dB/Oct"）。开关参数忽略 "On" 这类文字，工具直接写 0/1。
+- 鼓 → 新 FX 通道"鼓混响"（REVerence，发送 -10 dB）约 8 秒；贝斯 → 新编组"低频编组"（贝斯输出已改到编组）约 5 秒。
+- 改名写通道名参数（tag 1024）约 1 秒，发送目标显示会跟着变。
+- 贝斯"压缩器开、阈值 -20 dB"：通道条压缩器无法通过 API 加载，用插槽插件 Compressor（Steinberg）代替：`cubase_load_plugin` + `cubase_set_plugin_param Threshold=-20`。
+
 ## 已知限制
+
+- **路由只读**：通道输出和发送目标在 API 里是索引值，写入无效（发送目标写 59、写"人声混响"都不变）；扫描输出参数还会把通道打到"无总线"。
+  所以扫描/二分查找会拒绝这类参数。要新的发送目标或编组用 `cubase_create_bus`；接到**已有**的 FX/编组通道只能在 MixConsole 里手动选一次，之后电平、开关、推子前都能调。
+- **通道条模块只能控制、不能加载**：Cubase 15 默认只装了 EQ 模块，其余槽显示"未加载"；`trySetSlotPlugin` 拒绝通道条槽，可选模块列表为空。手动在 MixConsole 里加载一次后就能用 `cubase_set_strip_module` 控制。
+- 通过对象树选中轨道是单选的（选一条会取消其他），`cubase_create_bus` 一次只接一条轨道。
 
 - 不会打开插件编辑器窗口（避免复古插件卡死 Cubase）。
 - MIDI 轨的插槽只能装 MIDI 插件。
-- 按文字设置离散参数、按数值二分查找时，参数会在短时间内被扫过，播放中可能听得到。
+- 按文字设置离散参数（含滤波斜率、EQ 类型）、按数值二分查找时，参数会在短时间内被扫过，播放中可能听得到。
 - 命令执行没有完成回报；会弹对话框的命令照样会弹。
 - 轨道操作每步约 2–6 秒（要等 Cubase 的对话框和回报）。
 - `MIDI Remote/Scripting Tools: Reload Scripts` 命令通过桥接触发无效；换新脚本要重启 Cubase。

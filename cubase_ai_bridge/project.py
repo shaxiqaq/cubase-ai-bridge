@@ -60,6 +60,10 @@ TRACK_COMMANDS = {
 }
 
 
+BUS_COMMANDS = {"fx": "Mixer/Add Track To Selected: FX Channel", "group": "Mixer/Add Track To Selected: Group Channel"}
+BUS_TYPES = {"fx": "fxchannel", "group": "groupchannel"}  # mixer object type of the new channel
+
+
 class ProjectError(BridgeError):
     def __init__(self, message: str, details: Any = None) -> None:
         super().__init__(message)
@@ -422,13 +426,96 @@ class ProjectOps:
         return {"ok": ok, "old_name": old, "name": st.title("sel", 0)}
 
     def rename_track(self, channel: Any, name: str) -> dict[str, Any]:
-        self.guard_single_project()
         ops = self._ops()
         ref = ops.resolve(channel)
+        if ops.direct is not None:
+            # Cubase 15: the channel's name parameter is writable -- no selection, no name editor.
+            s0 = ops.st.seq
+            from cubase_ai_bridge.mixing import ChannelStrip
+
+            if ChannelStrip(ops.direct).rename(ref, name):
+                ops.c.wait_for(lambda: ops.st.title(ref.g, ref.i) == name, 2.0)
+                ops.c.settle(["ch", "sel"], s0, first_ms=100, quiet_ms=100)
+                return {"ok": True, "old_name": ref.name, "name": name, "method": "name_parameter"}
+        self.guard_single_project()
         sel = ops.select(ref)
         if not sel["ok"]:
             raise ProjectError(f"could not select {ref.name!r}")
-        return self.rename_selected(name, ops)
+        return {**self.rename_selected(name, ops), "method": "name_editor"}
+
+    # ---------------------------------------------------------- FX / group --
+
+    def create_bus(self, channel: Any, kind: str = "fx", name: str | None = None, plugin: str | None = None,
+                   vendor: str | None = None, level_db: float | None = None, pre_fader: bool | None = None) -> dict[str, Any]:
+        """A new FX channel fed by a send of `channel`, or a group channel taking its output, through Cubase's
+        'Add Track To Selected' commands (the API cannot route sends or outputs to existing channels)."""
+        command = BUS_COMMANDS.get(kind)
+        if command is None:
+            raise ProjectError(f"type must be one of {', '.join(sorted(BUS_COMMANDS))}")
+        if kind == "group" and (level_db is not None or pre_fader is not None):
+            raise ProjectError("level_db / pre_fader set an FX send; a group channel takes the whole output instead")
+        self.guard_single_project()
+        ops = self._ops()
+        strip = ops.strip  # Cubase 15.0.20+
+        da = ops.direct
+        ref = ops.resolve(channel)
+        if name and any(t["name"] == name for t in ops.list_channels()["tracks"]):
+            raise ProjectError(f"a channel named {name!r} exists already; pick another name")
+        root = int(da.call("getBaseObjectID"))
+        known = {r["id"] for r in da.tree(root, depth=1)[1:]}
+        if not ops.select(ref)["ok"]:
+            raise ProjectError(f"could not select {ref.name!r}")
+        s0 = ops.st.seq
+        ops.run_command(command)
+        dlg = self._wait_add_dialog()
+        if dlg:
+            self.desk.press(dlg.hwnd, 0x0D)  # Enter confirms the dialog's defaults
+        want = BUS_TYPES[kind]
+
+        def fresh() -> Any:
+            return next((r for r in da.tree(root, depth=1)[1:] if r["id"] not in known and r["tname"].casefold() == want), None)
+
+        new = self.desk.wait_for(fresh, 6.0, 0.25)
+        if new is None:
+            d = self._dialog()
+            if d is not None:
+                raise self._pending(d, f"adding a {kind} channel")
+            raise ProjectError(f"Cubase did not add a {kind} channel")
+        ops.c.settle(["ch", "sel"], s0, first_ms=200, quiet_ms=150)
+        bus = new["title"]
+        result: dict[str, Any] = {"ok": True, "type": kind, "source": ref.name}
+        if name:
+            if strip.rename_obj(new["id"], name):
+                bus = name
+                ops.c.wait_for(lambda: any(ops.st.title("ch", i) == name for i in range(ops.nch)), 2.0)
+            else:
+                result["note"] = f"could not rename {bus!r} to {name!r}"
+        result["bus"] = bus
+        source = ref.name  # positions may have shifted; the name still points at the source
+        effect = None
+        if plugin:
+            loaded = ops.load_plugin(bus, plugin, slot=1, vendor=vendor, replace=True)
+            effect = loaded["plugin"] if loaded["ok"] else None
+            if not loaded["ok"]:
+                result["note"] = loaded.get("error")
+        else:
+            inserts = da.list_inserts(bus)["inserts"]
+            effect = inserts[0]["plugin"] if inserts else None
+        result["effect"] = effect
+        if kind == "fx":
+            send = next((s for s in strip.sends(source) if s["destination"] == bus), None)
+            if send is None:
+                result.update(ok=False, error=f"Cubase added {bus!r} but no send of {source!r} goes to it")
+                return result
+            if level_db is not None or pre_fader is not None:
+                changed = strip.set_send(source, send["send"], level_db=level_db, pre_fader=pre_fader)
+                send, result["changes"] = changed["after"], changed["changes"]
+            result["send"] = send
+        else:
+            output = da.call("getParameterDisplayValue", da.channel_id(ops.resolve(source)), 4102)
+            result["source_output"] = output
+            result["ok"] = output == bus
+        return result
 
     def remove_track(self, channel: Any, confirm: bool = False, _ops: Any = None) -> dict[str, Any]:
         if not confirm:

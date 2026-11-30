@@ -278,16 +278,94 @@ class FakeCubase:
 # ------------------------------------------------- fake direct access (C15) --
 
 class FParam:
-    def __init__(self, tag: int, title: str, kind: str, p: float = 0.5, options: list[str] | None = None) -> None:
+    """One direct-access parameter. Kinds and how Cubase 15 treats them:
+    gain  StudioEQ-style gain, accepts display text      pct    ignores display text (Valhalla)
+    type  option list, ignores text                      flag   insert/send switch (index-like, 开/关)
+    hz    frequency 20..20000 Hz, accepts text           db     gain -24..24 dB, accepts text
+    q     Q 0.1..12, accepts text                        onoff  On/Off switch, ignores 'On' text
+    choice option list; the text parser picks the last option (like '24 dB/Oct' -> '48 dB/Oct')
+    level send level (-inf..+6 dB, unit apart)          text   channel name (writable text)
+    index routing: the value is a bus index; writes inside 0..1 fall to index 0 ('无总线'), others are ignored
+    """
+
+    def __init__(self, tag: int, title: str, kind: str, p: float = 0.5, options: list[str] | None = None,
+                 units: str = "", show=None, rename=None) -> None:
         self.tag, self.title, self.kind, self.p, self.options = tag, title, kind, p, options or []
+        self.units, self.show, self.rename = units, show, rename
+
+    @staticmethod
+    def _hz(p: float) -> float:
+        return 20 * (1000 ** p)
 
     def display(self) -> tuple[str, str]:
-        if self.kind == "gain":                      # accepts display text, like StudioEQ
+        k = self.kind
+        if k == "gain":
             return f"{-24 + 48 * self.p:.1f} dB", ""
-        if self.kind == "pct":                       # ignores display text, like Valhalla
+        if k == "pct":
             return f"{100 * self.p:.2f} % ", ""
+        if k == "hz":
+            v = self._hz(self.p)
+            return (f"{v:.1f}Hz" if v < 1000 else f"{v:.0f}Hz"), ""
+        if k == "db":
+            return f"{-24 + 48 * self.p:.1f}dB", ""
+        if k == "q":
+            return f"{0.1 + 11.9 * self.p:.1f}", ""
+        if k == "onoff":
+            return ("On" if self.p >= 0.5 else "Off"), ""
+        if k == "flag":
+            return ("开" if self.p >= 0.5 else "关"), ""
+        if k == "level":
+            return ("-∞" if self.p <= 0 else f"{-60 + 66 * self.p:.1f}"), self.units
+        if k in ("text", "index"):
+            return self.show(), ""
         idx = min(len(self.options) - 1, int(self.p * len(self.options)))
         return self.options[idx], ""
+
+    def set_process(self, v: float) -> None:
+        if self.kind == "index":
+            if 0 <= v <= 1:
+                self.p = 0.0  # Cubase: a 0..1 write lands on 'no bus'
+            return
+        if self.kind == "text":
+            return
+        self.p = min(1.0, max(0.0, float(v)))
+
+    def set_text(self, text: str) -> bool:
+        number = protocol.parse_number(text)
+        k = self.kind
+        if k == "text":
+            self.rename(text)
+            return True
+        if k == "choice":
+            self.p = 1.0  # the parser bug: always the last option
+            return True
+        if number is None:
+            return False
+        if k in ("gain", "db") and -24 <= number <= 24:
+            self.p = (number + 24) / 48
+        elif k == "hz" and 20 <= number <= 20000:
+            self.p = math.log(number / 20, 1000)
+        elif k == "q" and 0.1 <= number <= 12:
+            self.p = (number - 0.1) / 11.9
+        elif k == "level" and -60 <= number <= 6:
+            self.p = (number + 60) / 66
+        else:
+            return False
+        return True
+
+    def convert(self, x: float):
+        k = self.kind
+        if k in ("index", "flag"):
+            return x  # index parameters: plain == process
+        if k in ("gain", "db"):
+            return (x + 24) / 48 if -24 <= x <= 24 else None
+        if k == "hz":
+            return math.log(x / 20, 1000) if 20 <= x <= 20000 else None
+        if k == "level":
+            return (x + 60) / 66 if -60 <= x <= 6 else None
+        if k in ("type", "choice"):
+            return min(1.0, x / max(1, len(self.options) - 1))
+        return min(1.0, max(0.0, x))  # pct, onoff, q: plain range 0..1 (useless for display units)
 
 
 CATALOG = [
@@ -297,6 +375,9 @@ CATALOG = [
     {"name": "ValhallaRoom", "vendor": "Valhalla DSP, LLC", "uid": "D" * 32, "sub": "Fx|Reverb", "fmt": "VST 3.6", "path": "/Reverb"},
 ]
 MIDI_CATALOG = [{"name": "Arpache 5", "vendor": "Steinberg Media Technologies", "uid": "E" * 32, "sub": "MIDI", "fmt": "VST 3.7", "path": "/"}]
+SLOPE_OPTIONS = ["6 dB/Oct", "12 dB/Oct", "24 dB/Oct", "36 dB/Oct", "48 dB/Oct"]
+EQ_TYPES = [["Low Shelf I", "Low Shelf II", "Parametric I"], ["Parametric I", "Parametric II"],
+            ["Parametric I", "Parametric II"], ["High Shelf I", "High Shelf II", "Parametric I"]]
 
 
 def plugin_params(uid: str) -> list[FParam]:
@@ -306,28 +387,102 @@ def plugin_params(uid: str) -> list[FParam]:
 
 
 class FakeDirect:
-    """The Cubase 15 object tree, parameters and plug-in manager behind the 'da*' ops."""
+    """The Cubase 15 object tree, parameters and plug-in manager behind the 'da*' ops.
+
+    Channel cid (500 + 100 * track index; Stereo Out 9000): Inserts cid+1 (slots cid+2..17); audio-like channels
+    also InputFilter cid+20, Strips cid+21 (slots cid+22..27, the EQ module cid+30 in slot 3), Sends cid+40
+    (slots cid+41..48). Strip modules cannot be loaded, routing parameters ignore writes (see FParam 'index')."""
 
     def __init__(self, cubase: "FakeCubase") -> None:
         self.cubase = cubase
         self.nodes: dict[int, dict] = {199: {"uname": "VST Mixer", "tname": "VST Mixer", "title": "VST Mixer", "children": []}}
-        self.instances: dict[int, dict] = {}     # slot id -> {uid, name, id, params, edited}
+        self.instances: dict[int, dict] = {}     # insert slot id -> {uid, name, id, params, edited}
         self.slot_kind: dict[int, str] = {}
+        self.pmap: dict[int, list[FParam]] = {}  # mixer objects with parameters (channels, filters, strips, sends)
+        self.output: dict[int, int | None] = {}  # channel -> destination channel (None = Stereo Out)
+        self.send_dest: dict[int, int | None] = {}
         self.next_obj = 5000
         for i, name in enumerate(cubase.tracks):
             kind = "MidiChannel" if name == "Drums" else "AudioChannel"
             self._channel(500 + i * 100, kind, name)
         self._channel(9000, "OutputChannel", "Stereo Out")  # tracks added later take 500 + i * 100
 
+    def _node(self, obj: int, uname: str, tname: str, title: str, parent: int, params: list[FParam] | None = None) -> None:
+        self.nodes[obj] = {"uname": uname, "tname": tname, "title": title, "children": []}
+        self.nodes[parent]["children"].append(obj)
+        if params is not None:
+            self.pmap[obj] = params
+
+    def _title(self, obj: int | None) -> str:
+        return "无总线" if obj is None else self.nodes[obj]["title"]
+
+    def _rename(self, cid: int, name: str) -> None:
+        self.nodes[cid]["title"] = name
+        i = (cid - 500) // 100
+        cb = self.cubase
+        if cid != 9000 and 0 <= i < len(cb.tracks):
+            cb.tracks[i] = name
+            cb.emit({"t": "title", "g": "ch", "i": i, "name": name})
+            if cb.selected == i:
+                cb.emit({"t": "title", "g": "sel", "i": 0, "name": name})
+
     def _channel(self, cid: int, kind: str, title: str) -> None:
-        self.nodes[cid] = {"uname": kind, "tname": kind, "title": title, "children": [cid + 1]}
-        self.nodes[199]["children"].append(cid)
+        self._node(cid, kind, kind, title, 199, [
+            FParam(1024, "名称", "text", 1.0, show=lambda: self.nodes[cid]["title"], rename=lambda n: self._rename(cid, n)),
+            FParam(4102, "输出", "index", 49.0, show=lambda: self._title(self.output.get(cid)) if self.output.get(cid) else "Stereo Out"),
+        ])
         self.nodes[cid + 1] = {"uname": "inserts" if kind == "MidiChannel" else "Inserts", "tname": "Inserts", "title": "Inserts",
                                "children": list(range(cid + 2, cid + 18))}
+        self.nodes[cid]["children"].append(cid + 1)
         for n in range(16):
             sid = cid + 2 + n
             self.nodes[sid] = {"uname": "Slot" if n == 0 else f"Slot {n + 1}", "tname": "Slot", "title": str(n + 1), "children": []}
             self.slot_kind[sid] = kind
+        if kind == "MidiChannel":
+            return
+        self._node(cid + 20, "InputFilter", "InputFilter", "InputFilter", cid, [
+            FParam(4201, "PreGain", "db", 0.5), FParam(4202, "Phase", "onoff", 0.0),
+            FParam(4203, "LC-On", "onoff", 0.0), FParam(4204, "LC-Freq", "hz", 0.0), FParam(4210, "LC-Slope", "choice", 0.25, SLOPE_OPTIONS),
+            FParam(4205, "HC-On", "onoff", 0.0), FParam(4206, "HC-Freq", "hz", 1.0), FParam(4211, "HC-Slope", "choice", 0.25, SLOPE_OPTIONS),
+        ])
+        self._node(cid + 21, "Strips", "Strips", "Strips", cid, [])
+        modules = {3: ("EQ", "EQ")}
+        if title == "钢琴 Piano":
+            modules[2] = ("Compressor", "Standard Compressor")
+        for n in range(6):
+            sid = cid + 22 + n
+            loaded = modules.get(n + 1)
+            self._node(sid, "Slot" if n == 0 else f"Slot {n + 1}", "Slot", str(n + 1), cid + 21, [
+                FParam(4098, "开", "flag", 1.0 if loaded else -1.0), FParam(4102, "旁通", "flag", 0.0 if loaded else -1.0),
+                FParam(4125, "效果类型", "type", 0.0, [loaded[1] if loaded else "未加载"]),
+            ])
+            if loaded and loaded[0] == "EQ":
+                params = [FParam(4204, "Bypass", "onoff", 0.0)]
+                for b, (freq, opts) in enumerate(zip((100, 800, 2000, 12000), EQ_TYPES)):
+                    params += [FParam(4224 + b, f"EQ {b + 1} On", "onoff", 0.0),
+                               FParam(4228 + b, f"EQ {b + 1} Type", "choice", 0.5 if len(opts) == 3 else 0.75, opts),
+                               FParam(4232 + b, f"EQ {b + 1} Gain", "db", 0.5),
+                               FParam(4236 + b, f"EQ {b + 1} Freq", "hz", math.log(freq / 20, 1000)),
+                               FParam(4240 + b, f"EQ {b + 1} Q", "q", 0.9 / 11.9)]
+                self._node(cid + 30, "297BA567D83144E1AE921DEF07B41156-1", "EQ", "EQ", sid, params)
+            elif loaded:
+                self._node(cid + 31, "C0MP-1", loaded[0], loaded[1], sid,
+                           [FParam(1, "Threshold", "db", 0.5), FParam(2, "Ratio", "q", 0.1), FParam(3, "Auto Make-Up", "onoff", 0.0)])
+        self._node(cid + 40, "Sends", "Sends", "Sends", cid, [])
+        for n in range(8):
+            sid = cid + 41 + n
+            self.send_dest[sid] = None
+            self._node(sid, "Slot" if n == 0 else f"Slot {n + 1}", "Slot", str(n + 1), cid + 40, [
+                FParam(4096, "开", "flag", 0.0), FParam(4097, "电平", "level", 60 / 66, units="dB"), FParam(4098, "前置", "flag", 0.0),
+                FParam(4099, "输出", "index", 0.0, show=lambda sid=sid: self._title(self.send_dest[sid])),
+            ])
+
+    def route_send(self, cid: int, dest: int) -> None:
+        """What 'Add Track To Selected: FX Channel' does to the selected channel: its first free send feeds dest."""
+        sid = next(s for s in range(cid + 41, cid + 49) if self.send_dest[s] is None)
+        self.send_dest[sid] = dest
+        params = {p.tag: p for p in self.pmap[sid]}
+        params[4099].p, params[4096].p, params[4097].p = 10.0, 1.0, 60 / 66
 
     def rid(self, ref: str) -> int:
         g, i = ref.split(":")
@@ -345,17 +500,20 @@ class FakeDirect:
             return {"id": obj, "parent": parent, "depth": depth, "uname": f"{inst['uid']}-0", "tname": "", "title": inst["name"],
                     "nchild": 0, "npar": len(inst["params"])}
         node = self.nodes[obj]
+        npar = 8 if obj in self.slot_kind else len(self.pmap.get(obj, []))
         return {"id": obj, "parent": parent, "depth": depth, "uname": node["uname"], "tname": node["tname"], "title": node["title"],
-                "nchild": len(self._children(obj)), "npar": 8 if obj in self.slot_kind else 0}
+                "nchild": len(self._children(obj)), "npar": npar}
 
     def _params(self, obj: int) -> list[FParam]:
+        if obj in self.pmap:
+            return self.pmap[obj]
         if obj in self.slot_kind:
             inst = self.instances.get(obj)
             slot = self.nodes[obj]
             slot.setdefault("flags", {4098: 1.0, 4102: 0.0})
             name = inst["name"] if inst else "无效果"
             return [FParam(4098, "开", "flag", slot["flags"][4098]), FParam(4101, "编辑", "flag", 0.0),
-                    FParam(4102, "旁通", "flag", slot["flags"][4102]), FParam(4125, "效果类型", "name", 0.0, [name])]
+                    FParam(4102, "旁通", "flag", slot["flags"][4102]), FParam(4125, "效果类型", "type", 0.0, [name])]
         inst = next(v for v in self.instances.values() if v["id"] == obj)
         return inst["params"]
 
@@ -363,8 +521,8 @@ class FakeDirect:
         return next(p for p in self._params(obj) if p.tag == tag)
 
     def _display(self, p: FParam) -> str:
-        if p.kind == "flag":
-            return "开" if p.p >= 0.5 else "关"
+        if p.kind == "flag" and p.p < 0:
+            return ""
         return p.display()[0]
 
     def tree(self, obj: int, depth: int) -> list[dict]:
@@ -379,8 +537,8 @@ class FakeDirect:
         return out
 
     def params(self, obj: int) -> list[dict]:
-        return [{"index": n, "tag": p.tag, "title": p.title, "p": p.p, "d": self._display(p), "u": "",
-                 "type": "continuous" if p.kind in ("gain", "pct") else "discrete", "auto": True}
+        return [{"index": n, "tag": p.tag, "title": p.title, "p": p.p, "d": self._display(p), "u": p.units,
+                 "type": "continuous" if p.kind in ("gain", "pct", "hz", "db", "q", "level") else "discrete", "auto": True}
                 for n, p in enumerate(self._params(obj))]
 
     def catalog(self, slot: int) -> list[dict]:
@@ -390,12 +548,13 @@ class FakeDirect:
         p = self._param(obj, tag)
         original, out, last = p.p, [], None
         for n in range(129):
-            p.p = n / 128
+            p.set_process(n / 128)
             text = self._display(p)
             if text != last:
-                out.append({"p": p.p, "d": text})
+                out.append({"p": n / 128, "d": text})
                 last = text
-        p.p = original
+        if p.kind != "index":
+            p.p = original  # like Cubase, a routing scan leaves the channel on 'no bus'
         return out
 
     def _edited(self, obj: int) -> None:
@@ -411,7 +570,7 @@ class FakeDirect:
         if fn == "getParameterDisplayValue":
             return self._display(self._param(a[0], a[1]))
         if fn == "getParameterDisplayUnits":
-            return ""
+            return self._param(a[0], a[1]).units
         if fn == "getParameterTitle":
             return self._param(a[0], a[1]).title
         if fn == "getNumberOfChildObjects":
@@ -423,21 +582,19 @@ class FakeDirect:
             if obj in self.slot_kind:
                 self.nodes[obj].setdefault("flags", {4098: 1.0, 4102: 0.0})[tag] = float(v)
             else:
-                self._param(obj, tag).p = float(v)
+                self._param(obj, tag).set_process(float(v))
                 self._edited(obj)
             return None
         if fn == "setParameterDisplayValue":
-            p = self._param(a[0], a[1])
-            number = protocol.parse_number(a[2])
-            if p.kind == "gain" and number is not None:
-                p.p = min(1.0, max(0.0, (number + 24) / 48))
+            if self._param(a[0], a[1]).set_text(str(a[2])):
                 self._edited(a[0])
             return None
         if fn == "convertParameterPlainToProcessValue":
-            p = self._param(a[0], a[1])
-            return (a[2] + 24) / 48 if p.kind == "gain" else a[2]
+            return self._param(a[0], a[1]).convert(float(a[2]))
         if fn == "pm.trySetSlotPlugin":
             slot, uid, _dont_ask = a
+            if slot not in self.slot_kind:
+                return False  # strip slots take no plug-ins
             entry = next((e for e in self.catalog(slot) if e["uid"] == uid), None)
             if entry is None:
                 return False
@@ -493,7 +650,10 @@ class FakeDesk:
     SELECT_FOLDER = ("选择文件夹",)
     SAMPLE_RATE_ADJUST = ("调整工程设置",)
     SAMPLE_RATE_KEEP = ("允许不同采样率",)
-    ADD_KINDS = {"AddTrack/Audio": "Audio", "AddTrack/FX Channel": "FX", "AddTrack/Instrument": "Instrument"}
+    ADD_KINDS = {"AddTrack/Audio": "Audio", "AddTrack/FX Channel": "FX", "AddTrack/Instrument": "Instrument",
+                 # '>': routed from the selected channel (a send into the FX channel, the output into the group)
+                 "Mixer/Add Track To Selected: FX Channel": "FX>", "Mixer/Add Track To Selected: Group Channel": "Group>"}
+    MIXER_TYPES = {"FX": "FxChannel", "Group": "GroupChannel"}
 
     def __init__(self, cubase: FakeCubase) -> None:
         self.cubase = cubase
@@ -553,15 +713,21 @@ class FakeDesk:
             self.dialog = None
             self.counter += 1
             cb = self.cubase
-            tracks = list(cb.tracks) + [f"{self._pending_kind} {self.counter:02d}"]
+            base = self._pending_kind.rstrip(">")
+            source = 500 + cb.selected * 100
+            tracks = list(cb.tracks) + [f"{base} {self.counter:02d}"]
             if cb.direct is not None:
                 cid = 500 + (len(tracks) - 1) * 100
-                cb.direct._channel(cid, "FxChannel" if self._pending_kind == "FX" else "AudioChannel", tracks[-1])
-                if self._pending_kind == "FX":
+                cb.direct._channel(cid, self.MIXER_TYPES.get(base, "AudioChannel"), tracks[-1])
+                if base == "FX":
                     # Like Cubase: the Add FX Track dialog loads the effect it preselects into slot 1.
                     cb.direct.next_obj += 1
                     cb.direct.instances[cid + 2] = {"uid": "F" * 32, "name": "REVerence", "id": cb.direct.next_obj,
                                                     "params": [], "edited": False}
+                if self._pending_kind == "FX>":
+                    cb.direct.route_send(source, cid)
+                elif self._pending_kind == "Group>":
+                    cb.direct.output[source] = cid
             self._set_tracks(tracks, len(tracks) - 1)
         elif hwnd == 77 and vk == 0x0D and self.edit_text is not None:
             cb = self.cubase
@@ -826,6 +992,94 @@ def test_fx_track_starts_empty() -> None:
     print("  FX track starts empty (dialog effect removed) OK")
 
 
+def _fails(fn, needle: str):
+    try:
+        fn()
+    except OpError as e:
+        assert needle in str(e), str(e)
+        return e
+    raise AssertionError(f"expected an error mentioning {needle!r}")
+
+
+def test_channel_strip() -> None:
+    from cubase_ai_bridge.project import ProjectOps
+
+    fake = FakeCubase(da=True)
+    pm = ProjectOps(BridgeClient(transport_factory=fake), desk=FakeDesk(fake))
+    ops = pm._ops()
+    s = ops.strip
+    r = s.read("Bass")
+    assert r["type"] == "audio" and r["output"] == "Stereo Out", r
+    assert r["pre_filter"]["low_cut"] == {"on": False, "freq": "20.0Hz", "slope": "12 dB/Oct"}, r["pre_filter"]
+    assert [b["freq"] for b in r["eq"]["bands"]] == ["100.0Hz", "800.0Hz", "2000Hz", "12000Hz"] and r["eq"]["strip_slot"] == 3, r["eq"]
+    assert [m["module"] for m in r["strip_modules"]] == [None, None, "EQ", None, None, None], r["strip_modules"]
+    assert r["sends"] == [] and r["free_sends"] == list(range(1, 9)), r
+
+    # pre-filter: a frequency switches the filter on; the slope list is swept (Cubase's text parser picks wrong)
+    r = s.set_filter("Bass", low_cut_hz=100, low_cut_slope=24)
+    assert r["after"]["low_cut"] == {"on": True, "freq": "100.0Hz", "slope": "24 dB/Oct"}, r
+    assert r["changes"]["low_cut_slope"]["method"] == "sweep" and r["after"]["high_cut"]["on"] is False, r
+    assert s.set_filter("Bass", low_cut=False)["after"]["low_cut"]["on"] is False
+    _fails(lambda: s.set_filter("Bass", low_cut_slope=18), "slope must be one of")
+    _fails(lambda: s.set_filter("Bass"), "nothing to set")
+    _fails(lambda: s.set_filter("Drums", low_cut_hz=80), "no pre-filter")
+
+    # channel EQ
+    r = s.set_eq("Bass", 2, gain_db=-3, freq_hz=400, q=2)
+    assert r["after"] == {"band": 2, "on": True, "type": "Parametric II", "gain": "-3.0dB", "freq": "400.0Hz", "q": "2.0"}, r
+    assert s.set_eq("Bass", 2, type="Parametric I")["after"]["type"] == "Parametric I"
+    e = _fails(lambda: s.set_eq("Bass", 2, type="Notch"), "no value displays")
+    assert e.details["available"] == ["Parametric I", "Parametric II"], e.details
+    _fails(lambda: s.set_eq("Bass", 5, gain_db=1), "band must be")
+
+    # strip modules: loaded ones are controllable, empty slots cannot be filled through the API
+    _fails(lambda: s.set_module("Bass", "compressor", on=True), "cannot load strip modules")
+    r = s.set_module("钢琴 Piano", "压缩", on=True, params={"Threshold": -20, "Auto Make-Up": True})
+    assert r["module"] == "Standard Compressor" and r["slot"] == 2, r
+    assert r["changes"]["Threshold"]["now"] == "-20.0dB" and r["changes"]["Auto Make-Up"]["now"] == "On", r
+    _fails(lambda: s.set_module("钢琴 Piano", "compressor", params={"Knee": 3}), "not found")
+    assert s.set_module("Bass", "eq", bypass=True)["bypass"] is True
+    assert "bypassed" in s.set_eq("Bass", 1, gain_db=2)["note"]
+
+    # sends: unrouted slots and missing destinations explain the routing limit
+    _fails(lambda: s.set_send("Bass", 1, level_db=-12), "cannot change send destinations")
+    r = pm.create_bus("Bass", "fx", name="混响", level_db=-12)
+    assert r["ok"] and r["bus"] == "混响" and r["effect"] == "REVerence", r
+    assert r["send"] == {"send": 1, "destination": "混响", "on": True, "level": "-12.0 dB", "pre_fader": False}, r
+    r = s.set_send("Bass", "混响", level_db=-6, pre_fader=True)
+    assert r["after"]["level"] == "-6.0 dB" and r["after"]["pre_fader"] is True, r
+    assert s.set_send("Bass", 1, level_db=-200)["after"]["level"] == "-∞ dB"
+    assert pm.create_bus("钢琴 Piano", "fx", name="钢琴混响", plugin="ValhallaRoom")["effect"] == "ValhallaRoom"
+    # '混响' is a channel of its own: it must not pick the piano's send to '钢琴混响'
+    _fails(lambda: s.set_send("钢琴 Piano", "混响", level_db=-3), "no send of 钢琴 Piano goes to '混响'")
+    try:
+        pm.create_bus("Bass", "fx", name="混响")
+    except Exception as e:  # noqa: BLE001
+        assert "exists already" in str(e), e
+    else:
+        raise AssertionError("a duplicate bus name must be refused")
+
+    # group: the source's output goes into the new group channel
+    r = pm.create_bus("钢琴 Piano", "group", name="键盘组")
+    assert r["ok"] and r["source_output"] == "键盘组", r
+    assert s.read("钢琴 Piano")["output"] == "键盘组"
+
+    # renaming through the name parameter; sends follow the new name
+    r = pm.rename_track("混响", "大厅")
+    assert r["ok"] and r["method"] == "name_parameter" and ops.resolve("大厅").name == "大厅", r
+    assert s.sends("Bass")[0]["destination"] == "大厅"
+
+    # routing parameters hold indexes: they are never swept (a sweep would leave the channel on 'no bus')
+    d = ops.direct
+    assert d.is_index_param(500, 4102) and not d.is_index_param(520, 4204)
+    _fails(lambda: d._sweep(500, 4102, "Stereo Out", None), "holds an index")
+    assert s.read("Bass")["output"] == "Stereo Out"
+
+    _, ops14 = make()
+    _fails(lambda: ops14.strip, "Cubase 15.0.20")
+    print("  channel strip (filter / EQ / strip modules / sends / FX + group buses / rename) OK")
+
+
 def test_new_project_reports_closed() -> None:
     import tempfile
 
@@ -902,7 +1156,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0
