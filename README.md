@@ -1,0 +1,79 @@
+# Cubase AI Bridge
+
+一个独立的 stdio MCP 服务，让 Claude / Codex 通过 Cubase 官方的 MIDI Remote API 操作 Cubase：
+调混音台、加载和调节插件、走带控制、执行快捷键命令、管理工程和轨道。共 26 个 `cubase_*` 工具。
+不模拟键盘鼠标，也不依赖 Mackie Control。
+
+工作方式：Cubase 里运行一个 MIDI Remote 脚本（`midi_remote/cubaseaibridge_aibridge.js`），
+它和 Python 端通过两个 loopMIDI 端口收发 SysEx 消息。
+工具列表、实测结果和已知限制见 [docs/ai_bridge.md](docs/ai_bridge.md)。
+
+## 环境要求
+
+- Windows、Cubase 14 或 15（加载和删除插件需要 15.0.20 及以上）
+- [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html)，建两个端口：`AIBRIDGE_TO_CUBASE`、`AIBRIDGE_FROM_CUBASE`
+- Python 3.11（依赖见 `requirements.txt`：`mcp` 1.x、`mido`、`python-rtmidi`、`pywin32`）
+- Node.js（只有跑脚本的离线检查时才需要）
+
+## 安装
+
+```powershell
+py -3.11 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+& .\.venv\Scripts\python.exe -m cubase_ai_bridge.generate --from-table --install
+```
+
+最后一步把脚本装到 `文档\Steinberg\Cubase\MIDI Remote\Driver Scripts\Local\cubaseaibridge\aibridge\`。
+装好后重启 Cubase 并打开一个工程，脚本会通过端口名自动识别。
+在 `工作室设置 → MIDI 端口设置` 里，把两个 AIBRIDGE 端口从 `All MIDI Inputs` 里去掉。
+
+### 从旧的 KIStudio 脚本迁移
+
+这个项目以前的脚本叫 `KIStudio AIBridge`，装在 `Local\kistudio\aibridge\` 里。两个脚本用的端口相同，不要同时装着：
+
+1. 在 Cubase 里保存工程，然后退出 Cubase。
+2. 运行上面的 `generate --from-table --install`。
+3. 删除（或移走）旧文件夹 `...\Driver Scripts\Local\kistudio`。
+4. 启动 Cubase、打开工程。如果 MIDI Remote 管理器里还有旧的 KIStudio 条目，就删掉它。
+5. 调用 `cubase_bridge_status`，`script_version` 显示 `1.3.1` 就说明换好了。
+
+协议和命令表没变，所以这个服务也能连旧脚本（版本 1.3.0），脚本可以以后再换。
+新建工程用的空白模板缓存改到了 `%LOCALAPPDATA%\CubaseAIBridge\Blank.cpr`，第一次新建工程时会自动重建（约 25 秒）。
+
+## 接入 MCP 客户端
+
+入口是 `run_server.py`，任意工作目录都能启动。下面 `<repo>` 换成本仓库的路径。
+
+Claude Code（`~/.claude.json` 的 `mcpServers`）：
+
+```json
+"cubase": {
+  "type": "stdio",
+  "command": "<repo>\\.venv\\Scripts\\python.exe",
+  "args": ["<repo>\\run_server.py"],
+  "env": {}
+}
+```
+
+Codex（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.cubase]
+command = '<repo>\.venv\Scripts\python.exe'
+args = ['<repo>\run_server.py']
+startup_timeout_sec = 60
+```
+
+同一时间只让一个 MCP 服务连这两个 loopMIDI 端口。
+
+## 测试
+
+```powershell
+& .\.venv\Scripts\python.exe -m tests.ai_bridge_selftest     # 模拟 Cubase，不用 MIDI 端口
+& .\.venv\Scripts\python.exe -m tests.server_smoketest       # 通过 stdio 启动服务，列出工具
+node tests\ai_bridge_js_harness.js                            # 离线检查 MIDI Remote 脚本
+```
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。

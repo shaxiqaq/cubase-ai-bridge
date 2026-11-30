@@ -1,0 +1,7 @@
+# Official MCP Python SDK; the 2.x major changes the server API, so stay on 1.x.
+mcp>=1.0,<2
+# MIDI ports (loopMIDI) and SysEx; python-rtmidi is mido's port backend.
+mido>=1.3
+python-rtmidi>=1.5
+# Window messages for project / dialog handling (Windows only).
+pywin32>=306; sys_platform == "win32"
