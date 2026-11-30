@@ -15,6 +15,7 @@ import asyncio
 import json
 import math
 import queue
+import struct
 import sys
 import threading
 import time
@@ -84,6 +85,7 @@ class FakeCubase:
         self.pos = {"is": 0, "io": 0}
         self.bank = {"is": 0, "io": 0}
         self.tempo = 120.0
+        self.times = {"pos": "1. 1. 1.   0", "cycL": "1. 1. 1.   0", "cycR": "5. 1. 1.   0"}
         self.fired: list[int] = []
         self.on_command = None
         self.inbox: "queue.Queue[tuple[int, ...] | None]" = queue.Queue()
@@ -251,9 +253,11 @@ class FakeCubase:
             self.tempo = float(req["bpm"])
             self.emit({"t": "tempo", "g": "tr", "bpm": self.tempo})
         elif op == "time":
+            self.times[req["which"]] = req["s"]
             self.emit(ack)
         elif op == "snap":
-            ack["tr"] = {"tempo": self.tempo, "pos": "1. 1. 1.   0", "posFmt": "Bars+Beats", "cycL": "1. 1. 1.   0", "cycR": "5. 1. 1.   0"}
+            ack["tr"] = {"tempo": self.tempo, "pos": self.times["pos"], "posFmt": "Bars+Beats",
+                         "cycL": self.times["cycL"], "cycR": self.times["cycR"]}
             self.emit(ack)
         elif op == "meters":
             self.emit(ack)
@@ -761,6 +765,150 @@ class FakeDesk:
         self.projects.append(Path(path).stem)
 
 
+def _pos_key(pos: str) -> float:
+    bar, beat, six, tick = (float(x) for x in pos.replace(" ", "").split("."))
+    return bar + (beat - 1) / 4 + (six - 1) / 16 + tick / 7680
+
+
+class FakeMediaDesk(FakeDesk):
+    """Adds Cubase's import pickers, the 'already in the pool' and 'create a new project?' questions, the
+    Export Audio Mixdown window (file name Edit until Enter) with its overwrite question, and the events
+    that Transport/Locate Next Event steps through on the selected track."""
+
+    PICKER, PICKER_EDIT, EXPORT, EXPORT_EDIT = 5200, 5203, 5300, 5301
+
+    def __init__(self, cubase: FakeCubase, project_dir: Path) -> None:
+        super().__init__(cubase)
+        self.project_dir = project_dir
+        self.extra: list[FakeDialog] = []
+        self.picker_kind: str | None = None
+        self.picked = ""
+        self.pool: set[str] = set()
+        self.events: dict[int, list[int]] = {}           # track index -> start bars (each event lasts 1 bar + 0.3 beat)
+        self.export_open = self.export_hidden = False
+        self.export_edit = False
+        self.export_name = "AIBridge_Test"
+
+    def command(self, name: str) -> None:
+        cb = self.cubase
+        if name == "File/Import Audio File":
+            self._open_picker("audio")
+        elif name == "File/Import MIDI File":
+            self.extra.append(FakeDialog(5100, "Cubase Pro", {"创建": 5101, "否": 5102, "取消": 5103}))
+        elif name == "File/Export Audio Mixdown":
+            self.export_open, self.export_hidden, self.export_edit = True, False, True
+        elif name == "Audio Export/Perform Audio Export" and self.export_open:
+            target = self.project_dir / "Mixdown" / f"{self.export_name}.wav"
+            if target.exists():
+                self.export_hidden = True
+                self.extra.append(FakeDialog(5500, "Cubase Pro", {"创建唯一文件名称": 5501, "覆盖": 5502, "取消": 5503}))
+            else:
+                self._write_mix(target)
+        elif name == "Transport/Locate Next Event":
+            now = _pos_key(cb.times["pos"])
+            marks = sorted({p for b in self.events.get(cb.selected, []) for p in (f"{b}. 1. 1.  0", f"{b + 1}. 1. 2.104")},
+                           key=_pos_key)
+            cb.times["pos"] = next((p for p in marks if _pos_key(p) > now + 1e-9), cb.times["pos"])
+        else:
+            super().command(name)
+
+    def _open_picker(self, kind: str) -> None:
+        self.picker_kind = kind
+        self.extra.append(FakeDialog(self.PICKER, "导入音频" if kind == "audio" else "Import MIDI File",
+                                     {"打开(O)": 5201, "取消": 5202}, standard=True))
+
+    def _drop(self, hwnd: int) -> None:
+        self.extra = [d for d in self.extra if d.hwnd != hwnd]
+
+    def _place_audio(self) -> None:
+        cb = self.cubase
+        self.events.setdefault(cb.selected, []).append(int(_pos_key(cb.times["pos"])))
+        self.pool.add(self.picked)
+
+    def _import_midi(self) -> None:
+        cb = self.cubase
+        stem = Path(self.picked).stem
+        i = len(cb.tracks)
+        cb.direct._channel(500 + i * 100, "MidiChannel", stem)
+        cb.tracks.append(stem)  # like Cubase: no title event for a channel created by a MIDI import
+        for k in ("vol", "pan", "mute", "solo", "rec", "mon", "sel"):
+            cb.v.setdefault(("ch", i, k), 0.7 if k == "vol" else 0.0)
+
+    def _write_mix(self, target: Path) -> None:
+        import wave
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        amp = 10 ** (-23 / 20) * 32767
+        frames = b"".join(struct.pack("<hh", s, s) for s in (int(amp * math.sin(2 * math.pi * 1000 * n / 48000)) for n in range(48000)))
+        with wave.open(str(target), "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(48000)
+            w.writeframes(frames)
+        self.export_open = self.export_hidden = False
+
+    # desktop API ---------------------------------------------------------
+    def top_windows(self) -> list:
+        wins = super().top_windows()
+        if self.export_open and not self.export_hidden:
+            wins.append((self.EXPORT, "导出音频缩混", "Steinberg"))
+        return wins
+
+    def dialogs(self) -> list:
+        out = super().dialogs() + list(self.extra)
+        if self.export_open and not self.export_hidden:
+            out.append(FakeDialog(self.EXPORT, "导出音频缩混"))
+        return out
+
+    def child_edit(self, hwnd: int, ctrl_id: int | None = None):
+        if hwnd == self.PICKER and any(d.hwnd == self.PICKER for d in self.extra) and ctrl_id in (None, 1148):
+            return self.PICKER_EDIT
+        if hwnd == self.EXPORT and self.export_open and self.export_edit:
+            return self.EXPORT_EDIT
+        return None
+
+    def set_text(self, hwnd: int, text: str) -> str:
+        if hwnd == self.PICKER_EDIT:
+            self.picked = text
+        elif hwnd == self.EXPORT_EDIT:
+            self._typed_name = text
+        else:
+            return super().set_text(hwnd, text)
+        return text
+
+    def press(self, hwnd: int, vk: int) -> None:
+        if hwnd == self.PICKER_EDIT and vk == 0x0D:
+            self._drop(self.PICKER)
+            if self.picker_kind == "midi":
+                self._import_midi()
+            elif self.picked in self.pool:
+                self.extra.append(FakeDialog(5400, "Cubase Pro", {"新建": 5400, "重新使用": 5401, "取消": 5402}))
+            else:
+                self._place_audio()
+        elif hwnd == self.EXPORT_EDIT and vk == 0x0D:
+            self.export_name, self.export_edit = self._typed_name, False  # the Edit goes away once committed
+        else:
+            super().press(hwnd, vk)
+
+    def post_click(self, hwnd: int) -> None:
+        if hwnd == 5102:  # 'create a new project?' -> no
+            self._drop(5100)
+            self._open_picker("midi")
+        elif hwnd == 5401:  # reuse the clip in the pool
+            self._drop(5400)
+            self._place_audio()
+        elif hwnd in (5501, 5502):
+            self._drop(5500)
+            folder = self.project_dir / "Mixdown"
+            target = folder / f"{self.export_name}.wav"
+            n = 1
+            while hwnd == 5501 and target.exists():
+                target, n = folder / f"{self.export_name}-{n:02d}.wav", n + 1
+            self._write_mix(target)
+        else:
+            raise AssertionError(f"unexpected click on {hwnd}")
+
+
 # ----------------------------------------------------------------- tests --
 
 def make(da: bool = False) -> tuple[FakeCubase, BridgeOps]:
@@ -1080,6 +1228,128 @@ def test_channel_strip() -> None:
     print("  channel strip (filter / EQ / strip modules / sends / FX + group buses / rename) OK")
 
 
+def test_media() -> None:
+    import tempfile
+
+    from cubase_ai_bridge.media import MediaOps
+    from cubase_ai_bridge.project import ProjectError, ProjectOps
+
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        project = tmp / "AIBridge_Test"
+        project.mkdir()
+        desk = FakeMediaDesk(fake, project)
+        client = BridgeClient(transport_factory=fake)
+        client.project_path = str(project / "AIBridge_Test.cpr")
+        pm = ProjectOps(client, desk=desk)
+        m = MediaOps(pm)
+        tone, notes = tmp / "tone.wav", tmp / "Notes.mid"
+        tone.write_bytes(b"RIFF")
+        notes.write_bytes(b"MThd")
+
+        # audio: onto the chosen track at the bar; the next event boundary proves where it landed
+        r = m.import_audio(str(tone), "Bass", 3)
+        assert r["ok"] and r["track"] == "Bass" and r["position"] == "3. 1. 1.  0" and r["event_end"] == "4. 1. 2.104", r
+        assert "dialogs_answered" not in r and r["new_tracks"] == [], r
+        r = m.import_audio(str(tone), "钢琴 Piano", 5)  # the file is in the pool now: Cubase asks, the clip is reused
+        assert r["ok"] and r["event_end"] == "6. 1. 2.104" and r["dialogs_answered"] == ["file already in the pool: 重新使用"], r
+        for bad, needle in ((lambda: m.import_audio(str(tmp / "nope.wav")), "no such file"),
+                            (lambda: m.import_audio(str(notes)), "not an audio file")):
+            try:
+                bad()
+            except ProjectError as e:
+                assert needle in str(e), str(e)
+            else:
+                raise AssertionError(needle)
+
+        # MIDI: 'create a new project?' -> no; the new channel's name comes from the mixer tree
+        r = m.import_midi(str(notes))
+        assert r["ok"] and r["new_tracks"] == ["Notes"] and r["dialogs_answered"] == ["create new project?: 否"], r
+        ops = pm._ops()
+        assert ops.resolve("Notes").i == 3
+        r = m.import_midi(str(notes), name="旋律")
+        assert r["new_tracks"] == ["旋律"] and ops.resolve("旋律").i == 4, r
+
+        # export: name committed with Enter, range from bar numbers; existing files get a unique name or are replaced
+        r = m.export_mixdown(name="mix", start=1, end=9)
+        assert r["ok"] and Path(r["file"]) == project / "Mixdown" / "mix.wav" and r["range"] == ["1. 1. 1.  0", "9. 1. 1.  0"], r
+        r = m.export_mixdown(name="mix")
+        assert Path(r["file"]).name == "mix-01.wav" and r["existing_file"] == "unique_name", r
+        r = m.export_mixdown(name="mix", overwrite=True)
+        assert Path(r["file"]).name == "mix.wav" and r["existing_file"] == "overwrite", r
+        r = m.export_mixdown(folder=str(tmp / "out"))  # the window keeps the last name: mix -> mix-02, then moved
+        assert Path(r["file"]) == tmp / "out" / "mix-02.wav" and r["ok"], r
+        try:
+            m.export_mixdown(start=1)
+        except ProjectError as e:
+            assert "both start and end" in str(e)
+        else:
+            raise AssertionError("start without end must fail")
+        from cubase_ai_bridge import analysis
+
+        a = analysis.analyze(r["file"])
+        assert a["loudness"]["integrated_lufs"] == -23.0 and a["format"]["bits"] == 16, a["loudness"]
+    print("  import audio / MIDI + export mixdown OK")
+
+
+def test_analysis() -> None:
+    import tempfile
+
+    import numpy as np
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import analysis as A
+
+    # the K-weighting filters at 48 kHz are the coefficient table of ITU-R BS.1770-4
+    (b1, a1), (b2, a2) = A.k_weighting(48000)
+    table = ([1.53512485958697, -2.69169618940638, 1.19839281085285], [1.0, -1.69065929318241, 0.73248077421585],
+             [1.0, -2.0, 1.0], [1.0, -1.99004745483398, 0.99007225036621])
+    for got, want in zip((b1, a1, b2, a2), table):
+        assert all(abs(g - w) < 1e-8 for g, w in zip(got, want)), (got, want)
+
+    def sine(db: float, secs: float, fs: int = 48000, f: float = 1000.0, phase: float = 0.0):
+        t = np.arange(int(secs * fs)) / fs
+        return 10 ** (db / 20) * np.sin(2 * np.pi * f * t + phase)
+
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+
+        def stereo(name: str, x, fs: int = 48000, dtype=np.float32) -> str:
+            path = tmp / name
+            data = np.stack([x, x], axis=1)
+            wavfile.write(path, fs, (data * 32767).astype(np.int16) if dtype == np.int16 else data.astype(dtype))
+            return str(path)
+
+        # EBU Tech 3341 case 1/2: stereo 1 kHz at -23 / -33 dBFS -> -23.0 / -33.0 LUFS (also at 44.1 kHz, int16)
+        r = A.analyze(stereo("a.wav", sine(-23, 10)))
+        assert r["loudness"]["integrated_lufs"] == -23.0 and r["loudness"]["loudness_range_lu"] == 0.0, r["loudness"]
+        r = A.analyze(stereo("b.wav", sine(-33, 10, 44100), 44100, np.int16))
+        assert r["loudness"]["integrated_lufs"] == -33.0 and r["format"] == {"encoding": "pcm", "channels": 2,
+                                                                             "sample_rate": 44100, "bits": 16, "duration_s": 10.0}, r
+        assert r["vs_targets"]["streaming (-14 LUFS, -1 dBTP)"]["gain_to_target_db"] == 19.0
+        # EBU Tech 3342 case 1: 20 s at -20 dBFS then 20 s at -30 dBFS -> LRA 10 LU
+        r = A.analyze(stereo("c.wav", np.concatenate([sine(-20, 20), sine(-30, 20)])))
+        assert abs(r["loudness"]["loudness_range_lu"] - 10.0) <= 0.1, r["loudness"]
+        # inter-sample peak: fs/4 sine at 45 degrees -> samples at -9.03 dBFS, true peak -6.02 dBTP
+        r = A.analyze(stereo("d.wav", sine(-6.0206, 2, f=12000, phase=math.pi / 4)))
+        assert r["peak"]["sample_peak_dbfs"] == -9.03 and abs(r["peak"]["true_peak_dbtp"] + 6.02) <= 0.2, r["peak"]
+        assert r["stereo"]["correlation"] == 1.0 and r["stereo"]["side_to_mid_db"] is None
+        # the band energy follows the tone; silence has no loudness
+        r = A.analyze(stereo("e.wav", sine(-20, 3, f=100)))
+        assert max(r["spectrum"]["bands"], key=lambda b: b["share_pct"])["band"] == "bass", r["spectrum"]
+        r = A.analyze(stereo("f.wav", np.zeros(48000)))
+        assert r["loudness"]["integrated_lufs"] is None and "vs_targets" not in r and r["peak"]["sample_peak_dbfs"] is None
+        try:
+            (tmp / "g.wav").write_bytes(b"not audio")
+            A.analyze(tmp / "g.wav")
+        except ValueError as e:
+            assert "not a WAV" in str(e)
+        else:
+            raise AssertionError("garbage must fail")
+    print("  audio analysis (BS.1770 / EBU test signals) OK")
+
+
 def test_new_project_reports_closed() -> None:
     import tempfile
 
@@ -1156,7 +1426,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_media, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

@@ -254,6 +254,7 @@ class ProjectOps:
         else:
             raise ProjectError(f"{name} did not open within {timeout:.0f} s", {"dialogs": [x.describe() for x in self.desk.dialogs()]})
         online = self._bridge_up(30.0)
+        self.c.project_path = str(p)  # lets the mixdown export find <project>/Mixdown
         open_now = self.desk.project_windows()
         result = {"ok": online, "project": name, "path": str(p), "steps": steps, "closed": closed,
                   "open_projects": open_now, "bridge_online": online}

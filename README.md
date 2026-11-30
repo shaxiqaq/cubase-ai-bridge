@@ -1,7 +1,7 @@
 # Cubase AI Bridge
 
 一个独立的 stdio MCP 服务，让 Claude / Codex 通过 Cubase 官方的 MIDI Remote API 操作 Cubase：
-调混音台（音量声像、前置滤波、通道 EQ、通道条、发送、新建 FX/编组通道）、加载和调节插件、走带控制、执行快捷键命令、管理工程和轨道。共 32 个 `cubase_*` 工具。
+调混音台（音量声像、前置滤波、通道 EQ、通道条、发送、新建 FX/编组通道）、加载和调节插件、导入音频/MIDI、导出缩混并分析响度、走带控制、执行快捷键命令、管理工程和轨道。共 36 个 `cubase_*` 工具。
 不模拟键盘鼠标，也不依赖 Mackie Control。
 
 工作方式：Cubase 里运行一个 MIDI Remote 脚本（`midi_remote/cubaseaibridge_aibridge.js`），
@@ -12,7 +12,7 @@
 
 - Windows、Cubase 14 或 15（加载和删除插件需要 15.0.20 及以上）
 - [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html)，建两个端口：`AIBRIDGE_TO_CUBASE`、`AIBRIDGE_FROM_CUBASE`
-- Python 3.11（依赖见 `requirements.txt`：`mcp` 1.x、`mido`、`python-rtmidi`、`pywin32`）
+- Python 3.11（依赖见 `requirements.txt`：`mcp` 1.x、`mido`、`python-rtmidi`、`pywin32`；响度分析用 `numpy`、`scipy`）
 - Node.js（只有跑脚本的离线检查时才需要）
 
 ## 安装

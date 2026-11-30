@@ -264,6 +264,57 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["channel"]),
     ),
     Tool(
+        name="cubase_import_audio",
+        description=(
+            "Imports an audio file (wav, aiff, mp3, flac ...) onto a track at a position: selects channel, moves the "
+            "cursor to position (bar number, or a time string as cubase_get_transport shows it), runs File > Import "
+            "Audio File and answers the file picker and import options. Checks the result through the track's next "
+            "event boundary (event_end). Cubase copies the file into the project as its preferences say. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "path": {"type": "string"},
+            "channel": _CHANNEL,
+            "position": {"type": ["integer", "string"], "description": "Bar number (bars+beats display) or a time string."},
+        }, ["path"]),
+    ),
+    Tool(
+        name="cubase_import_midi",
+        description=(
+            "Imports a MIDI file into the open project (File > Import MIDI File; answers 'create a new project?' with "
+            "no). Its tracks become new MIDI tracks at the file's own timing (bar 1 = file start); name renames the "
+            "new track when there is one. Returns the new tracks. Zone=yellow."
+        ),
+        inputSchema=_schema({"path": {"type": "string"}, "name": {"type": "string"}}, ["path"]),
+    ),
+    Tool(
+        name="cubase_export_mixdown",
+        description=(
+            "Exports the main mix (File > Export Audio Mixdown + Audio Export > Perform Audio Export) with the "
+            "format set in that window, over start..end (bar numbers or time strings; default: the cycle locators, "
+            "which start/end overwrite). name = file name; the file goes to <project>/Mixdown and is moved to folder "
+            "when given. An existing file gets a unique name unless overwrite=true ([DESTRUCTIVE] replaces it). "
+            "analyze=true adds the cubase_analyze_audio result. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "name": {"type": "string"},
+            "start": {"type": ["integer", "string"]},
+            "end": {"type": ["integer", "string"]},
+            "folder": {"type": "string"},
+            "overwrite": {"type": "boolean", "default": False},
+            "analyze": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
+        name="cubase_analyze_audio",
+        description=(
+            "Analyses a WAV file (no Cubase needed): integrated loudness (LUFS, ITU-R BS.1770-4 / EBU R128), "
+            "momentary and short-term maxima, loudness range (LU), sample peak and true peak (dBTP, 4x oversampled, "
+            "±0.1 dB), RMS, crest factor, DC offset, clipped samples, stereo correlation and side level, energy per "
+            "band (sub .. air) and the gain to common loudness targets. Read-only, zone=green."
+        ),
+        inputSchema=_schema({"path": {"type": "string"}}, ["path"]),
+    ),
+    Tool(
         name="cubase_direct_access",
         description=(
             "Low-level access to Cubase's object tree (Cubase 15.0.20+), for things the other tools do not cover. "
@@ -452,7 +503,7 @@ def _ops() -> BridgeOps:
 PROJECT_TOOLS = {
     "cubase_list_projects", "cubase_open_project", "cubase_new_project", "cubase_save_project", "cubase_close_project",
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
-    "cubase_create_bus",
+    "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
 }
 
 
@@ -497,7 +548,29 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
         if name == "cubase_create_bus":
             return pm.create_bus(args["channel"], str(args.get("type", "fx")), args.get("name"), args.get("plugin"),
                                  args.get("vendor"), args.get("level_db"), args.get("pre_fader"))
+        from cubase_ai_bridge.media import MediaOps
+
+        media = MediaOps(pm)
+        if name == "cubase_import_audio":
+            return media.import_audio(str(args["path"]), args.get("channel"), args.get("position"))
+        if name == "cubase_import_midi":
+            return media.import_midi(str(args["path"]), args.get("name"))
+        if name == "cubase_export_mixdown":
+            result = media.export_mixdown(args.get("name"), args.get("start"), args.get("end"), args.get("folder"),
+                                          bool(args.get("overwrite", False)))
+            if args.get("analyze") and result.get("ok"):
+                result["analysis"] = _analyze(result["file"])
+            return result
     raise KeyError(name)
+
+
+def _analyze(path: str) -> Any:
+    from cubase_ai_bridge import analysis
+
+    try:
+        return analysis.analyze(path)
+    except (OSError, ValueError, RuntimeError) as e:
+        raise OpError(f"cannot analyse {path}: {e}") from None
 
 
 def _guard_commands() -> None:
@@ -516,6 +589,8 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         _guard_commands()
     if name == "cubase_search_commands":
         return {"commands": command_table.search(str(args["query"]), int(args.get("limit", 25)))}
+    if name == "cubase_analyze_audio":
+        return _analyze(str(args["path"]))
     if name == "cubase_remove_plugin" and not args.get("confirm"):
         raise OpError("removing a plug-in discards its settings; pass confirm=true if the user asked for it")
     ops = _ops()
