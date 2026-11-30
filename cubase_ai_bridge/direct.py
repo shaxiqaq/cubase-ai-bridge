@@ -66,6 +66,29 @@ class DirectOps:
         rows = self.c.rows("dapar", d="mix", obj=obj, timeout=60, **fields)
         return [r for r in rows if not query or query.casefold() in r["title"].casefold()]
 
+    def pack(self, objs: list[int], titles: bool = False) -> dict[int, list[dict[str, Any]]]:
+        """Values of many objects at once: {obj: [{tag, p, d(, title)}]}. Script 1.4+ packs them ('dapack',
+        ~10x faster for big plug-ins); older scripts are read parameter by parameter ('dapar')."""
+        from cubase_ai_bridge.client import BridgeError
+
+        out: dict[int, list[dict[str, Any]]] = {int(o): [] for o in objs}
+        ids = list(out)
+        try:
+            for i in range(0, len(ids), 40):
+                for r in self.c.rows("dapack", d="mix", objs=ids[i:i + 40], t=1 if titles else 0, timeout=120):
+                    for item in r["v"]:
+                        entry = {"tag": int(item[0]), "p": item[1], "d": item[2]}
+                        if titles:
+                            entry["title"] = item[3]
+                        out[int(r["o"])].append(entry)
+        except BridgeError as e:
+            if "unknown op" not in str(e):
+                raise
+            for o in ids:
+                out[o] = [{"tag": int(p["tag"]), "p": p["p"], "d": p["d"], **({"title": p["title"]} if titles else {})}
+                          for p in self.params(o)]
+        return out
+
     def channel_id(self, ref: "ChannelRef") -> int:
         return int(self.c.request("rid", ref=f"{ref.g}:{ref.i}")["rid"])
 

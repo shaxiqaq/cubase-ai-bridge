@@ -138,6 +138,28 @@ class ProjectOps:
         return ProjectError(f"{why}; Cubase shows a dialog that needs a decision (answer it with cubase_answer_dialog)",
                             d.describe())
 
+    def project_folder(self) -> Path:
+        """Folder of the open project's .cpr (remembered when opened here, else searched below PROJECTS_ROOT)."""
+        names = self.desk.project_windows()
+        if len(names) != 1:
+            raise ProjectError("open exactly one project first", {"open_projects": names})
+        name = names[0]
+        opened = getattr(self.c, "project_path", None)
+        if opened and Path(opened).stem == name:
+            return Path(opened).parent
+        root = Path(os.environ.get("CUBASE_AI_PROJECTS", str(PROJECTS_ROOT)))
+        found = []
+        for dirpath, dirnames, files in os.walk(root):
+            if len(Path(dirpath).relative_to(root).parts) >= 3:
+                dirnames[:] = []
+            if f"{name}.cpr" in files:
+                found.append(Path(dirpath))
+        if len(found) == 1:
+            self.c.project_path = str(found[0] / f"{name}.cpr")  # searched once per project
+            return found[0]
+        raise ProjectError(f"cannot tell where {name}.cpr is ({len(found)} candidates below {root}); "
+                           "open the project once with cubase_open_project", [str(f) for f in found])
+
     def _project_window(self, name: str) -> int | None:
         for h, title, _ in self.desk.top_windows():
             for word in self.desk.PROJECT_WINDOW_WORDS:

@@ -548,6 +548,18 @@ class FakeDirect:
     def catalog(self, slot: int) -> list[dict]:
         return [dict(e, coll=0, collName="Default") for e in (MIDI_CATALOG if self.slot_kind[slot] == "MidiChannel" else CATALOG)]
 
+    def pack(self, objs: list[int], titles: bool) -> list[dict]:
+        """'dapack': [tag, value, display(, title)] per parameter, one row per object."""
+        out = []
+        for o in objs:
+            try:
+                params = self._params(o)
+            except StopIteration:
+                params = []
+            items = [[p.tag, p.p, self._display(p)] + ([p.title] if titles else []) for p in params]
+            out.append({"o": o, "v": items, "n": len(items)})
+        return out
+
     def scan(self, obj: int, tag: int) -> list[dict]:
         p = self._param(obj, tag)
         original, out, last = p.p, [], None
@@ -621,14 +633,19 @@ class FakeDirect:
                 emit({"t": "ack", "id": rid, "ok": True, "rid": self.rid(req["ref"])})
             elif op == "da":
                 emit({"t": "ack", "id": rid, "ok": True, "r": self.call(req["fn"], req.get("a") or [])})
-            elif op in ("datree", "dapar", "daplug", "dascan"):
+            elif op in ("datree", "dapar", "daplug", "dascan", "dapack"):
                 rows = {"datree": lambda: self.tree(req.get("obj", 199), req.get("depth", 1)),
                         "dapar": lambda: self.params(req["obj"]),
                         "daplug": lambda: self.catalog(req["slot"]),
-                        "dascan": lambda: self.scan(req["obj"], req["tag"])}[op]()
+                        "dascan": lambda: self.scan(req["obj"], req["tag"]),
+                        "dapack": lambda: self.pack(req["objs"], bool(req.get("t")))}[op]()
                 emit({"t": "ack", "id": rid, "ok": True, "n": len(rows)})
-                for r in rows:
-                    emit({"t": "row", "id": rid, "r": r})
+                if req.get("pk"):  # script 1.4+: several rows per message
+                    for i in range(0, len(rows), 5):
+                        emit({"t": "rows", "id": rid, "r": rows[i:i + 5]})
+                else:
+                    for r in rows:
+                        emit({"t": "row", "id": rid, "r": r})
                 emit({"t": "rows_end", "id": rid, "n": len(rows)})
             else:
                 return False
@@ -1293,6 +1310,72 @@ def test_media() -> None:
     print("  import audio / MIDI + export mixdown OK")
 
 
+def test_snapshots() -> None:
+    import tempfile
+
+    from cubase_ai_bridge.project import ProjectError, ProjectOps
+    from cubase_ai_bridge.snapshot import SnapshotOps
+
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        project = Path(tmp_name) / "AIBridge_Test"
+        project.mkdir()
+        client = BridgeClient(transport_factory=fake)
+        client.project_path = str(project / "AIBridge_Test.cpr")
+        pm = ProjectOps(client, desk=FakeMediaDesk(fake, project))
+        snaps = SnapshotOps(pm)
+        ops = pm._ops()
+        s = ops.strip
+        ops.load_plugin("Bass", "StudioEQ")
+        ops.load_plugin("钢琴 Piano", "ValhallaRoom")
+        r = snaps.save("开头")
+        assert r["ok"] and Path(r["file"]) == project / ".ai_snapshots" / "开头.json" and r["channels"] == 4 and r["plugins"] == 2, r
+        try:
+            snaps.save("开头")
+        except ProjectError as e:
+            assert "overwrite=true" in str(e)
+        else:
+            raise AssertionError("an existing snapshot must not be replaced silently")
+        saved = json.loads((project / ".ai_snapshots" / "开头.json").read_text(encoding="utf-8"))
+        bass = next(c for c in saved["channels"] if c["key"] == "Bass")
+        assert bass["objects"]["insert/1/plugin"]["uid"] == "A" * 32 and "_id" not in bass["objects"]["insert/1/plugin"], bass["objects"].keys()
+
+        # change the mix: EQ band, pre-filter, a plug-in parameter, the output routing, and swap a plug-in
+        s.set_eq("Bass", 2, gain_db=-4)
+        s.set_filter("Bass", low_cut_hz=120)
+        ops.set_plugin_param("Bass", "StudioEQ", "Gain 1", display=6)
+        fake.direct.output[500] = 600  # Bass -> another channel (routing is never restored)
+        ops.load_plugin("钢琴 Piano", "Frequency", slot=1, replace=True)
+        d = snaps.diff("开头")
+        where = {(c["channel"], c["where"], c["param"]): (c["from"], c["to"]) for c in d["changes"]}
+        assert where[("Bass", "strip/3/module EQ", "EQ 2 Gain")] == ("0.0dB", "-4.0dB"), where
+        assert where[("Bass", "filter", "LC-Freq")] == ("20.0Hz", "120.0Hz"), where
+        assert where[("Bass", "insert/1/plugin StudioEQ", "Gain 1")] == ("0.0 dB", "6.0 dB"), where
+        assert ("Bass", "channel", "输出") in where, where  # shown in the diff ...
+        assert "钢琴 Piano: insert/1/plugin ValhallaRoom -> Frequency" in d["structure"], d["structure"]
+        snaps.save("改后")
+        assert snaps.diff("开头", "改后")["changed_parameters"] == d["changed_parameters"]
+        assert [x["name"] for x in snaps.list_snapshots()["snapshots"]] == ["开头", "改后"]
+
+        dry = snaps.restore("开头")
+        assert dry["dry_run"] and dry["would_change"] == 5, dry  # EQ gain + band on, LC freq + on, plug-in gain
+        assert not any(c["param"] == "输出" for c in dry["changes"]), dry  # ... but routing is not written
+        assert any("ValhallaRoom" in x and "not replaced" in x for x in dry["skipped"]), dry["skipped"]
+        assert s.read("Bass")["eq"]["bands"][1]["gain"] == "-4.0dB"  # the dry run changed nothing
+        r = snaps.restore("开头", confirm=True)
+        assert r["ok"] and r["changed"] == 5, r
+        assert s.read("Bass")["eq"]["bands"][1]["gain"] == "0.0dB" and s.read("Bass")["pre_filter"]["low_cut"]["on"] is False
+        after = snaps.diff("开头")
+        assert {(c["where"], c["param"]) for c in after["changes"]} == {("channel", "输出")}, after
+        try:
+            snaps.restore("没有这个")
+        except ProjectError as e:
+            assert e.details["snapshots"] == ["开头", "改后"], e.details
+        else:
+            raise AssertionError("unknown snapshot must fail")
+    print("  mix snapshots (save / diff / restore, routing and plug-in swaps left alone) OK")
+
+
 def test_analysis() -> None:
     import tempfile
 
@@ -1426,7 +1509,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_media, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

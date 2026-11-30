@@ -315,6 +315,41 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"path": {"type": "string"}}, ["path"]),
     ),
     Tool(
+        name="cubase_snapshot_save",
+        description=(
+            "Saves the mix of the open project as a named snapshot (<project>/.ai_snapshots/<name>.json): for every "
+            "channel (all of them, beyond 64 too) volume, mute, solo, panner, pre-filter, strip modules, sends "
+            "(destination, on, level, pre-fader) and every insert / instrument plug-in with its UID and all parameters "
+            "(value + display). Replacing an existing snapshot needs overwrite=true. Cubase 15.0.20+. Zone=green "
+            "(writes only the snapshot file)."
+        ),
+        inputSchema=_schema({"name": {"type": "string"}, "overwrite": {"type": "boolean", "default": False}}, ["name"]),
+    ),
+    Tool(
+        name="cubase_snapshot_list",
+        description="Lists the mix snapshots saved for the open project. Read-only, zone=green.",
+        inputSchema=_schema({}),
+    ),
+    Tool(
+        name="cubase_snapshot_diff",
+        description=(
+            "Compares two snapshots, or a snapshot with the current mix (b omitted): changed parameters as Cubase "
+            "displays them (channel, where, parameter, from, to), plus channels / plug-ins added, removed or swapped. "
+            "Read-only, zone=green."
+        ),
+        inputSchema=_schema({"a": {"type": "string"}, "b": {"type": "string"}}, ["a"]),
+    ),
+    Tool(
+        name="cubase_snapshot_restore",
+        description=(
+            "Restores a snapshot's mix: writes the saved values (by parameter tag) wherever the current mix differs. "
+            "Never changes routing, names or selection, and never loads or swaps plug-ins: slots holding another "
+            "plug-in are listed in skipped. Without confirm=true it only reports what would change (dry run). "
+            "Cubase 15.0.20+. [DESTRUCTIVE] with confirm (overwrites the current mix values). Zone=red."
+        ),
+        inputSchema=_schema({"name": {"type": "string"}, "confirm": {"type": "boolean", "default": False}}, ["name"]),
+    ),
+    Tool(
         name="cubase_direct_access",
         description=(
             "Low-level access to Cubase's object tree (Cubase 15.0.20+), for things the other tools do not cover. "
@@ -504,6 +539,7 @@ PROJECT_TOOLS = {
     "cubase_list_projects", "cubase_open_project", "cubase_new_project", "cubase_save_project", "cubase_close_project",
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
+    "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
 }
 
 
@@ -548,6 +584,18 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
         if name == "cubase_create_bus":
             return pm.create_bus(args["channel"], str(args.get("type", "fx")), args.get("name"), args.get("plugin"),
                                  args.get("vendor"), args.get("level_db"), args.get("pre_fader"))
+        if name.startswith("cubase_snapshot_"):
+            from cubase_ai_bridge.snapshot import SnapshotOps
+
+            snaps = SnapshotOps(pm)
+            if name == "cubase_snapshot_save":
+                return snaps.save(str(args["name"]), bool(args.get("overwrite", False)))
+            if name == "cubase_snapshot_list":
+                return snaps.list_snapshots()
+            if name == "cubase_snapshot_diff":
+                return snaps.diff(str(args["a"]), args.get("b"))
+            if name == "cubase_snapshot_restore":
+                return snaps.restore(str(args["name"]), bool(args.get("confirm", False)))
         from cubase_ai_bridge.media import MediaOps
 
         media = MediaOps(pm)

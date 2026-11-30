@@ -12,7 +12,7 @@
 
 var midiremote_api = require('midiremote_api_v1')
 
-var BRIDGE_VERSION = '1.3.1'
+var BRIDGE_VERSION = '1.4.1'
 var NCH = 64        // mixer channels per bank
 var NOUT = 4        // output channels (index 0 = main out)
 var NPAR = 64       // plugin parameters per parameter-bank page
@@ -1998,8 +1998,27 @@ function daObjectRow(da, id, parent, depth) {
     }
 }
 
-function rows(id, list) {
-    for (var i = 0; i < list.length; i++) { emit({ t: 'row', id: id, r: list[i] }) }
+// Listings go out one row per message, or with packed = true (requests with pk=1) as few 'rows'
+// messages of up to PACK_CHARS characters: every MIDI message costs ~4 ms, so packing is ~10x faster.
+var PACK_CHARS = 700
+function rows(id, list, packed) {
+    if (!packed) {
+        for (var i = 0; i < list.length; i++) { emit({ t: 'row', id: id, r: list[i] }) }
+    } else {
+        var group = []
+        var size = 0
+        for (var j = 0; j < list.length; j++) {
+            var len = asciiJson(list[j]).length + 1
+            if (group.length > 0 && size + len > PACK_CHARS) {
+                emit({ t: 'rows', id: id, r: group })
+                group = []
+                size = 0
+            }
+            group.push(list[j])
+            size += len
+        }
+        if (group.length > 0) { emit({ t: 'rows', id: id, r: group }) }
+    }
     emit({ t: 'rows_end', id: id, n: list.length })
 }
 
@@ -2045,6 +2064,36 @@ function daParams(req) {
             type: da.getParameterProcessValueType(lastMapping, obj, tag),
             auto: da.isParameterAutomatable(lastMapping, obj, tag)
         })
+    }
+    return out
+}
+
+// Compact values of several objects (mix snapshots): rows {o: object, v: [[tag, value, display(, title)] ...]}
+// of up to PACK_CHARS characters each, the object's last row with n = its parameter count.
+function daPack(req) {
+    var da = requireDirectAccess(req.d)
+    var objs = req.objs || []
+    var titles = !!req.t
+    var out = []
+    for (var k = 0; k < objs.length; k++) {
+        var obj = Number(objs[k])
+        var n = da.getNumberOfParameters(lastMapping, obj)
+        var chunk = []
+        var size = 0
+        for (var i = 0; i < n; i++) {
+            var tag = da.getParameterTagByIndex(lastMapping, obj, i)
+            var item = [tag, round6(da.getParameterProcessValue(lastMapping, obj, tag)), String(da.getParameterDisplayValue(lastMapping, obj, tag))]
+            if (titles) { item.push(String(da.getParameterTitle(lastMapping, obj, tag, 128))) }
+            var len = asciiJson(item).length + 1
+            if (chunk.length > 0 && size + len > PACK_CHARS) {
+                out.push({ o: obj, v: chunk })
+                chunk = []
+                size = 0
+            }
+            chunk.push(item)
+            size += len
+        }
+        out.push({ o: obj, v: chunk, n: n })
     }
     return out
 }
@@ -2177,11 +2226,11 @@ function handle(activeDevice, req) {
         ack(req.id, true, { r: daCall(req) })
         return
     }
-    if (op === 'datree' || op === 'dapar' || op === 'daplug' || op === 'dascan') {
-        var builders = { datree: daTree, dapar: daParams, daplug: daPlugins, dascan: daScan }
+    if (op === 'datree' || op === 'dapar' || op === 'daplug' || op === 'dascan' || op === 'dapack') {
+        var builders = { datree: daTree, dapar: daParams, daplug: daPlugins, dascan: daScan, dapack: daPack }
         var list = builders[op](req)
         ack(req.id, true, { n: list.length })
-        rows(req.id, list)
+        rows(req.id, list, !!req.pk)
         return
     }
     if (op === 'dump') {

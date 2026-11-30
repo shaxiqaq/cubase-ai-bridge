@@ -1,7 +1,7 @@
 # Cubase AI Bridge
 
 一个独立的 stdio MCP 服务，让 Claude / Codex 通过 Cubase 官方的 MIDI Remote API 操作 Cubase：
-调混音台（音量声像、前置滤波、通道 EQ、通道条、发送、新建 FX/编组通道）、加载和调节插件、导入音频/MIDI、导出缩混并分析响度、走带控制、执行快捷键命令、管理工程和轨道。共 36 个 `cubase_*` 工具。
+调混音台（音量声像、前置滤波、通道 EQ、通道条、发送、新建 FX/编组通道）、加载和调节插件、导入音频/MIDI、导出缩混并分析响度、保存/对比/恢复混音快照、走带控制、执行快捷键命令、管理工程和轨道。共 40 个 `cubase_*` 工具。
 不模拟键盘鼠标，也不依赖 Mackie Control。
 
 工作方式：Cubase 里运行一个 MIDI Remote 脚本（`midi_remote/cubaseaibridge_aibridge.js`），
@@ -35,7 +35,7 @@ py -3.11 -m venv .venv
 2. 运行上面的 `generate --from-table --install`。
 3. 删除（或移走）旧文件夹 `...\Driver Scripts\Local\kistudio`。
 4. 启动 Cubase、打开工程。如果 MIDI Remote 管理器里还有旧的 KIStudio 条目，就删掉它。
-5. 调用 `cubase_bridge_status`，`script_version` 显示 `1.3.1` 就说明换好了。
+5. 调用 `cubase_bridge_status`，`script_version` 显示 `1.4.1` 就说明换好了。
 
 协议和命令表没变，所以这个服务也能连旧脚本（版本 1.3.0），脚本可以以后再换。
 新建工程用的空白模板缓存改到了 `%LOCALAPPDATA%\CubaseAIBridge\Blank.cpr`，第一次新建工程时会自动重建（约 25 秒）。

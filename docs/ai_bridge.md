@@ -3,7 +3,7 @@
 > 本文件随仓库维护。
 
 AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，也不模拟键盘鼠标。
-代码在独立仓库 `cubase-ai-bridge`，入口 `run_server.py`（stdio MCP 服务）。桥接脚本当前版本 1.3.1
+代码在独立仓库 `cubase-ai-bridge`，入口 `run_server.py`（stdio MCP 服务）。桥接脚本当前版本 1.4.1
 （1.3.0 是改名前装在 `kistudio` 文件夹里的旧脚本，协议相同）。
 
 - **Cubase 15.0.20 及以上**（本机 15.0.30）：全部功能，包括加载、删除插件和乐器（MIDI Remote API 1.3 的 Direct Access 和插件管理器）。
@@ -32,6 +32,15 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_create_bus` | 从某条轨道新建并接好一条通道：`type="fx"` 新建 FX 通道并从该轨道开一路发送（可设 `level_db`、`pre_fader`）；`type="group"` 新建编组并把该轨道的输出路由进去。可命名，`plugin` 换掉 FX 通道第 1 槽的效果器（默认是「添加 FX 轨」对话框预选的，通常 REVerence）｜Cubase 15 |
 | `cubase_remove_track` | 删除轨道，需 `confirm=true` |
 | `cubase_answer_dialog` | 按按钮文字回答 Cubase 的对话框（只在意图明确时用） |
+
+**混音快照**（Windows，Cubase 15）
+
+| 工具 | 作用 |
+|---|---|
+| `cubase_snapshot_save` | 把当前混音存成命名快照 `<工程>\.ai_snapshots\<名字>.json`：混音器对象树里的**所有**通道（不受 64 条限制）的音量、静音、独奏、声像、前置滤波、通道条模块、发送（目标、开关、电平、推子前）、每个插槽和乐器插件的名字、UID 和全部参数（值 + 显示）。同名快照要 `overwrite=true` 才替换 |
+| `cubase_snapshot_list` | 列出本工程的快照 |
+| `cubase_snapshot_diff` | 比较两个快照，或快照和当前混音（不给 `b`）：改了哪些参数（通道、位置、参数名、从、到），以及增删或换掉的通道 / 插件 |
+| `cubase_snapshot_restore` | 按参数 tag 把快照里的原始值写回去，只写不同的。不改路由、名字、选中状态，不打开编辑器，也不加载或替换插件（插件 UID 不同的插槽列在 `skipped`）。不带 `confirm=true` 只列出会改什么 |
 
 **导入、导出与分析**（Windows）
 
@@ -95,6 +104,13 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - 鼓 → 新 FX 通道"鼓混响"（REVerence，发送 -10 dB）约 8 秒；贝斯 → 新编组"低频编组"（贝斯输出已改到编组）约 5 秒。
 - 改名写通道名参数（tag 1024）约 1 秒，发送目标显示会跟着变。
 - 贝斯"压缩器开、阈值 -20 dB"：通道条压缩器无法通过 API 加载，用插槽插件 Compressor（Steinberg）代替：`cubase_load_plugin` + `cubase_set_plugin_param Threshold=-20`。
+
+## 混音快照实测（2026-12-01，测试曲01）
+
+- 10 条通道、4 个插件、2995 个参数：保存约 5 秒，和当前混音对比约 4 秒，两个快照文件之间对比约 1.3 秒。
+- 改了人声音量 -6 dB、贝斯声像 L30、贝斯 Compressor 阈值 -30 dB、人声发送 -20 dB、人声低切 150 Hz 之后：对比准确列出这 5 处；恢复先演练（列出 5 处、什么都没改），确认后写回 5 处，再对比差异为 0。
+- 速度：逐个参数读（脚本 1.3.1）一次要约 17 秒；脚本 1.4 加了批量读取 `dapack` 和列表打包（请求带 `pk=1` 时多行合并成一条消息，旧脚本忽略这个字段），参数标题按插件 UID / 对象类型只读一次并缓存，现在约 4 秒。每条 MIDI 消息约 4 ms，是主要开销。
+- 换了脚本要重启 Cubase：保存测试工程 → `File/Quit`（约 5–10 秒退出）→ `cubase_open_project` 重新启动并打开（约 25 秒）。
 
 ## 导入导出实测（2026-12-01，测试曲01）
 
