@@ -479,7 +479,8 @@ class ComposeOps:
               notes: list[Any] | None = None, style: str = "block", rate: float = 0.5, voicing: str = "smooth",
               octave: int = 3, bass_octave: int = 1, steps: int = 16, swing: float = 50.0, swing_unit: int = 16,
               repeat: int = 1, velocity: int | None = None, play_chords: bool = True, new_track: str | None = None, instrument: str | None = None,
-              verify: bool = True, dry_run: bool = False, file: str | None = None) -> dict[str, Any]:
+              verify: bool = True, dry_run: bool = False, file: str | None = None,
+              controllers: list[dict[str, Any]] | None = None, sustain: Any = None) -> dict[str, Any]:
         if bar < 1:
             raise self.Error("bar starts at 1")
         kw = dict(chords=chords, bass=bass, drums=drums, notes=notes, style=style, rate=rate, voicing=voicing,
@@ -529,18 +530,47 @@ class ComposeOps:
         except ComposeError as e:
             raise self.Error(str(e)) from None
         rows = [(start + round(q * PPQ), start + round((q + l) * PPQ), k, v, 0) for q, l, k, v in plan["notes"]]
-        data = midi_file_tracks([{"name": "ai_write", "notes": rows}], tempo.bpm, (bar_entry[2], bar_entry[3]))
+        events, lanes = self._controller_events(controllers, sustain, chords, repeat, plan, tempo, start, bar_q)
+        data = midi_file_tracks([{"name": "ai_write", "notes": rows, "events": events}], tempo.bpm,
+                                (bar_entry[2], bar_entry[3]))
         self.place(ops, target, data, 1, steps_done)
         if cursor:
             ops.set_transport(position=cursor)
         result = self._report(plan, tempo, bar, target["name"], file)
         result["steps"] = steps_done
         result["tempo_map"] = tempo_source
+        if lanes:
+            result["controllers"] = lanes
         if verify:
             result["verified"] = self._verify(plan, tempo, start, target["name"], bar, result)
+            if events:
+                from cubase_ai_bridge.controllers import missing_events
+
+                got = self.arr.track_content(ops, target["name"], with_parts=False)["events"]
+                lost = missing_events(events, got)
+                result["controllers_read_back"] = {"events_written": len(events), "missing": len(lost),
+                                                   "first_missing": [[tempo.position(t), str(m)] for t, m in lost[:10]]}
+                result["verified"] = result["verified"] and not lost
         result["took_s"] = round(time.monotonic() - t0, 1)
         result["ok"] = result.get("verified", True) is not False
         return result
+
+    def _controller_events(self, controllers: Any, sustain: Any, chords: Any, repeat: int, plan: dict[str, Any],
+                           tempo: TempoMap, start: int, bar_q: float) -> tuple[list[tuple[int, Any]], list[dict[str, Any]]]:
+        if not controllers and not sustain:
+            return [], []
+        from cubase_ai_bridge.controllers import build_events
+
+        end = start + round(plan["length_q"] * PPQ)
+        chord_starts: list[int] = []
+        if chords:
+            prog = parse_progression(chords, bar_q)
+            block = plan["length_q"] / max(1, repeat)
+            chord_starts = [start + round((c["start"] + r * block) * PPQ) for r in range(max(1, repeat)) for c in prog]
+        try:
+            return build_events(controllers, sustain, tempo, start, end, chord_starts)
+        except ComposeError as e:
+            raise self.Error(str(e)) from None
 
     def _report(self, plan: dict[str, Any], tempo: TempoMap, bar: int, track: str, file: str | None,
                 dry_run: bool = False) -> dict[str, Any]:

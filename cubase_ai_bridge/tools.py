@@ -59,6 +59,21 @@ _AUTOMATION_CURVE = {
 }
 
 
+_CONTROLLERS = {
+    "type": "array",
+    "items": {"type": "object", "properties": {
+        "cc": {"type": ["integer", "string"], "description": "0..127 or mod, breath, volume, pan, expression, sustain, "
+                                                            "sostenuto, soft, resonance, release, attack, cutoff."},
+        "pitchbend": {"type": "boolean"}, "range": {"type": "number", "description": "Bend range in semitones (2)."},
+        "aftertouch": {"type": "boolean"},
+        **_AUTOMATION_CURVE, "from_bar": _POSITION, "to_bar": _POSITION}},
+    "description": "MIDI controller lanes written into the part: {cc | pitchbend | aftertouch, points | ramp | lfo | "
+                   "steps} with bar positions like the automation tools (values 0..127; pitch bend in semitones).",
+}
+_SUSTAIN = {"type": "string", "description": "Sustain pedal (CC64): 'chords' (re-pedal at each chord change), 'bar', "
+                                             "'half', a note value like '1/2', or 'hold'."}
+
+
 def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
     return {"type": "object", "properties": props, "required": required or [], "additionalProperties": False}
 
@@ -428,8 +443,11 @@ BRIDGE_TOOLS: list[Tool] = [
             "patterns ({'kick': 'x...x...', 'snare': '....x...', 'hat': 'x.x.x.x.'}: one character per 16th, x hit, X "
             "accent, o soft, g ghost, . rest; GM drum keys); plain notes ([pitch, start, length, velocity] in quarters "
             "from the start bar). Drums and chords loop to the longest part, repeat repeats the block, swing 50-75 "
-            "shifts off-beat 16ths (swing_unit=8: 8ths). The notes are added as a new part (existing ones stay). new_track='instrument' / "
-            "'midi' creates the track (+ instrument to load). Reads the track back and checks every note (verify). "
+            "shifts off-beat 16ths (swing_unit=8: 8ths). controllers=[...] adds CC / pitch bend / aftertouch curves "
+            "and sustain='chords' | 'bar' | 'half' | '1/2' | 'hold' pedals (CC64) into the part. The notes are added "
+            "as a new part (existing ones stay). new_track='instrument' / "
+            "'midi' creates the track (+ instrument to load). Reads the track back and checks every note and "
+            "controller event (verify). "
             "dry_run=true only returns the notes (and writes file= .mid). ~25 s. Cubase 15.0.20+. Zone=yellow."
         ),
         inputSchema=_schema({
@@ -455,6 +473,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "verify": {"type": "boolean", "default": True},
             "dry_run": {"type": "boolean", "default": False},
             "file": {"type": "string", "description": "Also save the generated .mid here."},
+            "controllers": _CONTROLLERS,
+            "sustain": _SUSTAIN,
         }, ["track"]),
     ),
     Tool(
@@ -697,11 +717,14 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Edits the notes already on an instrument or MIDI track whose start lies in from_bar..to_bar (to_bar "
             "omitted: to the end; pitch_low / pitch_high narrow it): action='modify' with any of transpose "
-            "(semitones), quantize ('1/16', '1/8T' ...; strength %, quantize_ends), velocity (set) / velocity_scale "
+            "(semitones), quantize ('1/16', '1/8T' ...; strength %, quantize_ends, swing 50-75 delays every second "
+            "grid step), velocity (set) / velocity_scale "
             "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
             "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
-            "cubase_write_midi (chords, bass, drums, notes ...). Only the parts holding those notes are rewritten "
-            "(controller data kept, automation untouched); each becomes a part from its first note to its last note's "
+            "cubase_write_midi (chords, bass, drums, notes ...). controllers / sustain (as in cubase_write_midi) "
+            "replace those controller lanes in the range - alone they leave the notes as they are (e.g. pedal an "
+            "existing piano part). Only the parts holding those notes (or overlapping the range, for controllers) "
+            "are rewritten (other controller data kept, automation untouched); each becomes a part from its first note to its last note's "
             "end. The track is read back and every note checked (verify). dry_run=true shows before/after without "
             "changing anything. ~20 s. Cubase 15.0.20+. Zone=yellow ([DESTRUCTIVE] for delete / replace; Edit/Undo "
             "reverts the steps)."
@@ -726,6 +749,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "length": {"type": ["string", "number"], "description": "'legato' or quarters."},
             "length_scale": {"type": "number", "minimum": 0.05, "maximum": 8},
             "new": {"type": "object", "description": "For replace: chords, bass, drums, notes, style ... as in cubase_write_midi."},
+            "swing": {"type": "number", "minimum": 50, "maximum": 75, "description": "With quantize."},
+            "controllers": _CONTROLLERS,
+            "sustain": _SUSTAIN,
             "verify": {"type": "boolean", "default": True},
             "dry_run": {"type": "boolean", "default": False},
         }, ["track", "from_bar"]),
@@ -1049,7 +1075,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("to_bar", "action", "pitch_low", "pitch_high", "transpose", "quantize", "strength", "quantize_ends",
                     "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
-                    "length", "length_scale", "new", "verify", "dry_run")
+                    "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_clear_automation":
@@ -1116,7 +1142,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("bar", "chords", "bass", "drums", "notes", "style", "rate", "voicing", "octave", "bass_octave",
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
-                    "verify", "dry_run", "file")
+                    "verify", "dry_run", "file", "controllers", "sustain")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_read_arrangement":
             from cubase_ai_bridge.arrangement import ArrangementOps
