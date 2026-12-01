@@ -3175,6 +3175,19 @@ def test_round3() -> None:
         raise AssertionError("bad pattern accepted")
     except DL.DrumLoopError:
         pass
+    # groove: the source's offsets and accents per 16th step laid onto straight notes
+    from cubase_ai_bridge.midiedit import groove_template
+
+    src = [{"start": i * 120 + (29 if i % 2 else 0), "end": i * 120 + 60, "key": 42, "vel": (120, 100, 70, 100)[i % 4],
+            "channel": 0} for i in range(16)]
+    gt = groove_template(src, 120, lambda t: (t // 1920) * 1920)
+    assert gt["offsets"][1] == 29 and gt["offsets"][2] == 0 and abs(gt["velocity"][0] - 120 / 97.5) < 1e-9, gt["offsets"]
+    straight = [{"start": i * 120, "end": i * 120 + 100, "key": 42, "vel": 100, "channel": 0} for i in range(32)]
+    out = transform(straight, groove=gt)
+    assert [n["start"] for n in out][:4] == [0, 149, 240, 389] and [n["vel"] for n in out][:4] == [123, 103, 72, 103], out[:4]
+    half = transform(straight, groove=gt, strength=50)
+    assert half[1]["start"] == 134 and half[17]["start"] == 1920 + 134, (half[1], half[17])  # every bar alike
+
     # project check findings
     from cubase_ai_bridge.health import findings_for
 

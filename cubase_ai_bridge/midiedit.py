@@ -45,7 +45,8 @@ def grid_ticks(value: Any) -> int:
 def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = None, strength: float = 100.0,
               quantize_ends: bool = False, velocity: int | None = None, velocity_scale: float | None = None,
               velocity_add: int | None = None, humanize_timing: int = 0, humanize_velocity: int = 0, seed: int = 1,
-              length: Any = None, length_scale: float | None = None, swing: float | None = None) -> list[dict[str, Any]]:
+              length: Any = None, length_scale: float | None = None, swing: float | None = None,
+              groove: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """The edited copies of notes ({'start', 'end', 'key', 'vel', 'channel'}, ticks), in this order: transpose,
     quantize (toward the grid by `strength` %; swing 50..75 delays every second grid step like an MPC's swing),
     length (legato / quarters / scale), velocity (set, scale %, add), humanize (random offsets up to the given ticks
@@ -59,7 +60,19 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
         n["key"] += int(transpose)
         if not 0 <= n["key"] <= 127:
             raise ComposeError(f"transposing {note_name(n['key'] - int(transpose))} by {transpose} leaves MIDI 0..127")
-    if quantize is not None:
+    if groove is not None:
+        # toward the grid step plus the groove's offset there, the velocity scaled by the groove's accent there
+        g = groove["grid"]
+        for n in out:
+            dur = n["end"] - n["start"]
+            bs = groove["bar_start"](n["start"])
+            i = round((n["start"] - bs) / g)
+            target = bs + i * g + groove["offsets"].get(i, 0.0)
+            n["start"] = max(0, round(n["start"] + (target - n["start"]) * strength / 100))
+            n["end"] = n["start"] + dur
+            if groove.get("velocity") and i in groove["velocity"]:
+                n["vel"] = round(n["vel"] * groove["velocity"][i])
+    elif quantize is not None:
         g = grid_ticks(quantize)
         shift = (float(swing if swing is not None else 50) / 100 - 0.5) * 2 * g  # where an odd grid step sits
         for n in out:
@@ -110,6 +123,24 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
         n["vel"] = max(1, min(127, int(n["vel"])))
         n["end"] = max(n["start"] + 1, int(n["end"]))
     return out
+
+
+def groove_template(notes: list[dict[str, Any]], grid: int, bar_start: Any, with_velocity: bool = True) -> dict[str, Any]:
+    """Timing offsets (ticks from the grid) and accents (velocity / the mean) per grid step of the bar, averaged
+    over the notes - the 'feel' of a part, to lay onto another."""
+    offs: dict[int, list[float]] = {}
+    vels: dict[int, list[float]] = {}
+    for n in notes:
+        bs = bar_start(n["start"])
+        i = round((n["start"] - bs) / grid)
+        offs.setdefault(i, []).append(n["start"] - (bs + i * grid))
+        vels.setdefault(i, []).append(n["vel"])
+    if not offs:
+        raise ComposeError("the groove source has no notes in that range")
+    mean = sum(v for vs in vels.values() for v in vs) / sum(len(vs) for vs in vels.values())
+    return {"grid": grid, "bar_start": bar_start,
+            "offsets": {i: sum(v) / len(v) for i, v in offs.items()},
+            "velocity": {i: (sum(v) / len(v)) / mean for i, v in vels.items()} if with_velocity and mean else {}}
 
 
 def _key(n: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -236,7 +267,9 @@ class MidiEditOps:
              velocity_scale: float | None = None, velocity_add: int | None = None, humanize_timing: int = 0,
              humanize_velocity: int = 0, seed: int = 1, length: Any = None, length_scale: float | None = None,
              new: dict[str, Any] | None = None, verify: bool = True, dry_run: bool = False,
-             controllers: list[dict[str, Any]] | None = None, sustain: Any = None, swing: float | None = None) -> dict[str, Any]:
+             controllers: list[dict[str, Any]] | None = None, sustain: Any = None, swing: float | None = None,
+             groove_from: str | None = None, groove_bars: list[int] | None = None,
+             groove_velocity: bool = True) -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
         if from_bar < 1 or (to_bar is not None and to_bar < from_bar):
@@ -255,6 +288,8 @@ class MidiEditOps:
             mods = None
         if swing is not None and quantize is None:
             raise self.Error("swing goes with quantize (the grid it swings, e.g. quantize='1/16', swing=60)")
+        if groove_from and quantize is None:
+            raise self.Error("groove_from goes with quantize (the grid the groove is measured on, e.g. '1/16')")
         if action == "replace" and not new:
             raise self.Error("replace needs new={chords / bass / drums / notes ...} like cubase_write_midi")
         self.pm.guard_single_project()
@@ -264,6 +299,24 @@ class MidiEditOps:
         content = self.arr.track_content(ops, track)
         tempo = content["tempo"]
         target = content["channel"]
+        groove_info = None
+        if groove_from and mods is not None:
+            src = self.arr.track_content(ops, groove_from, with_parts=False)
+            lo_t = tempo.bar_start(groove_bars[0]) if groove_bars else 0
+            hi_t = tempo.bar_start(groove_bars[1] + 1) if groove_bars and len(groove_bars) > 1 else float("inf")
+            notes_src = [n for n in src["notes"] if lo_t <= n["start"] < hi_t]
+
+            def bar_start(t: float) -> int:
+                return tempo.bar_start(int(tempo.position(t).split(".")[0]))
+
+            try:
+                mods["groove"] = groove_template(notes_src, grid_ticks(quantize), bar_start, groove_velocity)
+            except ComposeError as e:
+                raise self.Error(str(e)) from None
+            groove_info = {"from": src["channel"]["name"], "notes": len(notes_src), "steps": {
+                str(i + 1): {"offset_ticks": round(o, 1), **({"accent": round(mods["groove"]["velocity"][i], 2)}
+                                                            if i in mods["groove"]["velocity"] else {})}
+                for i, o in sorted(mods["groove"]["offsets"].items())}}
         ctrl = None
         lanes: list[dict[str, Any]] = []
         if controllers or sustain:
@@ -289,6 +342,8 @@ class MidiEditOps:
             "controller_events_kept": sum(len(g["events"]) for g in plan["groups"]) - len(plan["new_events"]),
             "note_columns": ["position", "key", "name", "length_quarters", "velocity"],
         }
+        if groove_info:
+            result["groove"] = groove_info
         if lanes:
             result["controllers"] = lanes
             result["controller_events_written"] = len(plan["new_events"])

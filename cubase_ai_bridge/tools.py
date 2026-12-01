@@ -859,7 +859,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "Edits the notes already on an instrument or MIDI track whose start lies in from_bar..to_bar (to_bar "
             "omitted: to the end; pitch_low / pitch_high narrow it): action='modify' with any of transpose "
             "(semitones), quantize ('1/16', '1/8T' ...; strength %, quantize_ends, swing 50-75 delays every second "
-            "grid step), velocity (set) / velocity_scale "
+            "grid step, groove_from=<track> takes that track's timing and accents per grid step instead), velocity "
+            "(set) / velocity_scale "
             "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
             "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
             "cubase_write_midi (chords, bass, drums, notes ...). controllers / sustain (as in cubase_write_midi) "
@@ -891,6 +892,10 @@ BRIDGE_TOOLS: list[Tool] = [
             "length_scale": {"type": "number", "minimum": 0.05, "maximum": 8},
             "new": {"type": "object", "description": "For replace: chords, bass, drums, notes, style ... as in cubase_write_midi."},
             "swing": {"type": "number", "minimum": 50, "maximum": 75, "description": "With quantize."},
+            "groove_from": {"type": "string", "description": "Track whose feel (timing off the quantize grid, accents) "
+                                                            "the notes take, by strength %."},
+            "groove_bars": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 2, "maxItems": 2},
+            "groove_velocity": {"type": "boolean", "default": True},
             "controllers": _CONTROLLERS,
             "sustain": _SUSTAIN,
             "verify": {"type": "boolean", "default": True},
@@ -1233,7 +1238,8 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("to_bar", "action", "pitch_low", "pitch_high", "transpose", "quantize", "strength", "quantize_ends",
                     "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
-                    "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing")
+                    "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing",
+                    "groove_from", "groove_bars", "groove_velocity")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_clear_automation":
