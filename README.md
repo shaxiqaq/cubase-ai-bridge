@@ -1,7 +1,7 @@
 # Cubase AI Bridge
 
 一个独立的 stdio MCP 服务，让 Claude / Codex 通过 Cubase 官方的 MIDI Remote API 操作 Cubase：
-调混音台（音量声像、前置滤波、通道 EQ、通道条、发送、新建 FX/编组通道）、加载和调节插件、读工程内容（轨道、片段、音符、速度、拍号、标记）、按和弦 / 贝斯 / 鼓型 / 音符描述写 MIDI、改已有的 MIDI（替换、删除、移调、量化、力度、人性化、时值）、编曲结构（插入 / 删除 / 复制 / 移动小节、带名字的标记）、写和读自动化（音量、声像、静音、发送、前置滤波、通道 EQ、快速控制、插件参数；渐变、LFO、步进、折线）、选音色（插件暴露的鼓组 / 风格 / 预设）、采样库索引与搜索（速度、调性、类型、明暗）、导入音频/MIDI、导出缩混并分析响度、混音体检（对比参考曲、分轨找频段掩蔽）、保存/对比/恢复混音快照、走带控制、执行快捷键命令、管理工程和轨道。共 50 个 `cubase_*` 工具。
+调混音台（音量声像、前置滤波、通道 EQ、通道条、发送、新建 FX/编组通道、接到已有通道的路由）、加载和调节插件、读工程内容（轨道、片段、音符、速度、拍号、标记）、速度轨（速度变化、渐变）和拍号、和弦轨、按和弦 / 贝斯 / 鼓型 / 音符描述写 MIDI、改已有的 MIDI（替换、删除、移调、量化、力度、人性化、时值）、编曲结构（插入 / 删除 / 复制 / 移动小节、带名字的标记）、写 / 读 / 清空自动化（音量、声像、静音、发送、前置滤波、通道 EQ、快速控制、插件参数；渐变、LFO、步进、折线）、渲染成音频、音频事件编辑（淡入淡出、切开、变调、磁带变速、拉伸、滤波、降位、切片重排）、选音色（插件暴露的鼓组 / 风格 / 预设，.vstpreset 的列出 / 保存 / 加载）、采样库索引与搜索（速度、调性、类型、明暗）、导入音频/MIDI、导出缩混并分析响度、混音体检（对比参考曲、分轨找频段掩蔽）、保存/对比/恢复混音快照、走带控制、执行快捷键命令、管理工程和轨道。共 61 个 `cubase_*` 工具。
 不模拟键盘鼠标，也不依赖 Mackie Control。
 
 工作方式：Cubase 里运行一个 MIDI Remote 脚本（`midi_remote/cubaseaibridge_aibridge.js`），
@@ -65,6 +65,16 @@ startup_timeout_sec = 60
 ```
 
 同一时间只让一个 MCP 服务连这两个 loopMIDI 端口。
+
+### 用法手册（Claude Code skill）
+
+`skills/cubase-music/SKILL.md` 写的是做一首歌时各个工具的先后顺序和工具描述里没有的经验。复制到
+`~/.claude/skills/cubase-music/`，Claude Code 在用 `cubase_*` 工具做音乐时会自动读它：
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.claude\skills\cubase-music" | Out-Null
+Copy-Item .\skills\cubase-music\SKILL.md "$HOME\.claude\skills\cubase-music\SKILL.md"
+```
 
 ## 测试
 
