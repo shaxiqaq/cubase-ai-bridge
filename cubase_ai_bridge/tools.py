@@ -398,6 +398,32 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_drum_loop",
+        description=(
+            "Builds a drum loop from one-shot samples (no drum plug-in) and imports it onto an audio track (created "
+            "if missing) from bar `bar`: pattern={drum: 'x...x...'} as in cubase_write_midi (X accent, x hit, o soft, "
+            "g ghost, . rest; `steps` per bar), kit={drum: file or words} (missing drums: the best one-shot in the "
+            "sample index whose name carries the drum's name - kick, snare, hat, open_hat, clap, rim, perc ...), "
+            "repeat, swing 50-75, humanize_ms / humanize_velocity (%) with seed, gain_db. Every hit is placed through "
+            "the tempo map. The WAV goes to the project's Audio folder; the result names the samples used. "
+            "dry_run=true only picks the kit. ~15 s. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            "bar": {"type": "integer", "minimum": 1, "default": 1},
+            "pattern": {"type": "object", "additionalProperties": {"type": "string"}},
+            "kit": {"type": "object", "additionalProperties": {"type": "string"}},
+            "repeat": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1},
+            "steps": {"type": "integer", "minimum": 1, "default": 16},
+            "swing": {"type": "number", "minimum": 50, "maximum": 75, "default": 50},
+            "humanize_ms": {"type": "number", "minimum": 0, "maximum": 30, "default": 0},
+            "humanize_velocity": {"type": "number", "minimum": 0, "maximum": 50, "default": 0},
+            "seed": {"type": "integer", "default": 1},
+            "gain_db": {"type": "number", "minimum": -24, "maximum": 12, "default": 0},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track", "pattern"]),
+    ),
+    Tool(
         name="cubase_list_sounds",
         description=(
             "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
@@ -1113,7 +1139,7 @@ PROJECT_TOOLS = {
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
-    "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness",
+    "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop",
 }
 
 
@@ -1251,6 +1277,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             return HarmonyOps(pm).analyze(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
                                           str(args.get("per", "bar")), args.get("exclude"))
+        if name == "cubase_drum_loop":
+            from cubase_ai_bridge.drumloop import DrumLoopOps
+
+            keys = ("bar", "kit", "repeat", "steps", "swing", "humanize_ms", "humanize_velocity", "seed", "gain_db", "dry_run")
+            return DrumLoopOps(pm).build(str(args["track"]), pattern=args["pattern"],
+                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_master_loudness":
             from cubase_ai_bridge.mixcheck import MixCheckOps
 

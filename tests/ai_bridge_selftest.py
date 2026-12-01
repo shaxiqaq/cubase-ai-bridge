@@ -3155,8 +3155,28 @@ def test_round3() -> None:
     fast = au._duck_points(None, {"trigger": "Kick", "from": 0, "to": -12, "release": "1/2"}, t120, 0, 1920)
     mid = [(t120.parse_position(p), v) for p, v in fast]
     assert (235, -9.062) in mid and (955, -6.062) in mid, mid  # the next hit comes mid-recovery
+    # drum loops from one-shots: picking by whole words, hits mixed at their sample positions
+    from cubase_ai_bridge import drumloop as DL
+
+    rows = [{"file": r"C:\S\Drums\Clap\Clap RepThat 1.wav", "duration_s": 0.3},
+            {"file": r"C:\S\Drums\HiHat\OpenHH Argon 1.wav", "duration_s": 0.8},
+            {"file": r"C:\S\Drums\HiHat\ClosedHH Argon 3.wav", "duration_s": 0.2},
+            {"file": r"C:\S\Snare\RevSnare Neubauten.wav", "duration_s": 0.9},
+            {"file": r"C:\S\Snare\Snare Davis 3.wav", "duration_s": 0.4}]
+    assert DL.pick_sample(rows, [set(DL.ALIASES["hat"])], "hat").endswith("ClosedHH Argon 3.wav")
+    assert DL.pick_sample(rows, [set(DL.ALIASES["open_hat"])], "open_hat").endswith("OpenHH Argon 1.wav")
+    assert DL.pick_sample(rows, [set(DL.ALIASES["snare"])], "snare").endswith("Snare Davis 3.wav")
+    click = np.zeros((100, 1))
+    click[0] = 1.0
+    y = DL.render({"k": (click, 48000)}, [("k", 0.0, 1.0), ("k", 0.5, 0.5)], 48000, 1.0)
+    assert y.shape[1] == 2 and y[0, 0] == 1.0 and y[24000, 1] == 0.5 and abs(np.sum(np.abs(y[:, 0])) - 1.5) < 1e-9
+    try:
+        DL.parse_pattern({"kick": "x..z"})
+        raise AssertionError("bad pattern accepted")
+    except DL.DrumLoopError:
+        pass
     print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start, harmony, "
-          "audio -> MIDI, ducking)")
+          "audio -> MIDI, ducking, drum loops)")
 
 
 def main() -> int:
