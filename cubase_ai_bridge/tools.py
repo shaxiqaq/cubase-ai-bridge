@@ -570,9 +570,11 @@ BRIDGE_TOOLS: list[Tool] = [
             "Analyses a WAV file (no Cubase needed): integrated loudness (LUFS, ITU-R BS.1770-4 / EBU R128), "
             "momentary and short-term maxima, loudness range (LU), sample peak and true peak (dBTP, 4x oversampled, "
             "±0.1 dB), RMS, crest factor, DC offset, clipped samples, stereo correlation and side level, energy per "
-            "band (sub .. air) and the gain to common loudness targets. Read-only, zone=green."
+            "band (sub .. air) and the gain to common loudness targets; musical=true (default) adds the tempo "
+            "(with half / double alternatives), the loop length when the file is a whole number of bars (and the exact "
+            "tempo for it) and the key. Read-only, zone=green."
         ),
-        inputSchema=_schema({"path": {"type": "string"}}, ["path"]),
+        inputSchema=_schema({"path": {"type": "string"}, "musical": {"type": "boolean", "default": True}}, ["path"]),
     ),
     Tool(
         name="cubase_read_arrangement",
@@ -890,17 +892,22 @@ BRIDGE_TOOLS: list[Tool] = [
         name="cubase_audio_to_midi",
         description=(
             "Reads the notes out of one audio event (`track` at `at`): mode='melody' (one voice: YIN pitch tracking, "
-            "notes with position, pitch, length, velocity; quantize='1/16' snaps them) or 'chords' (per bar or half "
-            "bar: chord symbol, fit, Roman numeral), plus the key. write_to=<track> writes them there "
+            "notes with position, pitch, length, velocity; quantize='1/16' snaps them), 'chords' (per bar or half "
+            "bar: chord symbol, fit, Roman numeral), plus the key, or 'drums' (kick / snare / hat hits of a drum loop "
+            "with velocities, as GM notes C1 / D1 / F#1 unless drum_notes={kick, snare, hat}). write_to=<track> "
+            "writes them there "
             "(new_track='instrument' / 'midi' + instrument to create it; through cubase_write_midi, read back). "
             "Polyphonic material in melody mode gives the strongest voice at best. WAV sources. ~15 s. Read-only "
             "unless write_to (zone=green / yellow)."
         ),
         inputSchema=_schema({
             "track": {"type": "string"}, "at": _POSITION,
-            "mode": {"type": "string", "enum": ["melody", "chords"], "default": "melody"},
+            "mode": {"type": "string", "enum": ["melody", "chords", "drums"], "default": "melody"},
             "per": {"type": "string", "enum": ["bar", "half"], "default": "bar"},
             "quantize": {"type": "string"},
+            "drum_notes": {"type": "object", "properties": {"kick": {"type": ["string", "integer"]},
+                                                            "snare": {"type": ["string", "integer"]},
+                                                            "hat": {"type": ["string", "integer"]}}},
             "write_to": {"type": "string"},
             "new_track": {"type": "string", "enum": ["instrument", "midi"]},
             "instrument": {"type": "string"},
@@ -1429,7 +1436,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             return AudioMidiOps(pm).run(str(args["track"]), args["at"], str(args.get("mode", "melody")),
                                         str(args.get("per", "bar")), args.get("write_to"), args.get("new_track"),
-                                        args.get("instrument"), args.get("quantize"))
+                                        args.get("instrument"), args.get("quantize"), args.get("drum_notes"))
         if name == "cubase_analyze_harmony":
             from cubase_ai_bridge.harmony import HarmonyOps
 
@@ -1530,11 +1537,17 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
     raise KeyError(name)
 
 
-def _analyze(path: str) -> Any:
+def _analyze(path: str, musical: bool = True) -> Any:
     from cubase_ai_bridge import analysis
 
     try:
-        return analysis.analyze(path)
+        result = analysis.analyze(path)
+        if musical:
+            from cubase_ai_bridge import musical as mus
+
+            x, rate, _ = analysis.read_wav(path)
+            result["musical"] = mus.describe(x, rate)
+        return result
     except (OSError, ValueError, RuntimeError) as e:
         raise OpError(f"cannot analyse {path}: {e}") from None
 
@@ -1556,7 +1569,7 @@ def _run(name: str, args: dict[str, Any]) -> Any:
     if name == "cubase_search_commands":
         return {"commands": command_table.search(str(args["query"]), int(args.get("limit", 25)))}
     if name == "cubase_analyze_audio":
-        return _analyze(str(args["path"]))
+        return _analyze(str(args["path"]), bool(args.get("musical", True)))
     if name in ("cubase_index_samples", "cubase_find_samples"):
         from cubase_ai_bridge import samples
 

@@ -38,6 +38,7 @@ ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
 DECLICK_S = 0.002
+TICK_SLACK = 2  # ticks: DAWproject beat positions converted to ticks are a hair off
 MAX_PROCESS_S = 600.0
 
 
@@ -337,10 +338,14 @@ class AudioEditOps:
         return ch, mixer
 
     def _clips(self, dp: Any) -> dict[str, list[dict[str, Any]]]:
-        return {t["name"]: [c for c in t["clips"] if c["end"] is not None] for t in dp.tracks}
+        out: dict[str, list[dict[str, Any]]] = {}
+        for t in dp.tracks:  # several tracks (or lanes) of one name: all their events
+            out.setdefault(t["name"], []).extend(c for c in t["clips"] if c["end"] is not None)
+        return out
 
     def _event(self, exp: dict[str, Any], name: str, at: int) -> dict[str, Any]:
-        clips = [c for c in self._clips(exp["dp"]).get(name, []) if c["start"] <= at < c["end"]]
+        # DAWproject positions are beats: as ticks they come out a hair off (36480.001 for bar 20)
+        clips = [c for c in self._clips(exp["dp"]).get(name, []) if c["start"] - TICK_SLACK <= at < c["end"] - TICK_SLACK]
         tempo = exp["tempo"]
         if not clips:
             raise self.Error(f"no event on {name!r} at {tempo.position(at)}",
@@ -421,7 +426,7 @@ class AudioEditOps:
         tempo = exp["tempo"]
         at_tick = self._position(tempo, at)
         parts = self._parts(ops, exp, ch)
-        hits = [p for p in parts if p["start"] <= at_tick < p["end"]]
+        hits = [p for p in parts if p["start"] - TICK_SLACK <= at_tick < p["end"] - TICK_SLACK]
         if len(hits) != 1:
             raise self.Error(f"{'several parts overlap' if hits else 'no part'} on {ch['name']!r} at {tempo.position(at_tick)}",
                              [[tempo.position(p["start"]), tempo.position(p["end"])] for p in parts][:30])

@@ -284,12 +284,24 @@ class AudioMidiOps:
                     pass
 
     def run(self, track: str, at: Any, mode: str = "melody", per: str = "bar", write_to: str | None = None,
-            new_track: str | None = None, instrument: str | None = None, quantize: Any = None) -> dict[str, Any]:
+            new_track: str | None = None, instrument: str | None = None, quantize: Any = None,
+            drum_notes: dict[str, Any] | None = None) -> dict[str, Any]:
         from cubase_ai_bridge.analysis import read_wav
         from cubase_ai_bridge.harmony import key_of, roman
+        from cubase_ai_bridge.musical import DRUM_NOTES
 
-        if mode not in ("melody", "chords"):
-            raise self.Error("mode is 'melody' (one voice) or 'chords'")
+        if mode not in ("melody", "chords", "drums"):
+            raise self.Error("mode is 'melody' (one voice), 'chords' or 'drums' (kick / snare / hat hits)")
+        mapping = dict(DRUM_NOTES)
+        if drum_notes:
+            from cubase_ai_bridge.compose import ComposeError, pitch
+
+            if set(drum_notes) - set(DRUM_NOTES):
+                raise self.Error(f"drum_notes keys are {', '.join(DRUM_NOTES)}")
+            try:
+                mapping.update({k: pitch(v) for k, v in drum_notes.items()})
+            except ComposeError as e:
+                raise self.Error(str(e)) from None
         if per not in ("bar", "half"):
             raise self.Error("per is 'bar' or 'half'")
         self.pm.guard_single_project()
@@ -331,7 +343,28 @@ class AudioMidiOps:
         result: dict[str, Any] = {"track": ch["name"], "event": [tempo.position(s), tempo.position(e)], "mode": mode}
         key = None
         notes: list[dict[str, Any]] = []
-        if mode == "melody":
+        if mode == "drums":
+            from cubase_ai_bridge.musical import drum_hits
+
+            for h in drum_hits(seg, rate):
+                t_on = round(tempo.seconds_to_ticks(sec0 + h["t"]))
+                notes.append({"start": t_on, "end": t_on + PPQ // 4, "key": mapping[h["drum"]], "vel": h["velocity"],
+                              "drum": h["drum"]})
+            if quantize is not None:
+                from cubase_ai_bridge.midiedit import grid_ticks
+
+                g = grid_ticks(quantize)
+                for n in notes:
+                    n["start"] = round(n["start"] / g) * g
+                    n["end"] = n["start"] + PPQ // 4
+            result["hits"] = {d: {"count": sum(1 for n in notes if n["drum"] == d), "note": _name(mapping[d])}
+                              for d in DRUM_NOTES}
+            result["notes"] = [[tempo.position(n["start"]), n["key"], n["drum"], n["vel"]] for n in notes][:300]
+            result["note_columns"] = ["position", "key", "drum", "velocity"]
+            result["notes_found"] = len(notes)
+            result["how"] = ("onsets per band, each labelled by the band that rose most (kick < 150 Hz, snare 150 Hz - "
+                             "4 kHz, hats > 9 kHz); a hat on a snare hit is usually heard as the snare")
+        elif mode == "melody":
             found = melody(seg, rate)
             key = key_of(weights_of_notes(found)) if found else None
             result["key"] = key
@@ -380,7 +413,7 @@ class AudioMidiOps:
         if write_to:
             from cubase_ai_bridge.compose import ComposeOps
 
-            if mode == "melody":
+            if mode in ("melody", "drums"):
                 if not notes:
                     raise self.Error("no notes were found to write")
                 bar = int(tempo.position(notes[0]["start"]).split(".")[0])

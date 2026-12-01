@@ -3401,8 +3401,72 @@ def test_round4() -> None:
     assert [(s, e) for s, e, _ in split["tracks"]["Pad"]["clips"]] == [(0, 1920), (1920, 3840), (3840, 7680)]
     copied = expect_copy(split, 1920, 3840, 19200)
     assert [(s, e) for s, e, _ in copied["tracks"]["Pad"]["clips"]][-1] == (19200, 21120)
+
+    # musical analysis: tempo and loop length of a drum loop, no tempo for pads, key only with harmony, drum hits
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import musical as MU
+
+    sr = 48000
+    rng = np.random.default_rng(5)
+
+    def drum_loop(bpm, bars):
+        beat = 60 / bpm
+        total = int(round(bars * 4 * beat * sr))
+        y = np.zeros(total)
+        truth = []
+        for step in range(bars * 16):
+            t = step * beat / 4
+            i = int(round(t * sr))
+            for name, on in (("kick", step % 16 in (0, 8, 10)), ("snare", step % 16 in (4, 12)), ("hat", step % 2 == 0)):
+                if not on:
+                    continue
+                n = int(0.3 * sr)
+                tt = np.arange(n) / sr
+                if name == "kick":
+                    sig = np.sin(2 * np.pi * (50 + 100 * np.exp(-tt * 30)) * tt) * np.exp(-tt * 12)
+                elif name == "snare":
+                    noise = sg.sosfilt(sg.butter(2, [800, 8000], btype="bandpass", fs=sr, output="sos"), rng.standard_normal(n))
+                    sig = (0.5 * np.sin(2 * np.pi * 190 * tt) + 0.6 * noise) * np.exp(-tt * 18)
+                else:
+                    noise = sg.sosfilt(sg.butter(4, 7000, btype="highpass", fs=sr, output="sos"), rng.standard_normal(n))
+                    sig = 0.35 * noise * np.exp(-tt * 60)
+                m = min(n, total - i)
+                y[i:i + m] += sig[:m]
+                truth.append((t, name))
+        return np.stack([y, y], 1) * 0.5, truth
+
+    def pads(bpm, prog):
+        out = []
+        for keys in prog:
+            tt = np.arange(int(round(4 * 60 / bpm * sr))) / sr
+            sig = sum((0.5 ** h) * np.sin(2 * np.pi * (h + 1) * 440 * 2 ** ((k - 69) / 12) * tt) for k in keys for h in range(4))
+            out.append(sig * np.minimum(1, tt * 40) * np.exp(-tt * 0.8))
+        y = np.concatenate(out)
+        return np.stack([y, y], 1) * 0.2 / np.abs(y).max()
+
+    loop, truth = drum_loop(97, 2)
+    d = MU.describe(loop, sr)
+    assert abs(d["tempo"]["bpm"] - 97) < 0.5 and d["loop"] == {"bars": 2, "bpm": 97.0, "beats_per_bar": 4}, d
+    assert d["key"]["key"] is None and d["beats"] == 8.0, d  # drums have no key
+    amfcg = pads(100, [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]])
+    d = MU.describe(amfcg, sr)
+    assert d["tempo"]["bpm"] is None and d["key"]["key"] == "C major", d  # pads: no pulse, a key
+    d = MU.describe(np.concatenate([loop[:len(amfcg)], np.zeros((max(0, len(amfcg) - len(loop)), 2))]) + amfcg, sr)
+    assert d["tempo"]["bpm"] is not None and d["key"]["key"] == "C major", d
+    assert MU.loop_fit(4 * 4 * 60 / 128.0, 127.4) == {"bars": 4, "bpm": 128.0, "beats_per_bar": 4}
+    assert MU.loop_fit(5.3, 97.0) is None  # 2.14 bars (1.07 at half, 4.28 at double): not a loop
+    hits = MU.drum_hits(loop, sr)
+    for drum in ("kick", "snare", "hat"):
+        want = [t for t, n in truth if n == drum]
+        got = [h["t"] for h in hits if h["drum"] == drum]
+        found = sum(1 for t in want if any(abs(g - t) < 0.02 for g in got))
+        extra = sum(1 for g in got if not any(abs(g - t) < 0.02 for t in want))
+        assert found >= len(want) - (2 if drum == "hat" else 0) and extra == 0, (drum, found, len(want), extra)
+    assert all(30 <= h["velocity"] <= 127 for h in hits)
     print("  round 4 OK (gain staging level over active passages, effect chain names and parameter writes, choice "
-          "values at k/(n-1), reference EQ fit, MIDI file ranges in and out, structure read-back)")
+          "values at k/(n-1), reference EQ fit, MIDI file ranges in and out, structure read-back, tempo / loop / key, "
+          "drum hits)")
 
 def main() -> int:
     print("ai_bridge selftest")
