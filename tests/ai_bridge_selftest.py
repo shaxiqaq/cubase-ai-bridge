@@ -797,6 +797,9 @@ class FakeDesk:
     def launch_with(self, path: str) -> None:
         self.projects.append(Path(path).stem)
 
+    def file_released(self, path) -> bool:
+        return True
+
 
 def _pos_key(pos: str) -> float:
     bar, beat, six, tick = (float(x) for x in pos.replace(" ", "").split("."))
@@ -1835,6 +1838,84 @@ def test_compose() -> None:
     print("  compose (chords / bass / drums / notes -> MIDI part on the target track, read back) OK")
 
 
+def test_mixcheck() -> None:
+    import tempfile
+
+    import numpy as np
+    from scipy import signal
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import mixcheck as M
+    from cubase_ai_bridge.project import ProjectError, ProjectOps
+
+    fs = 48000
+    t = np.arange(fs * 4) / fs
+    rng = np.random.default_rng(3)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+
+        def wav(name: str, x) -> Path:
+            path = tmp / name
+            wavfile.write(path, fs, np.stack([x, x], axis=1).astype(np.float32))
+            return path
+
+        # a 1 kHz sine lands in the 1 kHz third-octave band; PLR = true peak - loudness
+        p = M.profile(wav("sine.wav", 0.5 * np.sin(2 * np.pi * 1000 * t)))
+        assert max(range(len(M.CENTERS)), key=lambda i: p["bands_db"][i] or -999) == M.CENTERS.index(1000), p["bands_db"]
+        assert p["plr_db"] == round(p["true_peak_dbtp"] - p["lufs"], 1) and p["correlation"] == 1.0
+        # tonal balance: +6 dB in 60-250 Hz against the same noise is the main difference
+        ref = signal.lfilter([0.049922035, -0.095993537, 0.050612699, -0.004408786],
+                             [1, -2.494956002, 2.017265875, -0.522189400], rng.standard_normal(t.size))
+        ref = 0.2 * ref / np.max(np.abs(ref))
+        mix = ref + 2.0 * signal.sosfilt(signal.butter(2, [60, 250], "band", fs=fs, output="sos"), ref)
+        c = M.compare(M.profile(wav("mix.wav", mix)), M.profile(wav("ref.wav", ref)))
+        assert c["main_differences"][0].startswith("bass +") and c["tonal_balance"]["by_region_vs_rest_db"]["bass"] > 6, c
+        assert abs(c["tonal_balance"]["by_region_vs_rest_db"]["presence"]) < 2 and c["loudness_lufs"]["difference"] > 0, c
+        same = M.compare(M.profile(tmp / "ref.wav"), M.profile(tmp / "ref.wav"))
+        assert same["main_differences"] == [] and same["loudness_lufs"]["difference"] == 0.0
+        # masking: kick and bass share 63 Hz at similar levels; the hat lives elsewhere; a quiet overlap does not count
+        lv = {n: [-95.0] * len(M.CENTERS) for n in ("kick", "bass", "hat", "pad")}
+        for n, k, v in (("kick", 3, -10), ("kick", 4, -9), ("bass", 4, -12), ("bass", 5, -11), ("bass", 6, -10),
+                        ("hat", 26, -20), ("hat", 27, -18), ("pad", 4, -40), ("pad", 15, -20)):
+            lv[n][k] = v
+        m = M.masking(lv)
+        assert [(x["tracks"], x["from_hz"], x["to_hz"]) for x in m] == [(["kick", "bass"], 56, 71)], m
+
+    # the Cubase side: export into .ai_mixchecks, history, reference, snapshot, stems with solo put back
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        project = Path(tmp_name) / "AIBridge_Test"
+        project.mkdir()
+        client = BridgeClient(transport_factory=fake)
+        client.project_path = str(project / "AIBridge_Test.cpr")
+        pm = ProjectOps(client, desk=FakeMediaDesk(fake, project))
+        ops = pm._ops()
+        checks = M.MixCheckOps(pm)
+        refwav = Path(tmp_name) / "ref.wav"
+        wavfile.write(refwav, fs, np.stack([0.1 * np.sin(2 * np.pi * 100 * t)] * 2, axis=1).astype(np.float32))
+        r = checks.check(1, 3, reference=str(refwav), label="vorher")
+        assert Path(r["file"]).parent == project / ".ai_mixchecks" / "audio" and r["mix"]["lufs"] == -23.0, r
+        assert "vs_previous" not in r and r["vs_reference"]["loudness_lufs"]["reference"] is not None, r
+        assert Path(r["saved"]).name.endswith("_vorher.json")
+        ops.set_channel("Drums", solo=True)
+        r = checks.check(1, 3, label="nachher", snapshot="mc1", stems=["Bass", "钢琴 Piano"])
+        assert r["vs_previous"]["previous"] == "vorher" and r["vs_previous"]["lufs"] == 0.0, r["vs_previous"]
+        assert Path(r["snapshot"]) == project / ".ai_snapshots" / "mc1.json", r
+        tracks = r["stems"]["tracks"]
+        assert set(tracks) == {"Bass", "钢琴 Piano"} and tracks["Bass"]["strongest_band"] == "1 kHz", tracks
+        assert r["stems"]["masking"][0]["tracks"] == ["Bass", "钢琴 Piano"], r["stems"]["masking"]
+        assert [x["name"] for x in ops.list_channels()["tracks"] if x["solo"]] == ["Drums"]  # solos put back
+        left = sorted(f.name for f in (project / ".ai_mixchecks" / "audio").iterdir())
+        assert len(left) == 2 and all(f.startswith("mixcheck_") for f in left), left  # stem files removed
+        try:
+            checks.check(1, None)
+        except ProjectError as e:
+            assert "both start and end" in str(e)
+        else:
+            raise AssertionError("start without end must fail")
+    print("  mix check (balance vs reference, history, stems + masking) OK")
+
+
 def test_analysis() -> None:
     import tempfile
 
@@ -1968,7 +2049,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_mixcheck, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

@@ -240,6 +240,19 @@ def in_place_edit(project_hwnd: int | None = None) -> int | None:
     return None
 
 
+def file_released(path: str | Path) -> bool:
+    """True when no other process has the file open (an exclusive open succeeds): Cubase has finished writing it."""
+    import pywintypes
+    import win32file
+
+    try:
+        handle = win32file.CreateFile(str(path), win32file.GENERIC_READ, 0, None, win32file.OPEN_EXISTING, 0, None)
+    except pywintypes.error:
+        return False
+    handle.Close()
+    return True
+
+
 def close_window(hwnd: int) -> None:
     win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
 

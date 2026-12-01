@@ -565,7 +565,7 @@ class ArrangementOps:
                 size = path.stat().st_size
                 if size != last:
                     last, since = size, time.monotonic()
-                elif size > 0 and time.monotonic() - since >= 1.0 and valid(path):
+                elif size > 0 and time.monotonic() - since >= 1.0 and valid(path) and self.desk.file_released(path):
                     return answered
             elif time.monotonic() - t0 > 10 and any(d.hwnd == picker.hwnd for d in self.desk.dialogs()):
                 raise self.Error(f"{why}: the save picker is still open (path refused?)", {"path": str(path)})

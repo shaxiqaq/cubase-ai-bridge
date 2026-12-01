@@ -374,6 +374,28 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_mix_check",
+        description=(
+            "Mix check over start..end (bar numbers or time strings; default the cycle locators): exports the "
+            "section to <project>/.ai_mixchecks/audio and measures it (LUFS, true peak, PLR, LRA, crest, short-term "
+            "loudness spread, width per region, 1/3-octave balance). reference=<wav> compares loudness-matched tonal "
+            "balance, dynamics and width with that track and lists the main differences. Each check is saved; the "
+            "next one reports what changed since. snapshot=<name> also saves a mix snapshot. stems='all' or a list "
+            "of tracks: solos each one in turn, exports and measures it, and lists frequency ranges where two tracks "
+            "mask each other (solo states are put back; stem files are deleted unless keep_stems). Export runs "
+            "faster than real time (~4 s for 10 s of audio). Zone=yellow (writes files only)."
+        ),
+        inputSchema=_schema({
+            "start": {"type": ["integer", "string"]},
+            "end": {"type": ["integer", "string"]},
+            "reference": {"type": "string", "description": "Path of a reference WAV."},
+            "label": {"type": "string"},
+            "snapshot": {"type": "string"},
+            "stems": {"type": ["string", "array"], "description": "'all' or track names."},
+            "keep_stems": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_snapshot_save",
         description=(
             "Saves the mix of the open project as a named snapshot (<project>/.ai_snapshots/<name>.json): for every "
@@ -599,7 +621,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check",
 }
 
 
@@ -656,6 +678,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                 return snaps.diff(str(args["a"]), args.get("b"))
             if name == "cubase_snapshot_restore":
                 return snaps.restore(str(args["name"]), bool(args.get("confirm", False)))
+        if name == "cubase_mix_check":
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            return MixCheckOps(pm).check(args.get("start"), args.get("end"), args.get("reference"), args.get("label"),
+                                         args.get("snapshot"), args.get("stems"), bool(args.get("keep_stems", False)))
         if name == "cubase_write_midi":
             from cubase_ai_bridge.compose import ComposeOps
 
