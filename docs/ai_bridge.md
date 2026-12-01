@@ -64,6 +64,9 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_import_midi` | 导入 MIDI 文件到当前工程（"创建新工程？"自动选"否"），文件里的轨道变成新 MIDI 轨，按文件自身时间放（文件开头 = 第 1 小节）；`name` 给唯一的新轨改名 |
 | `cubase_export_mixdown` | 导出总混：`start`/`end` 设定左右定位器（不给就用现有定位器），`name` 文件名，文件在 `<工程>\Mixdown`，给 `folder` 就移过去；同名文件默认"创建唯一文件名称"，`overwrite=true` 才覆盖；`analyze=true` 顺带分析。格式用导出窗口里现有的设置 |
 | `cubase_mix_check` | 混音体检：把 `start`–`end`（小节号或时间，默认用循环定位器）导出到 `<工程>\.ai_mixchecksudio` 并测量（LUFS、真峰值、PLR、LRA、峰均比、短期响度分布、各频段宽度、1/3 倍频程平衡）。`reference` 给一个参考 WAV：按响度对齐后比较音色平衡、动态、宽度，列出最主要的差异（`main_differences`，频段按“相对其余频谱”计）。每次体检存一份 JSON，下一次自动报告变化（`vs_previous`）。`snapshot` 顺带存一个混音快照。`stems="all"` 或轨道列表：逐条独奏导出、测量，找出两条轨在同一频段“都很强、电平又接近”的掩蔽范围；独奏状态会还原，分轨文件默认删掉（`keep_stems`） |
+| `cubase_list_sounds` | 列出插件以参数形式提供的音色选择（名字像 Kit / Style / Preset / Program / Patch / Bank 的离散参数）和全部选项、当前值，例如 UJAM Beatmakers 的 Kit（10 种）和 Style（20 种）。用 `cubase_set_plugin_param(param=..., display=<选项>)` 设置，选项名写一部分也行。只在自己窗口里提供预设的插件（Surge XT、EZkeys、XO、FabFilter……）会报告"没有"：桥接从不打开插件窗口 |
+| `cubase_index_samples` | 分析文件夹里的 WAV / AIFF（不需要 Cubase）：速度（整拍剪好的 loop 会对齐到精确值）、调性（或单音的音高，例如 808 的根音）、loop / 单发 / 持续音、时长、响度 LUFS、明暗（频谱质心）、低频占比。结果存在 `%LOCALAPPDATA%\CubaseAIBridge\samples.json`，没变的文件不再分析；`max_seconds` 限制一次的时间（再调一次接着做） |
+| `cubase_find_samples` | 在采样索引里找：`bpm`（± `bpm_tolerance`，默认也算半速 / 倍速）、`key`（`"A minor"`、`"Am"`、`"F#"`，默认也算关系大小调）、`kind`、`min_s`/`max_s`、`brightness`（dark / bright，相对整个索引）、`words`（路径里都要有）、`folder`。按匹配程度排序；用 `cubase_import_audio` 导入 |
 | `cubase_analyze_audio` | 分析 WAV（不需要 Cubase）：综合响度 LUFS（ITU-R BS.1770-4 / EBU R128）、瞬时/短期最大值、响度范围 LRA、采样峰值、真峰值 dBTP（4 倍过采样，±0.1 dB）、RMS、峰均比、直流偏移、削波采样数、立体声相关性和侧/中比、各频段能量占比、到常见目标（-14/-16/-23 LUFS）需要的增益 |
 
 **混音与插件**
@@ -179,9 +182,20 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - 结果（每次约 27–34 秒，大部分是前后两次读取）：加位置标记和循环标记（带名字）、在第 3 小节插入一小节、删掉它、把第 2–3 小节叠加复制到第 13 小节、复制第 3–4 小节到第 6 小节（先腾位置）、把第 2–3 小节移到第 15 小节、只把编辑C 的第 13–14 小节音符复制到第 20 小节、把它第 4 小节的音移到第 22 小节——每次读回都和预期一致，标记的移动也对（例如 5→3、9→11→9）。往音频轨上做"只按音符"复制被拒绝。
 - 扫标记时 `Locate Next Marker` 还会停在最后一个事件的结尾，那个位置不再被当成标记报出。
 
+## 选音色 / 采样库实测（2026-12-01，测试曲02）
+
+- 预设入口逐个试过：`Preset/Track Preset: Open Browser` 打开的是自绘窗口（"结果"），`Mixer/Load FX Chain Preset for Selected Channel` 和 `Preset/Open Browser` 通过桥接执行没有反应，MIDI Remote API 里也没有预设函数。本机 27 个乐器里，只有 UJAM Beatmakers 把音色选择做成了带名字的离散参数（Kit、Style）；Arturia Stage-73 V2 的 "Next / Previous Preset" 参数和 VST 的 ProgramChange 参数设了也不换音色；Surge XT、EZkeys 2、XO、Kick 2、FabFilter One / Twin 3、DecentSampler 都没有这类参数。
+- BM-COZY：列出 Kit 10 种、Style 20 种（不到 1 秒），按名字换 Kit = Dusty、Style = "Burnt Toast"（只写一部分名字）都读回确认。
+- 顺带修了两处：路由保护（不扫"索引型"参数）原来也拦住了插件参数——很多插件的 plain 值等于 0..1 值，被误判；现在只对混音器对象这样判断。用部分名字扫到选项后，按扫到的那个选项核对，不再拿请求的文字去比。
+- 装载很慢或卡住的插件：装载请求 15 秒没回音时，工具会看有没有插件自己弹的窗口（Addictive Drums 2 找不到音色库时会弹一个"确定 / 取消"的警告框，把 Cubase 挡住，桥接一直没有回音），有就把内容报出来让人处理；没有就最多等 90 秒（XO 装载约 17 秒）。
+- 采样分析用合成信号核对：85 / 92 / 74 / 120 BPM 的 loop 都测成精确值，A 小调、C 大调和弦测对，噪声、底鼓单发不报速度也不报调性；每个文件约 20–60 毫秒。生成的 loop 经 `cubase_find_samples(bpm=92, kind="loop")` 找到后用 `cubase_import_audio` 导到 Pad 第 5 小节，读回位置正确。
+- 导入时 Cubase 复制文件会弹"正在复制文件..."（只有"中断"按钮），原来被当成需要回答的对话框而报错（其实导入成功了）；现在按进度窗口等待。
+
 ## 已知限制
 
 - **混音体检**：分轨靠逐条独奏导出，时间约等于轨数 × 单次导出；独奏时发往 FX 通道的效果声按 Cubase 自己的独奏规则处理。参考曲只读 WAV（MP3 等先转成 WAV）。掩蔽是按整段频谱能量的粗判（不分时间先后），提示“可能打架”的范围，最后要靠耳朵确认。
+- **选音色**：只能选插件以参数形式提供的音色；插件自己窗口里的预设、磁盘上的 .vstpreset、Cubase 的预设浏览器都碰不到。列出选项时会把选项过一遍（插件可能短暂加载每一个），之后恢复原值。
+- **采样库**：只分析 WAV 和不压缩的 AIFF（MP3 / FLAC 等要先转换）；每个文件只看前 30 秒。速度和调性是估计值：没有明显节拍的素材不给速度，和声不清楚或太短（< 1 秒）的不给调性。
 - **编曲结构**：插入 / 删除 / 复制 / 移动作用于所有轨（包括音频）；只对部分轨做时只能按音符（乐器 / MIDI 轨）。速度、拍号变化跟不跟着移动没有验证过（API 碰不到速度轨）。复制时标记不跟着复制。标记名能写不能读。
 - **改 MIDI**：被重写的片段变成"从第一个音到最后一个音结尾"，片段名字和颜色不保留；Note Expression 等 MIDI 文件装不下的数据会丢失。同一条轨上本来就重叠的片段无法单独选中，工具会拒绝。一次编辑在 Cubase 里是好几步撤销（删片段、导入、移动、删临时轨）。
 - **写 MIDI**：新音符作为一个新片段加到目标轨，不会替换或删除那里原有的音符（重叠的片段会一起发声）。一次只写一条轨；钢琴、贝斯、鼓分几次调用。音符全部在 MIDI 通道 1。

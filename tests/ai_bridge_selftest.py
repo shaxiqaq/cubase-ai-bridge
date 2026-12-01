@@ -861,6 +861,7 @@ class FakeMediaDesk(FakeDesk):
         self.extra = [d for d in self.extra if d.hwnd != hwnd]
 
     def _place_audio(self) -> None:
+        self.progress = 3  # the copy progress window ('正在复制文件...', Abort only) shows for a few polls
         cb = self.cubase
         self.events.setdefault(cb.selected, []).append(int(_pos_key(cb.times["pos"])))
         self.pool.add(self.picked)
@@ -896,6 +897,9 @@ class FakeMediaDesk(FakeDesk):
 
     def dialogs(self) -> list:
         out = super().dialogs() + list(self.extra)
+        if getattr(self, "progress", 0) > 0:
+            self.progress -= 1
+            out.append(FakeDialog(5460, "正在复制文件...", {"中断": 5461}))
         if self.export_open and not self.export_hidden:
             out.append(FakeDialog(self.EXPORT, "导出音频缩混"))
         return out
@@ -1507,6 +1511,8 @@ def test_direct_plugins() -> None:
     assert r["ok"] and r["method"] == "bisect" and r["after"].startswith("25.0"), r
     r = ops.set_plugin_param("Bass", 1, "Type 1", display="Cut")
     assert r["ok"] and r["method"] == "sweep" and r["after"] == "Cut", r
+    r = ops.set_plugin_param("Bass", 1, "Type 1", display="pea")  # part of a name: the option containing it
+    assert r["ok"] and r["after"] == "Peak", r
     try:
         ops.set_plugin_param("Bass", 1, "Type 1", display="Notch")
     except OpError as e:
@@ -2256,6 +2262,105 @@ def test_mixcheck() -> None:
     print("  mix check (balance vs reference, history, stems + masking) OK")
 
 
+def test_samples_and_sounds() -> None:
+    import tempfile
+
+    import numpy as np
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import samples as SM
+    from cubase_ai_bridge import sounds as SO
+
+    fs = 44100
+    rng = np.random.default_rng(5)
+
+    def beat(bpm: float, beats: int) -> "np.ndarray":
+        n = int(round(beats * 60 / bpm * fs))
+        x = np.zeros(n)
+        for b in range(beats * 2):
+            i = int(b * 30 / bpm * fs)
+            k = np.arange(min(3000, n - i))
+            x[i:i + k.size] += (1.0 if b % 2 == 0 else 0.3) * np.exp(-k / 400) * np.sin(2 * np.pi * (55 if b % 4 == 0 else 1800) * k / fs)
+        return 0.5 * x / np.max(np.abs(x))
+
+    def chords(prog: list[list[int]], secs: float = 2.0) -> "np.ndarray":
+        t = np.arange(int(secs * fs)) / fs
+        x = np.concatenate([sum(np.sin(2 * np.pi * 440 * 2 ** ((m - 69) / 12) * t) for m in c) * np.exp(-t * 0.5) for c in prog])
+        return 0.3 * x / np.max(np.abs(x))
+
+    with tempfile.TemporaryDirectory() as tmp_name:
+        root = Path(tmp_name) / "样本"
+        (root / "Loops").mkdir(parents=True)
+        files = {"Loops/dusty_85.wav": beat(85, 8), "Loops/fast_120.wav": beat(120, 16),
+                 "am_keys.wav": chords([[57, 60, 64], [62, 65, 69], [64, 68, 71], [57, 60, 64]]),
+                 "c_pad.wav": chords([[60, 64, 67], [65, 69, 72]], 3.0), "hit.wav": beat(120, 1)[: fs // 3],
+                 "noise.wav": 0.2 * rng.standard_normal(fs * 3)}
+        for rel, x in files.items():
+            wavfile.write(root / rel, fs, np.stack([x, x], axis=1).astype(np.float32))
+        (root / "notes.txt").write_text("not audio")
+        a = SM.analyse(root / "Loops/dusty_85.wav")
+        assert a["bpm"] == 85.0 and a["kind"] == "loop" and a["key"] is None, a
+        assert SM.analyse(root / "Loops/fast_120.wav")["bpm"] == 120.0
+        k = SM.analyse(root / "am_keys.wav")
+        assert k["key"] == "A minor" and k["bpm"] is None and k["kind"] == "sustained", k
+        assert SM.analyse(root / "c_pad.wav")["key"] == "C major"
+        h = SM.analyse(root / "hit.wav")
+        assert h["kind"] == "one-shot" and h["key"] is None and h["bpm"] is None, h
+        n = SM.analyse(root / "noise.wav")
+        assert n["bpm"] is None and n["key"] is None and n["centroid_hz"] > 3000, n
+        assert [SM.parse_key(x) for x in ("Am", "A minor", "f#m", "Bb", "Eb major")] == \
+            [(9, "minor"), (9, "minor"), (6, "minor"), (10, "major"), (3, "major")]
+
+        idx = Path(tmp_name) / "samples.json"
+        r = SM.index_folders([str(root)], path=idx)
+        assert r["analysed"] == 6 and r["failed"] == 0 and r["files_in_index"] == 6, r
+        assert SM.index_folders([str(root)], path=idx)["analysed"] == 0  # nothing changed: nothing analysed again
+        (root / "noise.wav").unlink()
+        assert SM.index_folders([str(root)], path=idx)["removed"] == 1
+
+        def names(**kw):
+            return [Path(x["file"]).name for x in SM.find(path=idx, **kw)["results"]]
+
+        assert names(bpm=84) == ["dusty_85.wav"] and names(bpm=60, bpm_tolerance=1) == ["fast_120.wav"]  # half time
+        assert names(bpm=60, bpm_tolerance=1, half_double=False) == []
+        assert names(key="C major") == ["c_pad.wav", "am_keys.wav"] and names(key="Am", relative=False) == ["am_keys.wav"]
+        assert names(kind="one-shot") == ["hit.wav"] and names(words="loops dusty") == ["dusty_85.wav"]
+        assert names(max_s=4) == ["hit.wav"]
+        try:
+            SM.index_folders([str(root / "nope")], path=idx)
+        except ValueError as e:
+            assert "not a folder" in str(e)
+        else:
+            raise AssertionError("a missing folder must fail")
+        assert SM.find(path=Path(tmp_name) / "empty.json")["results"] == []
+
+    # sound choices: named discrete parameters only
+    params = [{"title": "Kit", "type": "discrete", "tag": 1}, {"title": "Style", "type": "discrete", "tag": 2},
+              {"title": "Filter 1 Style", "type": "discrete", "tag": 3}, {"title": "VST_ProgramChange_0", "type": "discrete", "tag": 4},
+              {"title": "Select Preset", "type": "continuous", "tag": 5}, {"title": "Kit Level", "type": "continuous", "tag": 6},
+              {"title": "Preset", "type": "discrete", "tag": 7}]
+    assert [p["title"] for p in SO.sound_parameters(params)] == ["Kit", "Style", "Preset"]
+
+    class StubClient:
+        def rows(self, op, **kw):
+            return [{"d": d, "p": i / 3} for i, d in enumerate(("Dusty", "Velvet", "Phono"))] if kw["tag"] == 1 else []
+
+    class StubDirect:
+        c = StubClient()
+
+        def _plugin_params(self, channel, insert):
+            ref = type("Ref", (), {"label": lambda self: {"name": channel}})()
+            return ref, {"slot": "instrument", "plugin_id": 9, "plugin": "BM-COZY"}, params[:1]
+
+        def call(self, fn, *a):
+            return "Velvet"
+
+    r = SO.list_sounds(type("Ops", (), {"direct": StubDirect()})(), "Drums")
+    assert r["sounds"] == [{"parameter": "Kit", "current": "Velvet", "count": 3, "options": ["Dusty", "Velvet", "Phono"]}], r
+    assert "cubase_set_plugin_param" in r["how"]
+    print("  samples (tempo / key / kind, index, search) + plug-in sound choices OK")
+
+
 def test_analysis() -> None:
     import tempfile
 
@@ -2389,7 +2494,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_mixcheck, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_mixcheck, test_samples_and_sounds, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

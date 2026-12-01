@@ -305,6 +305,55 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_list_sounds",
+        description=(
+            "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
+            "...), with every option and the current one, e.g. UJAM Beatmakers' 'Kit' and 'Style'; set one with "
+            "cubase_set_plugin_param(param=..., display=<option>). Plug-ins that keep their presets only in their own "
+            "window (Surge XT, EZkeys, XO, FabFilter ...) report none: the bridge never opens plug-in windows. "
+            "Listing steps through the choices once (the value is put back). Cubase 15.0.20+. Zone=green."
+        ),
+        inputSchema=_schema({"channel": _CHANNEL, "insert": _INSERT}, ["channel"]),
+    ),
+    Tool(
+        name="cubase_index_samples",
+        description=(
+            "Analyses the WAV / AIFF files below the given folders (no Cubase needed): tempo (BPM, snapped for loops cut "
+            "to whole beats), key (or the note of a single-note sound), loop / one-shot / sustained, length, loudness "
+            "(LUFS), brightness (spectral centroid), low end. Results are kept in %LOCALAPPDATA%\\CubaseAIBridge\\"
+            "samples.json; unchanged files are not analysed again. max_seconds limits one call (call again to go on). "
+            "Zone=green (writes the index only)."
+        ),
+        inputSchema=_schema({
+            "folders": {"type": "array", "items": {"type": "string"}},
+            "max_seconds": {"type": "number", "minimum": 5, "maximum": 600, "default": 120},
+        }, ["folders"]),
+    ),
+    Tool(
+        name="cubase_find_samples",
+        description=(
+            "Searches the sample index (cubase_index_samples): bpm (± bpm_tolerance, half / double time count unless "
+            "half_double=false), key ('A minor', 'Am', 'F#'; the relative major / minor counts unless relative=false), "
+            "kind (loop / one-shot / sustained), min_s / max_s length, brightness (dark / bright, against the rest of "
+            "the index), words (all must appear in the path), folder. Best matches first; import one with "
+            "cubase_import_audio. Read-only, zone=green."
+        ),
+        inputSchema=_schema({
+            "bpm": {"type": "number"},
+            "bpm_tolerance": {"type": "number", "default": 4},
+            "half_double": {"type": "boolean", "default": True},
+            "key": {"type": "string"},
+            "relative": {"type": "boolean", "default": True},
+            "kind": {"type": "string", "enum": ["loop", "one-shot", "sustained"]},
+            "min_s": {"type": "number"},
+            "max_s": {"type": "number"},
+            "brightness": {"type": "string", "enum": ["dark", "bright"]},
+            "words": {"type": "string"},
+            "folder": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+        }),
+    ),
+    Tool(
         name="cubase_analyze_audio",
         description=(
             "Analyses a WAV file (no Cubase needed): integrated loudness (LUFS, ITU-R BS.1770-4 / EBU R128), "
@@ -820,6 +869,17 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         return {"commands": command_table.search(str(args["query"]), int(args.get("limit", 25)))}
     if name == "cubase_analyze_audio":
         return _analyze(str(args["path"]))
+    if name in ("cubase_index_samples", "cubase_find_samples"):
+        from cubase_ai_bridge import samples
+
+        try:
+            if name == "cubase_index_samples":
+                return samples.index_folders([str(f) for f in args["folders"]], float(args.get("max_seconds", 120)))
+            keys = ("bpm", "bpm_tolerance", "half_double", "key", "relative", "kind", "min_s", "max_s", "brightness",
+                    "words", "folder", "limit")
+            return samples.find(**{k: args[k] for k in keys if args.get(k) is not None})
+        except (OSError, ValueError, RuntimeError) as e:
+            raise OpError(str(e)) from None
     if name == "cubase_remove_plugin" and not args.get("confirm"):
         raise OpError("removing a plug-in discards its settings; pass confirm=true if the user asked for it")
     ops = _ops()
@@ -837,6 +897,10 @@ def _run(name: str, args: dict[str, Any]) -> Any:
             return ops.list_inserts(args["channel"])
         if name == "cubase_get_plugin_params":
             return ops.plugin_params(args["channel"], args["insert"], args.get("query"), args.get("limit"))
+        if name == "cubase_list_sounds":
+            from cubase_ai_bridge.sounds import list_sounds
+
+            return list_sounds(ops, args["channel"], args.get("insert", "instrument"))
         if name == "cubase_set_plugin_param":
             return ops.set_plugin_param(args["channel"], args["insert"], args["param"], args.get("value"), args.get("display"))
         if name == "cubase_set_insert_state":

@@ -37,6 +37,7 @@ IMPORT_OPTIONS = ("导入选项", "Import Options")
 REUSE = ("重新使用", "Reuse")  # the file is in the pool already: use that clip instead of a new copy
 EXPORT_WINDOW = ("导出音频缩混", "Export Audio Mixdown")
 ABORT = ("中断", "Abort")
+PROGRESS_BUTTONS = {"中断", "abort", "取消", "cancel"}
 OVERWRITE = ("覆盖", "Overwrite")
 UNIQUE = ("创建唯一文件名称", "Create Unique File Name")
 BAR_FORMATS = ("小节+节拍", "bars+beats")
@@ -118,9 +119,9 @@ class MediaOps:
                 self.desk.post_click(self.desk.find_button(d, *REUSE))
                 answers.append(f"file already in the pool: {REUSE[0]}")
                 known.add(d.hwnd)
-            elif d.buttons:
+            elif d.buttons and not all(b.strip().casefold() in PROGRESS_BUTTONS for b in d.buttons):
                 raise self.pm._pending(d, why)
-            # button-less windows are progress windows: wait them out
+            # windows without buttons or with only Abort / Cancel ('正在复制文件...') are progress windows: wait
             time.sleep(0.3)
             calm_since = time.monotonic()
         raise self.Error(f"{why}: Cubase is still busy after {timeout:.0f} s")
