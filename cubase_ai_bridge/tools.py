@@ -1043,6 +1043,22 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"channel": _CHANNEL, "name": {"type": "string"}}, ["channel"]),
     ),
     Tool(
+        name="cubase_checkpoint",
+        description=(
+            "Named restore points of the whole project, for a run of edits that should be reversible in one step: "
+            "action='save' (saves the project, then copies its .cpr to <project>/.ai_checkpoints/<name>.cpr), "
+            "'list', 'restore' (closes the project WITHOUT saving, puts the checkpoint back and reopens it; the last "
+            "saved state is kept in %LOCALAPPDATA%/CubaseAIBridge/backups; pass confirm=true). Audio written since "
+            "stays on disk unused. Zone=yellow (restore: [DESTRUCTIVE] for the changes since)."
+        ),
+        inputSchema=_schema({
+            "action": {"type": "string", "enum": ["save", "list", "restore"]},
+            "name": {"type": "string"},
+            "overwrite": {"type": "boolean", "default": False},
+            "confirm": {"type": "boolean", "default": False},
+        }, ["action"]),
+    ),
+    Tool(
         name="cubase_remove_track",
         description="Removes a track with its events and settings; needs confirm=true. [DESTRUCTIVE] Zone=red.",
         inputSchema=_schema({"channel": _CHANNEL, "confirm": {"type": "boolean", "default": False}}, ["channel"]),
@@ -1139,7 +1155,7 @@ PROJECT_TOOLS = {
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
-    "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop",
+    "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint",
 }
 
 
@@ -1277,6 +1293,20 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             return HarmonyOps(pm).analyze(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
                                           str(args.get("per", "bar")), args.get("exclude"))
+        if name == "cubase_checkpoint":
+            from cubase_ai_bridge.projectfile import CheckpointOps
+
+            cp = CheckpointOps(pm)
+            action = str(args["action"])
+            if action == "list":
+                return cp.list()
+            if not args.get("name"):
+                raise OpError("give the checkpoint's name")
+            if action == "save":
+                return cp.save(str(args["name"]), bool(args.get("overwrite", False)))
+            if action == "restore":
+                return cp.restore(str(args["name"]), bool(args.get("confirm", False)))
+            raise OpError("action is save, list or restore")
         if name == "cubase_drum_loop":
             from cubase_ai_bridge.drumloop import DrumLoopOps
 

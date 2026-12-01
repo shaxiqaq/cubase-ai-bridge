@@ -176,6 +176,76 @@ class CprPatch:
         return self._patch(offs, bus, what)
 
 
+class CheckpointOps:
+    """Named copies of the project file to go back to after a run of edits: save (the project is saved, then its
+    .cpr copied to <project>/.ai_checkpoints/<name>.cpr), list, restore (the project is closed without saving, the
+    copy put back and opened again). Audio written since stays on disk; the restored project simply does not use it."""
+
+    def __init__(self, pm: "ProjectOps") -> None:
+        self.routing = RoutingOps(pm)
+        self.pm = pm
+        self.desk = pm.desk
+        self.Error = self.routing.Error
+
+    def _paths(self) -> tuple[Path, Path]:
+        names = self.desk.project_windows()
+        if len(names) != 1:
+            raise self.Error("open exactly one project first", {"open_projects": names})
+        project = Path(self.pm.project_folder()) / f"{names[0]}.cpr"
+        folder = project.parent / ".ai_checkpoints"
+        folder.mkdir(exist_ok=True)
+        return project, folder
+
+    @staticmethod
+    def _safe(name: str) -> str:
+        import re
+
+        safe = re.sub(r'[<>:"/\\|?*\s]+', "_", name).strip("._")
+        if not safe:
+            raise ValueError("give a checkpoint name")
+        return safe
+
+    def save(self, name: str, overwrite: bool = False) -> dict[str, Any]:
+        self.pm.guard_single_project()
+        project, folder = self._paths()
+        target = folder / f"{self._safe(name)}.cpr"
+        if target.exists() and not overwrite:
+            raise self.Error(f"checkpoint {name!r} exists; pass overwrite=true to replace it")
+        mtime = project.stat().st_mtime
+        self.pm.save_project()
+        self.routing._wait_saved(project, mtime)
+        shutil.copyfile(project, target)
+        return {"ok": True, "checkpoint": name, "file": str(target), "saved_project": str(project),
+                "note": "the project was saved first (the checkpoint is its state now)"}
+
+    def list(self) -> dict[str, Any]:
+        _, folder = self._paths()
+        rows = [{"checkpoint": p.stem, "saved": datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                 "bytes": p.stat().st_size} for p in sorted(folder.glob("*.cpr"), key=lambda p: p.stat().st_mtime)]
+        return {"ok": True, "checkpoints": rows}
+
+    def restore(self, name: str, confirm: bool = False) -> dict[str, Any]:
+        self.pm.guard_single_project()
+        project, folder = self._paths()
+        source = folder / f"{self._safe(name)}.cpr"
+        if not source.is_file():
+            raise self.Error(f"no checkpoint {name!r}", [p.stem for p in folder.glob("*.cpr")])
+        if not confirm:
+            raise self.Error("restoring closes the project WITHOUT saving (changes since the checkpoint are lost) and "
+                             "opens the checkpoint; pass confirm=true if the user asked for it")
+        t0 = time.monotonic()
+        keep = backup_folder() / f"{project.stem}-before-restore-{datetime.now():%Y%m%d-%H%M%S}.cpr"
+        shutil.copyfile(project, keep)  # the last saved state, in case the restore was a mistake
+        self.routing._close()
+        deadline = time.monotonic() + 20
+        while not self.desk.file_released(project) and time.monotonic() < deadline:
+            time.sleep(0.3)
+        shutil.copyfile(source, project)
+        opened = self.pm.open_project(str(project))
+        return {"ok": bool(opened.get("ok")), "checkpoint": name, "project": str(project),
+                "previous_saved_state": str(keep), "took_s": round(time.monotonic() - t0, 1)}
+
+
 def backup_folder() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "CubaseAIBridge" / "backups"
     base.mkdir(parents=True, exist_ok=True)
