@@ -3242,11 +3242,61 @@ def test_round3() -> None:
           "audio -> MIDI, ducking, drum loops, project check)")
 
 
+
+def test_round4() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge.chains import HOST_TAGS, ChainOps, safe
+    from cubase_ai_bridge.mixcheck import active_rms_db
+
+    # gain staging measures where the track plays: rests and silent bars do not lower the level
+    rate = 48000
+    t = np.arange(rate * 2) / rate
+    tone = 0.5 * np.sin(2 * np.pi * 110 * t)  # rms -9.03 dBFS
+    playing = np.stack([tone, tone], axis=1)
+    gappy = np.concatenate([np.zeros((rate * 6, 2)), playing, np.zeros((rate * 8, 2))])
+    for x in (playing, gappy):
+        assert abs(active_rms_db(x, rate) - (-9.03)) < 0.1, active_rms_db(x, rate)
+    quiet = np.concatenate([playing, 0.01 * playing])  # a 34 dB quieter tail is out of the 20 dB window
+    assert abs(active_rms_db(quiet, rate) - (-9.03)) < 0.1
+    louder_left = np.stack([tone, 0.5 * tone], axis=1)  # the louder channel counts
+    assert abs(active_rms_db(louder_left, rate) - (-9.03)) < 0.1
+    assert active_rms_db(np.zeros((rate, 2)), rate) is None
+    assert abs(active_rms_db(playing[:4000], rate) - (-9.03)) < 0.3  # shorter than one block
+
+    # effect chains: file names, and which parameters are written
+    assert safe(' Bass: "Warm" ') == "Bass_ _Warm_"
+    try:
+        safe("..")
+        raise AssertionError("empty chain name")
+    except ValueError:
+        pass
+
+    class FakeDirect:
+        def __init__(self) -> None:
+            self.values = {1: 0.0, 2: 0.5, 3: 0.2, HOST_TAGS + 1: 0.0}
+            self.writes: list[int] = []
+
+        def pack(self, objs, titles=False):
+            return {objs[0]: [{"tag": k, "p": v} for k, v in self.values.items()]}
+
+        def call(self, name, obj, tag, value):
+            self.writes.append(tag)
+            self.values[tag] = 0.9 if tag == 3 else value  # tag 3 never takes the value
+
+    fake = FakeDirect()
+    res = ChainOps._write(None, fake, 7, {"1": [0.75, "Threshold"], "2": [0.5, "Ratio"], "3": [0.4, "Attack"],
+                                         "4": [0.3, "Gain Reduction"], str(HOST_TAGS + 1): [1.0, "Internal"]})
+    assert fake.values[1] == 0.75 and HOST_TAGS + 1 not in fake.writes and 2 not in fake.writes and 4 not in fake.writes
+    assert res["parameters"] == 3 and res["differ"] == 1 and res["first_differences"][0]["tag"] == 3, res
+    assert fake.writes.count(3) == 2  # written, read back, written again
+    print("  round 4 OK (gain staging level over active passages, effect chain names and parameter writes)")
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

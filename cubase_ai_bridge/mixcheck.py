@@ -221,6 +221,26 @@ def _summary(p: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------ Cubase side --
 
 STEM_TYPES = ("audio", "instrument", "sampler", "group")
+READ_TAG = 4014  # a channel's automation read switch
+ACTIVE_BLOCK_S, ACTIVE_RANGE_DB = 0.4, 20.0
+
+
+def active_rms_db(x: Any, rate: int, block_s: float = ACTIVE_BLOCK_S, range_db: float = ACTIVE_RANGE_DB) -> float | None:
+    """RMS (dBFS) of the passages where the track plays: 400 ms blocks of the louder channel, keeping those
+    within `range_db` of the loudest block - rests and silent bars do not pull the level down."""
+    import numpy as np
+
+    power = A._block_powers(x, rate, block_s, block_s)
+    if power.size == 0:
+        power = np.mean(x * x, axis=0, keepdims=True) if x.size else power
+    if power.size == 0:
+        return None
+    loud = power.max(axis=1)
+    top = float(loud.max())
+    if top <= 0:
+        return None
+    kept = loud[loud >= top * 10 ** (-range_db / 10)]
+    return 10 * math.log10(float(kept.mean()))
 LIMIT_MARGIN_DB = 0.3
 
 
@@ -426,6 +446,112 @@ class MixCheckOps:
                                  "a lower target or taming the loudest elements")
         if not ok:
             result["note"] = "not reached within max_passes (the limiter takes back part of each gain step)"
+        return result
+
+    def gain_stage(self, tracks: Any = "all", measure: str = "rms", target: float = -18.0, start: Any = None,
+                   end: Any = None, keep_balance: bool = True, dry_run: bool = False) -> dict[str, Any]:
+        """Set each track's input gain so the signal entering its inserts sits at `target` (rms dBFS over the
+        passages where it plays, peak dBFS or lufs): measured from solo exports with the fader at 0 dB, the inserts
+        bypassed, the sends and automation read off (all put back afterwards); keep_balance moves the fader the
+        other way so the mix stays where it was."""
+        if measure not in ("rms", "peak", "lufs"):
+            raise self.Error("measure is rms, peak or lufs")
+        if (start is None) != (end is None):
+            raise self.Error("give both start and end (or neither: the cycle locators as they are)")
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        if ops.direct is None:
+            raise self.Error("gain staging needs Cubase 15.0.20+ (direct access)")
+        t0 = time.monotonic()
+        names = self._stem_tracks(ops, tracks)
+        d, strip = ops.direct, ops.strip
+        rows = {t["name"]: t for t in ops.list_channels()["tracks"]}
+        saved: dict[str, dict[str, Any]] = {}
+        for n in names:
+            _, cid, slots = d._channel(n)
+            sends = strip.read(n).get("sends", [])
+            pg = re.sub(r"[^\d.\-]", "", strip.read(n)["pre_filter"]["pre_gain"]) or "0"
+            saved[n] = {"fader": rows[n].get("volume_db"), "pre_gain": float(pg), "cid": cid,
+                        "read": float(d.call("getParameterProcessValue", cid, READ_TAG)) >= 0.5,
+                        "bypass": {s["slot"]: float(d.call("getParameterProcessValue", s["id"], 4102)) >= 0.5
+                                   for s in slots if s["plugin"]},
+                        "sends_on": [s["send"] for s in sends if s.get("on")]}
+        measured: dict[str, float | None] = {}
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_dir = Path(self.pm.project_folder()) / ".ai_mixchecks" / "audio"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        solos = {t["name"]: bool(t.get("solo")) for t in rows.values() if t["name"]}
+        try:
+            for n, on in solos.items():
+                if on:
+                    ops.set_channel(n, solo=False)
+            for n in names:
+                st = saved[n]
+                _, _, slots = d._channel(n)
+                for s in slots:
+                    if s["plugin"]:
+                        d.call("setParameterProcessValue", s["id"], 4102, 1.0)
+                for k in st["sends_on"]:
+                    strip.set_send(n, k, False, None, None)
+                if st["read"]:  # volume automation would override the fader during the export
+                    d.call("setParameterProcessValue", st["cid"], READ_TAG, 0.0)
+                ops.set_channel(n, volume_db=0.0, solo=True)
+                try:
+                    exp = self.media.export_mixdown(name=f"gainstage_{stamp}", start=start, end=end,
+                                                    folder=str(out_dir), overwrite=True)
+                finally:
+                    ops.set_channel(n, solo=False)
+                    if st["fader"] is not None:
+                        ops.set_channel(n, volume_db=st["fader"])
+                    for s in slots:
+                        if s["plugin"]:
+                            d.call("setParameterProcessValue", s["id"], 4102, 1.0 if st["bypass"].get(s["slot"]) else 0.0)
+                    for k in st["sends_on"]:
+                        strip.set_send(n, k, True, None, None)
+                    if st["read"]:
+                        d.call("setParameterProcessValue", st["cid"], READ_TAG, 1.0)
+                if measure == "rms":
+                    x, rate, _ = A.read_wav(exp["file"])
+                    measured[n] = active_rms_db(x, rate)
+                else:
+                    a = A.analyze(exp["file"])
+                    measured[n] = (a["peak"]["sample_peak_dbfs"] if measure == "peak"
+                                   else a["loudness"]["integrated_lufs"])
+        finally:
+            for n, on in solos.items():
+                if on:
+                    ops.set_channel(n, solo=True)
+        plan = []
+        for n in names:
+            m = measured.get(n)
+            st = saved[n]
+            if m is None or m == float("-inf") or m < -90:
+                plan.append({"track": n, "measured": None, "note": "silent in the range: left alone"})
+                continue
+            delta = target - m
+            new_gain = max(-50.0, min(24.0, st["pre_gain"] + delta))
+            applied = new_gain - st["pre_gain"]
+            row: dict[str, Any] = {"track": n, "measured": round(m, 1), "input_gain_db": [st["pre_gain"], round(new_gain, 1)]}
+            if keep_balance and st["read"] and abs(applied) >= 0.1:
+                row["note"] = (f"automation read is on: if the volume is automated, that sets the level - lower the "
+                               f"volume automation by {applied:+.1f} dB to keep the balance (the fader was left alone)")
+            elif keep_balance and not st["read"] and st["fader"] is not None:
+                fader = st["fader"] - applied
+                row["fader_db"] = [st["fader"], round(max(-80.0, min(6.0, fader)), 1)]
+                if fader > 6.0:
+                    row["note"] = f"the fader would need {fader:+.1f} dB (max +6): the track ends up {fader - 6:.1f} dB quieter"
+            plan.append(row)
+        result: dict[str, Any] = {"measure": measure, "target": target, "tracks": plan}
+        if dry_run:
+            return {**result, "ok": True, "dry_run": "measured only; nothing was changed"}
+        for row in plan:
+            if "input_gain_db" in row:
+                strip.set_filter(row["track"], pre_gain_db=row["input_gain_db"][1])
+                if "fader_db" in row:
+                    ops.set_channel(row["track"], volume_db=row["fader_db"][1])
+        result.update(ok=True, took_s=round(time.monotonic() - t0, 1),
+                      how="each track soloed and exported with its fader at 0 dB, inserts bypassed, sends and "
+                          "automation read off (all put back): the level entering its inserts")
         return result
 
     @staticmethod

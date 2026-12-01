@@ -454,6 +454,24 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["action"]),
     ),
     Tool(
+        name="cubase_gain_stage",
+        description=(
+            "Gain staging: sets each track's input gain so the signal entering its inserts sits at `target` "
+            "(measure='rms' dBFS, default -18 - what analogue-modelled plug-ins expect; 'peak' dBFS; 'lufs'), measured "
+            "from solo exports over start..end with the fader at 0 dB, the inserts bypassed and the sends off (all put "
+            "back). keep_balance (default) moves the fader the other way so the mix stays where it was. dry_run=true "
+            "only measures. One export per track. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": ["string", "array"], "default": "all"},
+            "measure": {"type": "string", "enum": ["rms", "peak", "lufs"], "default": "rms"},
+            "target": {"type": "number", "minimum": -60, "maximum": 0, "default": -18},
+            "start": _POSITION, "end": _POSITION,
+            "keep_balance": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_list_sounds",
         description=(
             "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
@@ -1205,7 +1223,7 @@ PROJECT_TOOLS = {
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
-    "cubase_fx_chain",
+    "cubase_fx_chain", "cubase_gain_stage",
 }
 
 
@@ -1345,6 +1363,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             return HarmonyOps(pm).analyze(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
                                           str(args.get("per", "bar")), args.get("exclude"))
+        if name == "cubase_gain_stage":
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            keys = ("tracks", "measure", "target", "start", "end", "keep_balance", "dry_run")
+            return MixCheckOps(pm).gain_stage(**{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_fx_chain":
             from cubase_ai_bridge.chains import ChainOps
 
