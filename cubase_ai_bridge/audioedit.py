@@ -542,7 +542,9 @@ class AudioEditOps:
                              f"{'bar ' + str(bar) if bar is not None else 'any bar'}?)")
         names = [m["name"] for m in new]
         read = self.arr.read(tracks=names + [ch["name"]], notes="none", markers=False)
-        rows = {t["name"]: t for t in read["tracks"]}
+        rows: dict[str, dict[str, Any]] = {}
+        for t in read["tracks"]:  # a track may come as several lane entries of the same name
+            rows.setdefault(t["name"], {"clips": []})["clips"] += t.get("clips") or []
         result: dict[str, Any] = {
             "ok": True, "source": ch["name"], "rendered_tracks": names,
             "events": {n: rows.get(n, {}).get("clips", []) for n in names},

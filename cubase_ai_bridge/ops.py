@@ -740,7 +740,7 @@ class BridgeOps:
         for which, wanted in (("pos", position), ("cycL", cycle_left), ("cycR", cycle_right)):
             if wanted is None:
                 continue
-            self.c.request("time", which=which, s=str(wanted))
+            self.c.request("time", which=which, s=str(wanted), timeout=6.0)  # Cubase answers late while busy (a paste on many tracks)
             time.sleep(0.15)
             results[which] = {"requested": wanted}
         results["state"] = self.transport()
