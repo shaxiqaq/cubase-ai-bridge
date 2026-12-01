@@ -632,6 +632,10 @@ class FakeDirect:
             return None
         if fn == "convertParameterPlainToProcessValue":
             return self._param(a[0], a[1]).convert(float(a[2]))
+        if fn == "convertParameterProcessValueToPlain":
+            kind, v = self._param(a[0], a[1]).kind, float(a[2])
+            return {"level": lambda: -60 + 66 * v, "hz": lambda: FParam._hz(v), "db": lambda: -24 + 48 * v,
+                    "gain": lambda: -24 + 48 * v, "q": lambda: 0.1 + 11.9 * v}.get(kind, lambda: v)()
         if fn == "pm.trySetSlotPlugin":
             slot, uid, _dont_ask = a
             if slot not in self.slot_kind:
@@ -677,6 +681,158 @@ class FakeDirect:
         except RuntimeError as e:
             emit({"t": "ack", "id": rid, "ok": False, "err": str(e)})
         return True
+
+class FakeAutomation:
+    """Cubase 15's automation behind FakeCubase(da=True), as tried live: values moved through the script's bindings
+    ('put', 'set') record while playing with the channel's write flag (4013) on, direct-access writes never do;
+    a pass replaces the points it spans (Touch). Stopped, a locate makes the lanes of channels with read (4014)
+    on follow their points. Stop returns the cursor to where playback started. 240 BPM: a bar a second."""
+
+    BPM = 240.0
+
+    def __init__(self, fake: "FakeCubase") -> None:
+        from cubase_ai_bridge.arrangement import TempoMap
+
+        self.fake, self.da = fake, fake.direct
+        self.tm = TempoMap([(0, self.BPM)])
+        self.points: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        self.take: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        self.records = True          # False: like Trim mode, nothing lands where verify looks
+        self.since: float | None = None
+        self.play_from = 0
+        self.pos = 0
+        self.puts = 0
+        for cid in [500 + 100 * i for i in range(len(fake.tracks))] + [9000]:
+            self.da.pmap[cid] += [FParam(1025, "音量", "level", 60 / 66, units="dB"), FParam(1027, "静音", "onoff", 0.0),
+                                  FParam(4013, "写入自动化", "onoff", 0.0), FParam(4014, "读取自动化", "onoff", 0.0)]
+        self._orig = fake.handle
+        fake.handle = self.handle
+
+    def now(self) -> float:
+        if self.since is None:
+            return self.pos
+        return self.play_from + (time.monotonic() - self.since) * self.BPM / 60 * 480
+
+    def link(self, g: str, i: int, k: str) -> tuple[int, int, int] | None:
+        """(channel, object, tag) a binding moves."""
+        sel = 500 + 100 * self.fake.selected
+        if g == "ch":
+            cid = 500 + 100 * i
+            return {"vol": (cid, cid, 1025), "mute": (cid, cid, 1027)}.get(k)
+        if g == "pf":
+            return {"lc_f": (sel, sel + 20, 4204), "hc_f": (sel, sel + 20, 4206)}.get(k)
+        if g == "sn" and k == "lvl":
+            return sel, sel + 41 + i, 4097
+        if g == "eq":
+            return {"g": (sel, sel + 30, 4232 + i), "f": (sel, sel + 30, 4236 + i), "q": (sel, sel + 30, 4240 + i)}.get(k)
+        return None
+
+    def flag(self, cid: int, tag: int) -> bool:
+        return self.da._param(cid, tag).p >= 0.5
+
+    def chase(self) -> None:
+        for (obj, tag), pts in self.points.items():
+            cid = 9000 if obj == 9000 else 500 + 100 * ((obj - 500) // 100)
+            if not pts or not self.flag(cid, 4014):
+                continue
+            t = self.pos
+            v = pts[0][1] if t <= pts[0][0] else pts[-1][1]
+            for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+                if t0 <= t <= t1:
+                    v = v0 if t1 == t0 else v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+                    break
+            self.da._param(obj, tag).p = v
+
+    def finish(self) -> None:
+        for key, take in self.take.items():
+            a, b = take[0][0], take[-1][0]
+            self.points[key] = sorted([q for q in self.points.get(key, []) if not a <= q[0] <= b] + take)
+        self.take = {}
+
+    def handle(self, req: dict) -> None:
+        op, rid, fk = req["op"], req["id"], self.fake
+        if op == "hello":
+            fk.emit({"t": "ack", "id": rid, "ok": True, "ver": "1.5.0", "nch": NCH, "nout": NOUT, "npar": NPAR,
+                     "cmd_hash": command_table.table()["hash"], "ncmd": command_table.table()["count"],
+                     "mapping": True, "da": True})
+        elif op == "snap":
+            fk.emit({"t": "ack", "id": rid, "ok": True, "tr": {"tempo": self.BPM, "pos": self.tm.position(round(self.now())),
+                                                              "posFmt": "Bars+Beats", "cycL": "1. 1. 1.  0", "cycR": "5. 1. 1.  0"}})
+        elif op == "time" and req["which"] == "pos":
+            self.pos = self.tm.parse_position(req["s"])
+            if self.since is None:
+                self.chase()
+            fk.emit({"t": "ack", "id": rid, "ok": True})
+        elif op in ("put", "set") and self.link(req["g"], req["i"], req["k"]):
+            cid, obj, tag = self.link(req["g"], req["i"], req["k"])
+            v = min(1.0, max(0.0, float(req["v"])))
+            self.da._param(obj, tag).p = v
+            self.puts += op == "put"
+            if self.since is not None and self.flag(cid, 4013) and self.records:
+                self.take.setdefault((obj, tag), []).append((self.now(), v))
+            if op == "set":
+                fk.emit({"t": "ack", "id": rid, "ok": True})
+        elif op == "loud":
+            fk.emit({"t": "ack", "id": rid, "ok": True})
+        else:
+            if op == "set" and req["g"] == "tr" and float(req["v"]) >= 0.5:
+                if req["k"] == "play" and self.since is None:
+                    self.play_from, self.since = self.pos, time.monotonic()
+                elif req["k"] == "stop" and self.since is not None:
+                    self.since, self.pos = None, self.play_from
+                    self.finish()
+                    self.chase()
+            self._orig(req)
+
+
+class ViewerStubOps:
+    """Just what AutomationOps._viewer touches: an insert viewer whose pages show remote-control slots, some of
+    them a direct-access parameter (pages: [[tag or None per slot]]), and direct access to those parameters."""
+
+    def __init__(self, pages: list[list[int | None]], plugin: str = "StudioEQ") -> None:
+        from types import SimpleNamespace
+
+        self.pages, self.page, self.npar = pages, 0, len(pages[0])
+        self.values = {t: 0.25 for page in pages for t in page if t is not None}
+        self.plugin = plugin
+        stub = self
+
+        class St:
+            seq = 0
+
+            @staticmethod
+            def value(g, i, k):
+                tag = stub.pages[stub.page][i] if i < len(stub.pages[stub.page]) else None
+                return SimpleNamespace(p=stub.values.get(tag, 0.5), vt=f"slot {i}")
+
+        class C:
+            @staticmethod
+            def request(op, **kw):
+                if kw.get("a") == "isp_reset":
+                    stub.page = 0
+                elif kw.get("a") == "isp_next":
+                    stub.page = min(len(stub.pages) - 1, stub.page + 1)
+                return {"ok": True}
+
+            @staticmethod
+            def settle(groups, since, first_ms=200):
+                return True
+
+        class D:
+            @staticmethod
+            def call(fn, obj, tag, *rest):
+                if fn == "setParameterProcessValue":
+                    stub.values[tag] = rest[0]
+                    return None
+                return stub.values.get(tag, 0.5)
+
+        self.st, self.c, self.direct = St, C, D
+
+    def _goto_slot(self, g, slot0):
+        pass
+
+    def _plug(self, g):
+        return {"name": self.plugin}
 
 
 # ------------------------------------------------------------ fake desktop --
@@ -2549,11 +2705,149 @@ def test_tool_layer() -> None:
     print(f"  tool layer OK ({len(names)} tools in server)")
 
 
+def test_automation() -> None:
+    from cubase_ai_bridge import automation as A
+    from cubase_ai_bridge.arrangement import PPQ, TempoMap
+    from cubase_ai_bridge.project import ProjectError, ProjectOps
+
+    tm = TempoMap([(0, 120)])
+    bar = tm.bar_start
+    assert A.position_ticks(tm, 2.5) == bar(2) + 2 * PPQ and A.position_ticks(tm, "3. 2. 1.  0") == bar(3) + PPQ
+    assert A.position_ticks(tm, "2.25") == bar(2) + PPQ
+    for bad in (0.5, "soon", True):
+        try:
+            A.position_ticks(tm, bad)
+            raise AssertionError(bad)
+        except A.AutomationError:
+            pass
+    assert [A.length_ticks(tm, x) for x in ("1/4", "1/8T", "1/8.", "1/1", "2 bars", 1)] == [480, 160, 360, 1920, 3840, 1920]
+    assert A.display_number("1.50 kHz") == 1500 and A.display_number("100 Hz") == 100 and A.display_number("-6.0 dB") == -6
+    spots = [A.sample_at(k, 8) for k in range(8)]
+    assert all(k / 8 < x < (k + 1) / 8 for k, x in enumerate(spots)), spots
+    assert len({round((x * 8) % 0.5, 3) for x in spots}) >= 6  # different phases against a two-beat LFO
+
+    one = lambda v: float(v)  # noqa: E731 - values already 0..1
+    a, b = bar(2), bar(4)
+    ramp = A.make_curve({"ramp": {"from": 0.2, "to": 1.0}}, tm, a, b, one)
+    assert ramp.at(a) == 0.2 and abs(ramp.at((a + b) / 2) - 0.6) < 1e-9 and ramp.at(b + 999) == 1.0
+    ease = A.make_curve({"ramp": {"from": 0, "to": 1, "shape": "ease_in"}}, tm, a, b, one)
+    assert abs(ease.at((a + b) / 2) - 0.25) < 1e-9
+    lfo = A.make_curve({"lfo": {"min": 0.2, "max": 0.8, "period": "1/2"}}, tm, a, b, one)
+    assert abs(lfo.at(a) - 0.2) < 1e-9 and abs(lfo.at(a + PPQ) - 0.8) < 1e-9 and abs(lfo.at(a + 2 * PPQ) - 0.2) < 1e-9
+    sq = A.make_curve({"lfo": {"min": 0, "max": 1, "period": "1/4", "wave": "square"}}, tm, a, b, one)
+    assert sq.at(a + 100) == 1.0 and sq.at(a + 300) == 0.0 and (a + 240, 0.0) in sq.breakpoints
+    assert sq.span(a + 200, a + 280) == (0.0, 1.0)  # both sides of a jump
+    steps = A.make_curve({"steps": {"values": [0, 1, 0.5], "every": "1/8"}}, tm, a, b, one)
+    assert [steps.at(a + 240 * n + 10) for n in range(4)] == [0, 1, 0.5, 0]
+    pts = A.make_curve({"points": [[2, 0], [3, 1], [3.5, 0.5]]}, tm, a, b, one)
+    assert pts.at(a) == 0 and abs(pts.at(bar(2) + 960) - 0.5) < 1e-9 and pts.at(b) == 0.5
+    held = A.make_curve({"points": [[2, 0], [3, 1]], "interpolation": "hold"}, tm, a, b, one)
+    assert held.at(bar(3) - 1) == 0 and held.at(bar(3)) == 1
+    for spec, discrete in (({"ramp": {"from": 0, "to": 1}}, True), ({"lfo": {"min": 0, "max": 1}}, True),
+                           ({"ramp": {"from": 0, "to": 1}, "lfo": {"min": 0, "max": 1}}, False), ({}, False),
+                           ({"points": [[2, 0, 1]]}, False), ({"steps": {"values": []}}, False)):
+        try:
+            A.make_curve(spec, tm, a, b, one, discrete)
+            raise AssertionError(spec)
+        except A.AutomationError:
+            pass
+
+    # The insert viewer slot that follows the parameter, whatever the slots are called.
+    ops = ViewerStubOps([[None, 11, None, 12], [12, 13, 99, None], [None, None, None, None]])
+    auto = A.AutomationOps.__new__(A.AutomationOps)
+    auto.Error = ProjectError
+    lane = A.Lane("plugin", "StudioEQ FreqML", "isp", 0, "v", obj=1, tag=13, spec={"_slot": 0, "_title": "FreqML", "_plugin": "StudioEQ"})
+    auto._viewer(ops, lane)
+    assert lane.i == 1 and ops.page == 1 and ops.values[13] == 0.25, (lane.i, ops.page, ops.values)
+    lane.tag, lane.i = 77, 0
+    try:
+        auto._viewer(ops, lane)
+        raise AssertionError("a parameter on no page")
+    except ProjectError as e:
+        assert "remote-control pages" in str(e)
+    lane.tag, lane.spec = 12, dict(lane.spec, _plugin="Other")
+    try:
+        auto._viewer(ops, lane)
+        raise AssertionError("another plug-in in the slot")
+    except ProjectError as e:
+        assert "shows 'StudioEQ'" in str(e)
+
+    # Writing on a fake Cubase: real-time passes at 240 BPM (a bar a second), shortened waits.
+    saved = (A.PREROLL_S, A.RELEASE_S, A.SETTLE_S)
+    A.PREROLL_S, A.RELEASE_S, A.SETTLE_S = 0.25, 0.05, 0.01
+    try:
+        fake = FakeCubase(da=True)
+        am = FakeAutomation(fake)
+        pm = ProjectOps(BridgeClient(transport_factory=fake), desk=FakeDesk(fake))
+        ao = A.AutomationOps(pm)
+        ao.arr.tempo_map = lambda ops: (am.tm, "test")
+        fake.times["pos"] = "1. 1. 1.  0"
+        am.pos = am.tm.parse_position("5. 2. 1.  0")
+
+        plan = ao.write("Bass", parameter="volume", ramp={"from": -40, "to": 0}, from_bar=2, to_bar=2, dry_run=True)
+        assert plan["dry_run"] and plan["lanes"][0]["start_value"] == -40 and am.puts == 0, plan
+
+        r = ao.write("Bass", parameter="volume", ramp={"from": -40, "to": 0}, from_bar=2, to_bar=2)
+        lane = r["lanes"][0]
+        assert r["ok"] and r["passes"] == 1 and lane["verify"]["ok"] and lane["values_sent"] > 20, r
+        assert lane["start_value"] == -40 and lane["end_value"] == 0 and lane["verify"]["max_error"] < 0.02, lane
+        assert am.tm.position(round(am.pos)) == "5. 2. 1.  0", "the cursor is put back"
+        vol = am.points[(500, 1025)]
+        assert bar(2) - 60 <= vol[0][0] < bar(2) + 30 and vol[-1][0] < bar(3) and am.da._param(500, 4013).p == 0, vol[:2]
+        assert am.da._param(500, 4014).p == 1 and "the main output was muted while playing" in r["notes"]
+        assert am.da._param(9000, 1027).p == 0, "the main output is unmuted again"
+
+        r = ao.write("钢琴 Piano", lanes=[{"parameter": "high_cut", "points": [[3, 18000], [3.5, 600], [4, 18000]]},
+                                         {"parameter": "mute", "steps": {"values": [0, 1], "every": "1/8"}}],
+                     from_bar=3, to_bar=3)
+        assert r["ok"] and [ln["verify"]["ok"] for ln in r["lanes"]] == [True, True], r
+        assert "the high cut filter was off: switched on" in r["notes"] and fake.selected == 1, r
+        hc = am.points[(620, 4206)]
+        assert len(hc) > 10 and abs(hc[0][0] - bar(3)) < 60, hc[:2]
+
+        rd = ao.read("Bass", 2, 2, "1/4", parameter="volume")
+        vals = [row[1] for row in rd["values"][1:]]
+        assert rd["ok"] and len(vals) == 4 and vals == sorted(vals) and vals[0] < -30 and rd["read_was_on"] is True, rd
+        assert am.tm.position(round(am.pos)) == "5. 2. 1.  0"
+
+        for kwargs, words in (
+            ({"parameter": "send_level", "send": 1, "points": [[2, 0], [3, -6]]}, "goes nowhere"),
+            ({"parameter": "quick_control", "index": 1, "ramp": {"from": 0, "to": 1}, "from_bar": 2, "to_bar": 2}, "no parameter assigned"),
+            ({"parameter": "eq_gain", "points": [[2, 0], [3, 6]]}, "needs band"),
+            ({"parameter": "volume", "ramp": {"from": 0, "to": -6}}, "from_bar and to_bar"),
+            ({"parameter": "volume", "ramp": {"from": 0, "to": 99}, "from_bar": 2, "to_bar": 2}, "outside its range"),
+            ({"parameter": "volume", "points": [[3, 0], [2, -6]], "from_bar": 3, "to_bar": 2}, "ends before it starts"),
+            ({"parameter": "loudness", "ramp": {"from": 0, "to": 1}, "from_bar": 2, "to_bar": 2}, "parameter is one of"),
+            ({"parameter": "plugin", "insert": 1, "ramp": {"from": 0, "to": 1}, "from_bar": 2, "to_bar": 2}, "insert"),
+        ):
+            try:
+                ao.write("Bass", **kwargs)
+                raise AssertionError(kwargs)
+            except ProjectError as e:
+                assert words in str(e), (kwargs, str(e))
+
+        am.records = False  # e.g. Trim mode: nothing lands where verify looks; one retry, then a hint
+        r = ao.write("Bass", parameter="volume", points=[[2, -6], [3, -6]])
+        assert not r["ok"] and r["passes"] == 2 and "automation mode" in r["hint"] and r["lanes"][0]["verify"]["mismatches"], r
+        am.records = True
+        fake.v[("tr", 0, "play")] = 1
+        fake.emit(fake.value_event("tr", 0, "play", "p"))
+        time.sleep(0.05)
+        try:
+            ao.write("Bass", parameter="volume", points=[[2, -6], [3, -6]])
+            raise AssertionError("writes while playing")
+        except ProjectError as e:
+            assert "stop the transport" in str(e)
+    finally:
+        A.PREROLL_S, A.RELEASE_S, A.SETTLE_S = saved
+    print("  automation OK (curves, viewer slots, write + verify + retry, read, errors)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_mixcheck, test_samples_and_sounds, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

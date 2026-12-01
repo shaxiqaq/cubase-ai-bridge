@@ -183,6 +183,25 @@ function passMock() {
   check(r.some(e => e.t === 'v' && e.g === 'ch' && e.i === 0 && e.k === 'vol' && e.c === 'd' && e.d === '-6.04'), 'display feedback event for ch0 volume')
   check(r[r.length - 1].t === 'ack' && r[r.length - 1].ok, 'set acked')
 
+  // the selected track's pre-filter, EQ, sends and quick controls are bound host values (automation-writable)
+  for (const [g, i, k, path] of [['pf', 0, 'hc_f', '.mPreFilter.mHighCutFreq'], ['eq', 1, 'g', '.mChannelEQ.mBand2.mGain'],
+                                 ['sn', 2, 'lvl', '.mLevel'], ['qc', 7, 'v', 'getByIndex']]) {
+    const v = 0.123 + i / 100
+    r = send({ op: 'set', id: 20 + i, g, i, k, v })
+    const hv = [...world.valueBindings.values()].find(h => world.hostValues.get(h) === v)
+    check(hv && hv._path.includes(path) && r[r.length - 1].ok, `set reaches the selected track's ${g}:${i}:${k}`)
+  }
+
+  // streaming: 'put' moves the value without ack or feedback, 'loud' acks and reports the value once
+  r = send({ op: 'put', id: 30, g: 'pf', i: 0, k: 'lc_f', v: 0.4 })
+  const lcHv = [...world.valueBindings.values()].find(h => world.hostValues.get(h) === 0.4)
+  check(lcHv && lcHv._path.includes('.mPreFilter.mLowCutFreq') && r.length === 0, 'put moves the value silently')
+  r = send({ op: 'put', id: 31, g: 'pf', i: 0, k: 'nope', v: 0.4 })
+  check(r.length === 1 && r[0].ok === false, 'put of an unknown value is rejected')
+  r = send({ op: 'loud', id: 32, keys: ['pf:0:lc_f', 'ch:0:vol'] })
+  check(r.filter(e => e.t === 'v').length === 1 && r[0].k === 'lc_f' && r[r.length - 1].t === 'ack' && r[r.length - 1].ok,
+    'loud reports the streamed value once and acks')
+
   r = send({ op: 'dump', id: 3, g: ['ch'] })
   check(r.some(e => e.t === 'title' && e.i === 1 && e.name === '钢琴 Piano'), 'dump returns non-ASCII title intact')
   check(!r.some(e => e.t === 'v' && e.g === 'ch' && e.i === 5), 'dump skips unnamed channels')
