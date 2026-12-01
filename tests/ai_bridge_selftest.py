@@ -3175,8 +3175,24 @@ def test_round3() -> None:
         raise AssertionError("bad pattern accepted")
     except DL.DrumLoopError:
         pass
+    # project check findings
+    from cubase_ai_bridge.health import findings_for
+
+    f = findings_for({"name": "Vox", "type": "audio", "volume_db": 7.5, "solo": True, "monitor": True},
+                     {"output": "无总线", "sends": [{"send": 1, "destination": "无总线", "on": True, "level": "0.00 dB"},
+                                                    {"send": 2, "destination": "Verb", "on": True, "level": "-∞"}],
+                      "pre_filter": {"pre_gain": "0.0dB"}},
+                     {"inserts": [{"slot": 2, "plugin": "EQ", "on": False}, {"slot": 3, "plugin": "Comp", "on": True, "bypass": True}]})
+    issues = " | ".join(x["issue"] for x in f)
+    for want in ("solo is on", "monitoring", "+7.5 dB", "no bus: this channel is silent", "send 1 is on but goes nowhere",
+                 "send 2 to Verb is on at -inf", "insert 2 (EQ) is switched off", "insert 3 (Comp) is bypassed"):
+        assert want in issues, (want, issues)
+    assert findings_for({"name": "Keys", "type": "instrument", "volume_db": 0.0}, {"output": "Stereo Out", "sends": []},
+                        {"inserts": [], "instrument": None})[0]["issue"].startswith("instrument track without")
+    assert findings_for({"name": "Pad", "type": "audio", "volume_db": 0.0}, {"output": "Stereo Out", "sends": []},
+                        {"inserts": []}) == []
     print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start, harmony, "
-          "audio -> MIDI, ducking, drum loops)")
+          "audio -> MIDI, ducking, drum loops, project check)")
 
 
 def main() -> int:

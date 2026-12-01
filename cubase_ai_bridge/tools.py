@@ -424,6 +424,17 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track", "pattern"]),
     ),
     Tool(
+        name="cubase_project_check",
+        description=(
+            "Checks the project for settings that silently spoil a mix or an export, each with the tool that fixes "
+            "it: solo / monitoring / record left on, outputs to no bus (silent channels), sends on to no bus or at "
+            "-inf, faders above +6 dB or at -inf, plug-ins off or bypassed, instrument tracks without an instrument, "
+            "extreme input gain, the main output fader off 0 dB. deep=true also reads the arrangement (empty tracks) "
+            "and exports the mix (clipping, loudness). ~1 s per 10 channels (+ the exports). Read-only (zone=green)."
+        ),
+        inputSchema=_schema({"deep": {"type": "boolean", "default": False}}),
+    ),
+    Tool(
         name="cubase_list_sounds",
         description=(
             "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
@@ -1155,7 +1166,7 @@ PROJECT_TOOLS = {
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
-    "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint",
+    "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
 }
 
 
@@ -1293,6 +1304,10 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             return HarmonyOps(pm).analyze(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
                                           str(args.get("per", "bar")), args.get("exclude"))
+        if name == "cubase_project_check":
+            from cubase_ai_bridge.health import HealthOps
+
+            return HealthOps(pm).check(bool(args.get("deep", False)))
         if name == "cubase_checkpoint":
             from cubase_ai_bridge.projectfile import CheckpointOps
 
