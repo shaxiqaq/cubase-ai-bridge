@@ -315,6 +315,26 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"path": {"type": "string"}}, ["path"]),
     ),
     Tool(
+        name="cubase_read_arrangement",
+        description=(
+            "Reads what is on the timeline: tempo (and changes), time signature, every audio / instrument / MIDI "
+            "track with its clips (start, end, name, audio file, note count) and the notes (position, key, name with "
+            "C3 = 60, length in quarters, velocity), plus position and cycle markers (IDs and positions; names only "
+            "when 'Export Markers' is ticked in Cubase's MIDI export options). Positions as Cubase shows bars+beats. "
+            "Exports DAWproject + a MIDI file to a temp folder and deletes them (the audio the project uses is copied "
+            "into the export, so big projects take longer); ~10 s. tracks / from_bar / to_bar narrow it; notes='auto' "
+            "lists notes up to max_notes. MIDI tracks' parts are not listed (only their notes). Read-only, zone=green."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}, "description": "Track names (exact or part)."},
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "notes": {"type": "string", "enum": ["auto", "all", "none"], "default": "auto"},
+            "max_notes": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 400},
+            "markers": {"type": "boolean", "default": True, "description": "Scan marker positions (~3-5 s)."},
+        }),
+    ),
+    Tool(
         name="cubase_snapshot_save",
         description=(
             "Saves the mix of the open project as a named snapshot (<project>/.ai_snapshots/<name>.json): for every "
@@ -540,6 +560,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
+    "cubase_read_arrangement",
 }
 
 
@@ -596,6 +617,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                 return snaps.diff(str(args["a"]), args.get("b"))
             if name == "cubase_snapshot_restore":
                 return snaps.restore(str(args["name"]), bool(args.get("confirm", False)))
+        if name == "cubase_read_arrangement":
+            from cubase_ai_bridge.arrangement import ArrangementOps
+
+            return ArrangementOps(pm).read(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
+                                           str(args.get("notes", "auto")), int(args.get("max_notes", 400)),
+                                           bool(args.get("markers", True)))
         from cubase_ai_bridge.media import MediaOps
 
         media = MediaOps(pm)

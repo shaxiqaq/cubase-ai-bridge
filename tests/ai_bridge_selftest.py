@@ -926,6 +926,156 @@ class FakeMediaDesk(FakeDesk):
             raise AssertionError(f"unexpected click on {hwnd}")
 
 
+class FakeArrangementDesk(FakeMediaDesk):
+    """Adds the save pickers of Export/DAWproject and File/Export MIDI File (+ its 'Export Options' window, whose
+    OK writes the file) and the marker commands of the transport (Locate Next Marker wraps around)."""
+
+    SAVE, SAVE_BTN, SAVE_EDIT, OPTIONS, OPTIONS_OK = 5600, 5601, 5603, 5700, 5701
+
+    def __init__(self, cubase: FakeCubase, project_dir: Path, dawproject: bytes, midi: bytes,
+                 markers: list[str], cycles: list[tuple[str, str]], end: str) -> None:
+        super().__init__(cubase, project_dir)
+        self.dawproject, self.midi = dawproject, midi
+        self.markers, self.cycles, self.end = markers, cycles, end
+        self.save_kind: str | None = None
+        self.save_path = ""
+
+    def command(self, name: str) -> None:
+        t = self.cubase.times
+        if name == "File/Export MIDI File" and self.midi is None:  # nothing to export: a message, no picker
+            self.extra.append(FakeDialog(5800, "Cubase Pro", {"OK": 5801}))
+        elif name in ("Export/DAWproject", "File/Export MIDI File"):
+            self.save_kind = "dawproject" if name.startswith("Export/") else "midi"
+            title = "Save DAWproject File" if self.save_kind == "dawproject" else "导出 MIDI 文件"
+            self.extra.append(FakeDialog(self.SAVE, title, {"保存(S)": self.SAVE_BTN, "取消": 5602}, standard=True))
+        elif name == "Transport/Return to Zero":
+            t["pos"] = "1. 1. 1.  0"
+        elif name == "Transport/Goto End":
+            t["pos"] = self.end
+        elif name == "Transport/Locate Next Marker":
+            spots = sorted({*self.markers, *(p for c in self.cycles for p in c)}, key=_pos_key)
+            if spots:
+                t["pos"] = next((p for p in spots if _pos_key(p) > _pos_key(t["pos"]) + 1e-9), spots[0])
+        elif name.startswith("Transport/To Marker "):
+            n = int(name.rsplit(" ", 1)[1])
+            if n <= len(self.markers):
+                t["pos"] = self.markers[n - 1]
+        elif name.startswith("Transport/Recall Cycle Marker "):
+            n = int(name.rsplit(" ", 1)[1])
+            if n <= len(self.cycles):
+                t["cycL"], t["cycR"] = self.cycles[n - 1]
+        elif name == "Transport/Set Left Locator":
+            t["cycL"] = t["pos"]
+        elif name == "Transport/Set Right Locator":
+            t["cycR"] = t["pos"]
+        else:
+            super().command(name)
+
+    def child_edit(self, hwnd: int, ctrl_id: int | None = None):
+        if hwnd == self.SAVE and any(d.hwnd == self.SAVE for d in self.extra) and ctrl_id in (None, 1001):
+            return self.SAVE_EDIT
+        return super().child_edit(hwnd, ctrl_id)
+
+    def set_text(self, hwnd: int, text: str) -> str:
+        if hwnd == self.SAVE_EDIT:
+            self.save_path = text
+            return text
+        return super().set_text(hwnd, text)
+
+    def post_click(self, hwnd: int) -> None:
+        if hwnd == self.SAVE_BTN:
+            self._drop(self.SAVE)
+            if self.save_kind == "dawproject":
+                Path(self.save_path).write_bytes(self.dawproject)
+            else:
+                self.extra.append(FakeDialog(self.OPTIONS, "导出选项", {"OK": self.OPTIONS_OK, "取消": 5702}))
+        elif hwnd == 5801:
+            self._drop(5800)
+        elif hwnd == self.OPTIONS_OK:
+            self._drop(self.OPTIONS)
+            Path(self.save_path).write_bytes(self.midi)
+        else:
+            super().post_click(hwnd)
+
+
+ARRANGEMENT_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Application name="Cubase" version="15.0.30" />
+  <Transport><Tempo unit="bpm" value="120" /><TimeSignature numerator="4" denominator="4" /></Transport>
+  <Structure>
+    <Track contentType="tracks" id="io" name="Input/Output" />
+    <Track contentType="audio" id="t1" name="Bass"><Channel role="regular" id="c1" name="Bass"><Volume value="1" id="v1" name="Volume" /></Channel></Track>
+    <Track contentType="notes" id="t2" name="钢琴 Piano"><Channel role="regular" id="c2" name="钢琴 Piano" /></Track>
+    <Track contentType="tracks" id="t3" name="Folder"><Track contentType="audio" id="t4" name="Vox" /></Track>
+    <Channel role="effect" id="fx" name="FX" />
+  </Structure>
+  <Arrangement>
+    <Lanes timeUnit="seconds">
+      <Lanes track="io" />
+      <Lanes track="t1">
+        <Clips><Clip time="2" duration="1" name="riff"><Clips><Clip contentTimeUnit="seconds" time="0" duration="1" playStart="0.25">
+          <Audio sampleRate="48000" channels="2" duration="2"><File path="audio/riff.wav" external="false" /></Audio></Clip></Clips></Clip></Clips>
+        <Points unit="linear"><Target parameter="v1" /><RealPoint time="0" value="1" /><RealPoint time="4" value="0.5" /></Points>
+      </Lanes>
+      <Lanes track="t2">
+        <Clips>
+          <Clip time="4" duration="4" playStart="1" contentTimeUnit="seconds" name="chords"><Notes>
+            <Note time="0.5" duration="0.25" key="59" vel="0.5" />
+            <Note time="1" duration="0.5" key="60" vel="0.787402" />
+            <Note time="2" duration="1" key="64" vel="0.5" />
+            <Note time="5.5" duration="1" key="72" vel="0.5" />
+          </Notes></Clip>
+          <Clip time="8" duration="4" contentTimeUnit="beats" loopStart="0" loopEnd="2" name="loop"><Notes>
+            <Note time="0" duration="0.5" key="67" vel="1" />
+            <Note time="1" duration="0.5" key="69" vel="0.5" />
+          </Notes></Clip>
+        </Clips>
+      </Lanes>
+      <Lanes track="t4"><Clips><Clip time="12" duration="2" name="vox"><Clips><Clip contentTimeUnit="seconds" time="0" duration="2">
+        <Audio><File path="audio/vox.wav" /></Audio></Clip></Clips></Clip></Clips></Lanes>
+    </Lanes>
+  </Arrangement>
+</Project>"""
+
+
+def arrangement_midi() -> bytes:
+    """Like Cubase's MIDI export: tempo map in track 0, names in the ANSI code page (cp936)."""
+    import io
+
+    import mido
+
+    def ansi(text: str) -> str:
+        return text.encode("gbk").decode("latin-1")  # mido writes meta text as latin-1 bytes
+
+    mid = mido.MidiFile(ticks_per_beat=480, type=1)
+    mid.tracks.append(mido.MidiTrack([mido.MetaMessage("set_tempo", tempo=500000, time=0),
+                                      mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0)]))
+    for name, notes in (("Drums", [(0, 36, 100), (480, 38, 90), (960, 36, 100)]), ("钢琴 Piano", [(0, 60, 80)]),
+                        ("新轨", [(1920, 72, 70)])):
+        tr = mido.MidiTrack([mido.MetaMessage("track_name", name=ansi(name), time=0)])
+        now = 0
+        for start, key, vel in notes:
+            tr.append(mido.Message("note_on", note=key, velocity=vel, time=start - now))
+            tr.append(mido.Message("note_off", note=key, velocity=0, time=240))
+            now = start + 240
+        mid.tracks.append(tr)
+    buf = io.BytesIO()
+    mid.save(file=buf)
+    return buf.getvalue()
+
+
+def arrangement_zip(xml: str) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("project.xml", xml)
+        z.writestr("metadata.xml", "<MetaData />")
+        z.writestr("audio/riff.wav", b"RIFF" + bytes(996))
+    return buf.getvalue()
+
+
 # ----------------------------------------------------------------- tests --
 
 def make(da: bool = False) -> tuple[FakeCubase, BridgeOps]:
@@ -1376,6 +1526,88 @@ def test_snapshots() -> None:
     print("  mix snapshots (save / diff / restore, routing and plug-in swaps left alone) OK")
 
 
+def test_arrangement() -> None:
+    import glob
+    import os
+    import tempfile
+
+    from cubase_ai_bridge import arrangement as AR
+    from cubase_ai_bridge.project import ProjectOps
+
+    # ticks <-> seconds <-> bars+beats as Cubase shows them (480 per quarter, 120 per sixteenth)
+    t = AR.TempoMap([(0, 134)])
+    assert round(t.seconds_to_ticks(3.5820896625518799)) == 3840 and t.position(3840) == "3. 1. 1.  0"
+    assert t.position(3840 + 960 + 112) == "3. 3. 1.112" and t.parse_position("3. 3. 1.112") == 3840 + 960 + 112
+    sig = AR.TempoMap([(0, 120)], [(0, 4, 4), (3840, 3, 4), (3840 + 2 * 1440, 6, 8)])
+    assert sig.bar_start(3) == 3840 and sig.position(3840 + 1440) == "4. 1. 1.  0" and sig.bar_start(5) == 6720
+    assert sig.position(6720 + 1080) == "5. 5. 2.  0" and sig.parse_position("5. 5. 2.  0") == 7800  # 6/8: beat = eighth
+    assert sig.changes()["time_signature"] == [{"position": "3. 1. 1.  0", "signature": "3/4"},
+                                               {"position": "5. 1. 1.  0", "signature": "6/8"}], sig.changes()
+    slow = AR.TempoMap([(0, 120), (7680, 60)])
+    assert slow.ticks_to_seconds(7680) == 8.0 and slow.seconds_to_ticks(12.0) == 9600 and slow.position(9600) == "6. 1. 1.  0"
+    assert AR.note_name(60) == "C3" and AR.note_name(36) == "C1" and AR.note_name(61) == "C#3"
+
+    # tempo automation and markers inside project.xml (Cubase 15 writes neither, other DAWs do)
+    auto = ARRANGEMENT_XML.replace("<Arrangement>", """<Arrangement>
+    <TempoAutomation unit="bpm"><RealPoint time="0" value="120" interpolation="hold" /><RealPoint time="8" value="60" interpolation="hold" /></TempoAutomation>
+    <Markers><Marker time="12" name="Outro" /></Markers>""")
+    dp = AR.DawProject(auto)
+    assert round(dp.tempo.seconds_to_ticks(12.0)) == 9600 and dp.markers == [{"ticks": 9600.0, "name": "Outro"}], dp.markers
+
+    # clips: nested audio, a play offset hiding a note, a looped clip in beats inside a seconds arrangement
+    dp = AR.DawProject(ARRANGEMENT_XML)
+    midi = AR.read_midi_file(arrangement_midi())
+    assert [m["name"] for m in midi["tracks"]] == ["Drums", "钢琴 Piano", "新轨"] and midi["tempo"].bpm == 120
+    mixer = [("Bass", "audio"), ("钢琴 Piano", "audio"), ("Drums", "midi"), ("Stereo Out", "output")]
+    r = AR.summarize(dp, midi, midi["tempo"], mixer)
+    assert [(x["name"], x["type"]) for x in r["tracks"]] == [("Bass", "audio"), ("钢琴 Piano", "instrument"), ("Drums", "midi"),
+                                                            ("Vox", "audio"), ("新轨", "midi")], r["tracks"]
+    bass, piano, drums, vox, new = r["tracks"]
+    assert bass["clips"] == [{"start": "2. 1. 1.  0", "end": "2. 3. 1.  0", "name": "riff", "file": "riff.wav",
+                              "source_offset_s": 0.25}], bass
+    assert bass["automation"] == [{"parameter": "Volume", "points": 2}], bass
+    assert [c["start"] for c in piano["clips"]] == ["3. 1. 1.  0", "5. 1. 1.  0"] and piano["clips"][1]["end"] == "7. 1. 1.  0"
+    assert piano["notes"][:2] == [["3. 1. 1.  0", 60, "C3", 1.0, 100], ["3. 3. 1.  0", 64, "E3", 2.0, 64]], piano["notes"]
+    assert [n[0] for n in piano["notes"][2:]] == [f"{b}. {q}. 1.  0" for b in (5, 6) for q in (1, 2, 3, 4)], piano["notes"]
+    assert piano["note_count"] == 10 and piano["range"] == "C3..A3"
+    assert drums["parts"].startswith("not listed") and [n[2] for n in drums["notes"]] == ["C1", "D1", "C1"], drums
+    assert vox["folder"] == "Folder" and vox["clips"][0]["start"] == "7. 1. 1.  0" and new["notes"][0][0] == "2. 1. 1.  0"
+    assert r["notes_total"] == r["notes_shown"] == 14 and r["end"] == "8. 1. 1.  0" and r["tempo_bpm"] == 120.0, r
+    # narrowing: by track, by bars, and too many notes for max_notes
+    r = AR.summarize(dp, midi, midi["tempo"], mixer, tracks=["piano"], from_bar=5, to_bar=5)
+    assert [x["name"] for x in r["tracks"]] == ["钢琴 Piano"] and r["notes_total"] == 4 and r["bars"] == [5, 5], r
+    assert [c["name"] for c in r["tracks"][0]["clips"]] == ["loop"]
+    r = AR.summarize(dp, midi, midi["tempo"], mixer, max_notes=5)
+    assert r["notes_shown"] == 0 and "notes" not in r["tracks"][1] and "max_notes=5" in r["notes_hint"], r
+
+    # the Cubase side: both exports through their pickers, temp files removed, markers scanned, transport restored
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        project = Path(tmp_name) / "AIBridge_Test"
+        project.mkdir()
+        desk = FakeArrangementDesk(fake, project, arrangement_zip(ARRANGEMENT_XML), arrangement_midi(),
+                                   markers=["3. 1. 1.  0", "7. 1. 1.  0"], cycles=[("5. 1. 1.  0", "6. 1. 1.  0")],
+                                   end="7. 1. 1.  0")  # a marker at the end of the last event: scanned from 1.1.1.1
+        client = BridgeClient(transport_factory=fake)
+        pm = ProjectOps(client, desk=desk)
+        fake.times.update(pos="4. 2. 1.  0", cycL="2. 1. 1.  0", cycR="3. 1. 1.  0")
+        r = AR.ArrangementOps(pm).read()
+        assert [x["name"] for x in r["tracks"]] == ["Bass", "钢琴 Piano", "Drums", "Vox", "新轨"], r["tracks"]
+        assert r["markers"] == [{"id": 1, "position": "3. 1. 1.  0"}, {"id": 2, "position": "7. 1. 1.  0"}], r
+        assert r["cycle_markers"] == [{"id": 1, "start": "5. 1. 1.  0", "end": "6. 1. 1.  0"}] and "other_marker_positions" not in r, r
+        assert r["dialogs_answered"] == ["导出选项: OK"] and "0.0 MB of audio" in r["source"], r
+        assert (fake.times["pos"], fake.times["cycL"], fake.times["cycR"]) == ("4. 2. 1.  0", "2. 1. 1.  0", "3. 1. 1.  0")
+        left = glob.glob(os.path.join(tempfile.gettempdir(), "cubase_ai_bridge", f"read_{os.getpid()}_*"))
+        assert not left, left
+        r = AR.ArrangementOps(pm).read(tracks="Drums", markers=False, notes="none")
+        assert [x["name"] for x in r["tracks"]] == ["Drums"] and "markers" not in r and r["notes_shown"] == 0, r
+        desk.midi = None  # a project without MIDI / instrument data: Cubase says so instead of opening the picker
+        r = AR.ArrangementOps(pm).read(markers=False)
+        assert "no MIDI or instrument data" in r["midi_export"] and not desk.extra, r
+        assert [x["name"] for x in r["tracks"]] == ["Bass", "钢琴 Piano", "Vox"] and r["tempo_bpm"] == 120.0, r["tracks"]
+    print("  arrangement (DAWproject + MIDI export, bars+beats, loops, markers) OK")
+
+
 def test_analysis() -> None:
     import tempfile
 
@@ -1509,7 +1741,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

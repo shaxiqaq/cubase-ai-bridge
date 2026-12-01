@@ -18,6 +18,7 @@ import os
 import subprocess
 import time
 import winreg
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -49,13 +50,32 @@ class Dialog:
         return {"hwnd": self.hwnd, "title": self.title, "standard": self.standard, "buttons": list(self.buttons)}
 
 
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _image_name(pid: int) -> str:
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        buf, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        return os.path.basename(buf.value) if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)) else ""
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
 def cubase_pids() -> set[int]:
-    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace").stdout
+    """Running Cubase processes (~20 ms; `tasklist` took ~1 s, which every dialog poll paid)."""
     pids = set()
-    for line in out.splitlines():
-        parts = [p.strip('"') for p in line.split('","')]
-        if len(parts) > 1 and parts[0].lower().startswith("cubase") and parts[0].lower().endswith(".exe"):
-            pids.add(int(parts[1]))
+    for pid in win32process.EnumProcesses():
+        name = _image_name(pid).lower()
+        if name.startswith("cubase") and name.endswith(".exe"):
+            pids.add(pid)
     return pids
 
 
