@@ -1,7 +1,7 @@
 # Cubase AI Bridge
 
 一个独立的 stdio MCP 服务，让 Claude / Codex 通过 Cubase 官方的 MIDI Remote API 操作 Cubase：
-调混音台（音量声像、前置滤波、通道 EQ、通道条、发送、新建 FX/编组通道）、加载和调节插件、读工程内容（轨道、片段、音符、速度、拍号、标记）、导入音频/MIDI、导出缩混并分析响度、保存/对比/恢复混音快照、走带控制、执行快捷键命令、管理工程和轨道。共 41 个 `cubase_*` 工具。
+调混音台（音量声像、前置滤波、通道 EQ、通道条、发送、新建 FX/编组通道）、加载和调节插件、读工程内容（轨道、片段、音符、速度、拍号、标记）、按和弦 / 贝斯 / 鼓型 / 音符描述写 MIDI、导入音频/MIDI、导出缩混并分析响度、保存/对比/恢复混音快照、走带控制、执行快捷键命令、管理工程和轨道。共 42 个 `cubase_*` 工具。
 不模拟键盘鼠标，也不依赖 Mackie Control。
 
 工作方式：Cubase 里运行一个 MIDI Remote 脚本（`midi_remote/cubaseaibridge_aibridge.js`），

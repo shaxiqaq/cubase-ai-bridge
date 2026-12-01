@@ -700,6 +700,31 @@ class ArrangementOps:
             out["other_marker_positions"] = sorted(remaining, key=key)  # IDs above 9
         return out
 
+    def tempo_map(self, ops: Any) -> tuple[TempoMap, str]:
+        """The project's tempo and time-signature map: from a MIDI export (~3 s), or from a DAWproject export when
+        the project has no MIDI data to export."""
+        self._sweep_temp()
+        mid = self._temp(".mid")
+        try:
+            if self._save_as(ops, "File/Export MIDI File", mid, "exporting the MIDI file", self._valid_midi,
+                             message_ok=True) is not None:
+                return read_midi_file(mid.read_bytes())["tempo"], "MIDI export"
+        finally:
+            try:
+                mid.unlink()
+            except OSError:
+                pass
+        dawp = self._temp(".dawproject")
+        try:
+            self._save_as(ops, "Export/DAWproject", dawp, "exporting DAWproject", self._valid_dawproject)
+            with zipfile.ZipFile(dawp) as z:
+                return dawproject_tempo(ET.fromstring(z.read("project.xml"))), "DAWproject export"
+        finally:
+            try:
+                dawp.unlink()
+            except OSError:
+                pass
+
     def read(self, tracks: list[str] | None = None, from_bar: int | None = None, to_bar: int | None = None,
              notes: str = "auto", max_notes: int = 400, markers: bool = True, keep_files: bool = False) -> dict[str, Any]:
         if notes not in ("auto", "all", "none"):

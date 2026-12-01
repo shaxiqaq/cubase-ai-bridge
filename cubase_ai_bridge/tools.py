@@ -335,6 +335,45 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_write_midi",
+        description=(
+            "Writes notes onto an instrument or MIDI track from bar `bar` on: a chord progression ('Fmaj7 Em7 | Dm7:2 "
+            "G7:2 | %': one bar each unless ':<quarters>'; '%' repeats; maj7, m7, 7, m9, add9, sus4, m7b5, dim7, 13, "
+            "slash chords ...) voiced smooth / root / spread from `octave` (C3 = 60) and played as block, arp, "
+            "arp_down or pulse (every `rate` quarters); a bass line ('roots', 'root_fifth' or 'F1:4 E1:2 r:2'); drum "
+            "patterns ({'kick': 'x...x...', 'snare': '....x...', 'hat': 'x.x.x.x.'}: one character per 16th, x hit, X "
+            "accent, o soft, g ghost, . rest; GM drum keys); plain notes ([pitch, start, length, velocity] in quarters "
+            "from the start bar). Drums and chords loop to the longest part, repeat repeats the block, swing 50-75 "
+            "shifts off-beat 16ths (swing_unit=8: 8ths). The notes are added as a new part (existing ones stay). new_track='instrument' / "
+            "'midi' creates the track (+ instrument to load). Reads the track back and checks every note (verify). "
+            "dry_run=true only returns the notes (and writes file= .mid). ~25 s. Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            "bar": {"type": "integer", "minimum": 1, "default": 1},
+            "chords": {"type": ["string", "array"]},
+            "style": {"type": "string", "enum": ["block", "arp", "arp_down", "pulse"], "default": "block"},
+            "rate": {"type": "number", "default": 0.5, "description": "Quarters per arp / pulse step."},
+            "voicing": {"type": "string", "enum": ["smooth", "root", "spread"], "default": "smooth"},
+            "octave": {"type": "integer", "minimum": 0, "maximum": 6, "default": 3},
+            "bass": {"type": ["string", "array"]},
+            "play_chords": {"type": "boolean", "default": True, "description": "false: the chords only drive bass='roots' / 'root_fifth'."},
+            "bass_octave": {"type": "integer", "minimum": 0, "maximum": 4, "default": 1},
+            "drums": {"type": "object", "additionalProperties": {"type": "string"}},
+            "steps": {"type": "integer", "minimum": 1, "default": 16, "description": "Drum steps per bar."},
+            "notes": {"type": "array"},
+            "swing": {"type": "number", "minimum": 50, "maximum": 75, "default": 50},
+            "swing_unit": {"type": "integer", "enum": [16, 8], "default": 16, "description": "Swing 16th or 8th notes."},
+            "repeat": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1},
+            "velocity": {"type": "integer", "minimum": 1, "maximum": 127},
+            "new_track": {"type": "string", "enum": ["instrument", "midi"]},
+            "instrument": {"type": "string"},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+            "file": {"type": "string", "description": "Also save the generated .mid here."},
+        }, ["track"]),
+    ),
+    Tool(
         name="cubase_snapshot_save",
         description=(
             "Saves the mix of the open project as a named snapshot (<project>/.ai_snapshots/<name>.json): for every "
@@ -560,7 +599,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi",
 }
 
 
@@ -617,6 +656,13 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                 return snaps.diff(str(args["a"]), args.get("b"))
             if name == "cubase_snapshot_restore":
                 return snaps.restore(str(args["name"]), bool(args.get("confirm", False)))
+        if name == "cubase_write_midi":
+            from cubase_ai_bridge.compose import ComposeOps
+
+            keys = ("bar", "chords", "bass", "drums", "notes", "style", "rate", "voicing", "octave", "bass_octave",
+                    "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
+                    "verify", "dry_run", "file")
+            return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_read_arrangement":
             from cubase_ai_bridge.arrangement import ArrangementOps
 

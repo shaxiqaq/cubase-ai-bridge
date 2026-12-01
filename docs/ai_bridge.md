@@ -39,6 +39,12 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 |---|---|
 | `cubase_read_arrangement` | 读时间线：速度（含变化）、拍号（含变化）、每条音频 / 乐器 / MIDI 轨的片段（起止位置、名字、音频文件、音符数）和音符（位置、音高号、音名 C3 = 60、时值按四分音符计、力度），以及位置标记和循环标记（编号、位置）。位置按 Cubase 的"小节+节拍"格式（`5. 1. 1.  0`）。`tracks` / `from_bar` / `to_bar` 缩小范围；`notes="auto"` 时音符不超过 `max_notes`（默认 400）才列出。约 10 秒 |
 
+**写音乐内容**（Windows，Cubase 15）
+
+| 工具 | 作用 |
+|---|---|
+| `cubase_write_midi` | 从第 `bar` 小节起往乐器轨或 MIDI 轨写音符：和弦进行（`"Fmaj7 Em7 \| Dm7:2 G7:2 \| %"`，默认每个和弦一小节，`:数字` 是四分音符数，`%` 重复上一个；支持 maj7、m7、7、m9、add9、sus4、m7b5、dim7、13、斜杠和弦等），声部 `voicing` = smooth（自动选转位，手不乱跳）/ root / spread（根音低八度），`style` = block / arp / arp_down / pulse；贝斯 `bass` = `"roots"`、`"root_fifth"`（跟着和弦）或 `"F1:4 E1:2 r:2"`；鼓 `drums` = `{"kick": "x...x...", "snare": "....x...", "hat": "x.x.x.x."}`（每个字符一个十六分音符，x 普通、X 重音、o 轻、g 鬼音、. 休止，GM 鼓号）；`notes` 直接给音符 `[音高, 起点, 时值, 力度]`（四分音符为单位，从起始小节算）。`swing` 50–75（`swing_unit` 16 或 8），`repeat` 重复整块，`play_chords=false` 时和弦只用来生成贝斯。目标轨不存在时 `new_track="instrument"`/`"midi"` 新建（`instrument` 顺便装乐器）。写完读回逐个核对音符（`verify`）。`dry_run=true` 只生成不写入，`file` 另存 .mid。约 15–20 秒 |
+
 **混音快照**（Windows，Cubase 15）
 
 | 工具 | 作用 |
@@ -133,8 +139,16 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - 顺带修了一个全局的慢点：找 Cubase 进程原来调用 `tasklist`，每次约 1 秒，所有等对话框的地方每轮都要付；改成 Win32 API 后约 20 毫秒，导入 / 导出 / 加轨都跟着变快。
 - 扫标记只用跳转命令（`Locate Next Marker`、`To Marker N`、`Recall Cycle Marker N`、`Goto End`、`Set Left/Right Locator`，每条约 15 毫秒，Cubase 约 50 毫秒后更新位置）；`cubase_set_transport` 设位置要 0.2–0.5 秒，只在开头没有空位和结尾还原时用。光标和循环定位器读完会还原。
 
+## 写 MIDI 实测（2026-12-01，测试曲02）
+
+- 做法：生成 MIDI 文件 → `File/Import MIDI File` 导入成一条新 MIDI 轨 → 只选中这条轨的事件（`Edit/Select None` + 选中轨道 + `Edit/Select All on Tracks`）→ 选中目标轨 → `Edit/Move to Selected Track` → 删掉已空的临时轨 → 读回核对。
+- Cubase 往已打开的工程导入 MIDI 文件时**忽略文件里的速度和拍号**（实测：100 BPM、3/4 的文件导入后，工程仍是 134 BPM、4/4），音符按 tick 从第 1 小节起放；所以起始小节按工程自己的拍号表换算成前置 tick（拍号表先用一次 MIDI 导出读到，约 3 秒）。
+- MIDI 导入新建的轨道 Cubase 不发名字给桥接，按名字选不中；工具改为在混音器对象树里找到它，直接写它的"选定"参数（tag 4000，排他）。删除临时轨前先确认它已空；万一 Cubase 问"轨道上有事件"，回答"否"并报错，不删任何内容。
+- 结果：已知乐器轨第 6–9 小节写 Fmaj7–Em7–Dm7–Cmaj7（16 个音，约 15 秒）；已知MIDI 轨写根音 + 五音贝斯（8 个音）；新建乐器轨"AI 鼓"写两小节带摇摆的鼓（31 个音，约 18 秒）；新建乐器轨"AI 钢琴"并装上 Surge XT（不弹插件窗口），写琶音（16 个音，约 20 秒）。每次读回都一个不缺，原有片段（Lead 的音频、已知MIDI 原来的 6 个音）都没动。
+
 ## 已知限制
 
+- **写 MIDI**：新音符作为一个新片段加到目标轨，不会替换或删除那里原有的音符（重叠的片段会一起发声）。一次只写一条轨；钢琴、贝斯、鼓分几次调用。音符全部在 MIDI 通道 1。
 - **读工程内容**：
   - Cubase 的 DAWproject 导出不含普通 MIDI 轨和标记；MIDI 轨的音符改从 MIDI 导出读，但 MIDI 导出把一条轨的多个片段合成一条，所以 MIDI 轨只有音符、没有片段边界（乐器轨有）。
   - 标记的名字读不到（Cubase 自绘界面）。在 `文件 > 导出 > MIDI 文件` 的导出选项里勾上"导出标记"后，MIDI 文件里就带名字，工具会直接用。只扫编号 1–9 的标记和循环标记，更后面的只给位置（`other_marker_positions`）。
