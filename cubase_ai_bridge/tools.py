@@ -237,11 +237,13 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Sets a channel's pre-filter. low_cut = high-pass filter (removes lows; 低切/高通), high_cut = low-pass "
             "filter (removes highs; 高切/低通). *_hz in Hz, *_slope 6/12/24/36/48 dB/oct. Giving a frequency or slope "
-            "switches that filter on unless low_cut / high_cut is false. Returns before/after as displayed. "
+            "switches that filter on unless low_cut / high_cut is false. pre_gain_db sets the channel's input gain "
+            "(before the inserts: gain staging). Returns before/after as displayed. "
             "Cubase 15.0.20+. Zone=yellow."
         ),
         inputSchema=_schema({
             "channel": _CHANNEL,
+            "pre_gain_db": {"type": "number", "minimum": -50, "maximum": 24},
             "low_cut": {"type": "boolean"},
             "low_cut_hz": {"type": "number", "minimum": 20, "maximum": 20000},
             "low_cut_slope": {"type": "integer", "enum": [6, 12, 24, 36, 48]},
@@ -374,6 +376,25 @@ BRIDGE_TOOLS: list[Tool] = [
             "folder": {"type": "string"},
             "analyze": {"type": "boolean", "default": True},
             "mix": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
+        name="cubase_master_loudness",
+        description=(
+            "Masters the mix to a loudness target: a limiter on the main output (an existing one, or Brickwall "
+            "Limiter loaded into a free slot; threshold = ceiling_dbtp, intersample detection on), the output's input "
+            "gain moved by the measured difference, and export (start..end, default the cycle) - measure - adjust "
+            "until integrated loudness is within tolerance of target_lufs (default -14) and true peaks stay under the "
+            "ceiling (default -1 dBTP). Reports every pass and the limiting it took (warns over 6 dB); the last "
+            "export is the master file. One export per pass. Zone=yellow (changes the output's gain and inserts)."
+        ),
+        inputSchema=_schema({
+            "target_lufs": {"type": "number", "minimum": -40, "maximum": -3, "default": -14},
+            "ceiling_dbtp": {"type": "number", "minimum": -12, "maximum": 0, "default": -1},
+            "start": _POSITION, "end": _POSITION,
+            "limiter": {"type": "string", "default": "Brickwall Limiter"},
+            "max_passes": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
+            "tolerance": {"type": "number", "minimum": 0.1, "maximum": 2, "default": 0.5},
         }),
     ),
     Tool(
@@ -1092,7 +1113,7 @@ PROJECT_TOOLS = {
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
-    "cubase_analyze_harmony", "cubase_audio_to_midi",
+    "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness",
 }
 
 
@@ -1230,6 +1251,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             return HarmonyOps(pm).analyze(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
                                           str(args.get("per", "bar")), args.get("exclude"))
+        if name == "cubase_master_loudness":
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            keys = ("target_lufs", "ceiling_dbtp", "start", "end", "limiter", "max_passes", "tolerance")
+            return MixCheckOps(pm).master(**{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_export_stems":
             from cubase_ai_bridge.mixcheck import MixCheckOps
 
@@ -1342,7 +1368,7 @@ def _run(name: str, args: dict[str, Any]) -> Any:
             return ops.strip.read(args["channel"])
         if name == "cubase_set_channel_filter":
             return ops.strip.set_filter(args["channel"], **{k: args.get(k) for k in (
-                "low_cut", "low_cut_hz", "low_cut_slope", "high_cut", "high_cut_hz", "high_cut_slope")})
+                "low_cut", "low_cut_hz", "low_cut_slope", "high_cut", "high_cut_hz", "high_cut_slope", "pre_gain_db")})
         if name == "cubase_set_channel_eq":
             return ops.strip.set_eq(args["channel"], int(args["band"]), args.get("on"), args.get("type"),
                                     args.get("gain_db"), args.get("freq_hz"), args.get("q"))
