@@ -352,6 +352,23 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_export_stems",
+        description=(
+            "Exports each track (tracks='all': audio / instrument / group tracks, or a list) soloed over start..end "
+            "(bars or times; default the cycle locators) into one folder (<project>/Stems/<time>, or folder), files "
+            "named after the tracks; mix=true adds the full mix. Sends play along with the soloed track (Cubase's "
+            "solo): wet stems. analyze=true measures loudness and true peak. Solo states are put back. Takes one "
+            "export per track. Zone=green for the song (writes files)."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": ["string", "array"], "default": "all"},
+            "start": _POSITION, "end": _POSITION,
+            "folder": {"type": "string"},
+            "analyze": {"type": "boolean", "default": True},
+            "mix": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_list_sounds",
         description=(
             "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
@@ -1027,7 +1044,7 @@ PROJECT_TOOLS = {
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
-    "cubase_list_presets", "cubase_save_preset", "cubase_load_preset",
+    "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
 }
 
 
@@ -1154,6 +1171,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             keys = ("lanes", "from_bar", "to_bar", "quiet", "verify", "retry", "dry_run")
             return AutomationOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None},
                                            **lane)
+        if name == "cubase_export_stems":
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            return MixCheckOps(pm).export_stems(args.get("tracks", "all"), args.get("start"), args.get("end"),
+                                                args.get("folder"), bool(args.get("analyze", True)), bool(args.get("mix", False)))
         if name == "cubase_mix_check":
             from cubase_ai_bridge.mixcheck import MixCheckOps
 

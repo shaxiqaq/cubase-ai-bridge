@@ -308,6 +308,64 @@ class MixCheckOps:
         result["took_s"] = round(time.monotonic() - t0, 1)
         return result
 
+    def export_stems(self, tracks: Any = "all", start: Any = None, end: Any = None, folder: str | None = None,
+                     analyze: bool = True, mix: bool = False) -> dict[str, Any]:
+        """Each track soloed and exported over the same range into one folder (<project>/Stems/<time> unless
+        folder): files named after the tracks; the solo states are put back."""
+        if (start is None) != (end is None):
+            raise self.Error("give both start and end (or neither: the cycle locators as they are)")
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        t0 = time.monotonic()
+        names = self._stem_tracks(ops, tracks)
+        if not names:
+            raise self.Error("no audio / instrument / group tracks to export")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_dir = Path(folder).expanduser() if folder else Path(self.pm.project_folder()) / "Stems" / stamp
+        out_dir.mkdir(parents=True, exist_ok=True)
+        before = {t["name"]: bool(t.get("solo")) for t in ops.list_channels()["tracks"] if t["name"]}
+        rows: list[dict[str, Any]] = []
+        used: set[str] = set()
+        rng = None
+        try:
+            for n, on in before.items():
+                if on:
+                    ops.set_channel(n, solo=False)
+            if mix:
+                exp = self.media.export_mixdown(name="mix", start=start, end=end, folder=str(out_dir), overwrite=True)
+                rows.append(self._stem_row("(mix)", exp, analyze))
+                rng = exp.get("range")
+            for n in names:
+                safe = re.sub(r'[<>:"/\\|?*\s]+', "_", n).strip("_") or "track"
+                while safe.casefold() in used:
+                    safe += "_"
+                used.add(safe.casefold())
+                ops.set_channel(n, solo=True)
+                try:
+                    exp = self.media.export_mixdown(name=safe, start=start, end=end, folder=str(out_dir), overwrite=True)
+                finally:
+                    ops.set_channel(n, solo=False)
+                rows.append(self._stem_row(n, exp, analyze))
+                rng = rng or exp.get("range")
+        finally:
+            for n, on in before.items():
+                if on:
+                    ops.set_channel(n, solo=True)
+        return {"ok": all(r.get("file") for r in rows), "folder": str(out_dir), "range": rng, "stems": rows,
+                "note": "each track soloed: its sends to FX channels play along (Cubase's solo), so stems are wet",
+                "took_s": round(time.monotonic() - t0, 1)}
+
+    @staticmethod
+    def _stem_row(name: str, exp: dict[str, Any], analyze: bool) -> dict[str, Any]:
+        row: dict[str, Any] = {"track": name, "file": exp.get("file")}
+        if analyze and exp.get("file"):
+            try:
+                p = profile(exp["file"])
+                row.update(lufs=p["lufs"], true_peak_dbtp=p["true_peak_dbtp"]) if p["lufs"] is not None else row.update(silent=True)
+            except (OSError, ValueError, RuntimeError) as e:
+                row["analysis_error"] = str(e)
+        return row
+
     def _stems(self, ops: Any, wanted: Any, start: Any, end: Any, folder: Path, stamp: str,
                keep: bool) -> dict[str, Any]:
         """Solo each track in turn, export the section, measure it; the solo states are put back afterwards."""
