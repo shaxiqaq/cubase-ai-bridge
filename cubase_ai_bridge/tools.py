@@ -59,6 +59,14 @@ _AUTOMATION_CURVE = {
 }
 
 
+_DUCK = {"duck": {"type": "object", "properties": {
+    "trigger": {"type": "string", "description": "Instrument / MIDI track whose notes trigger the dips (the kick)."},
+    "from": {"type": "number"}, "to": {"type": "number"},
+    "attack": {"type": ["string", "number"], "description": "'5ms' (default) or a note value before each hit."},
+    "hold": {"type": ["string", "number"]}, "release": {"type": ["string", "number"], "description": "'1/8' default."},
+    "keys": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Only these trigger pitches."}},
+    "required": ["trigger", "from", "to"], "additionalProperties": False,
+    "description": "Side-chain-style ducking without a side-chain: a dip from `from` to `to` at every trigger note."}}
 _CONTROLLERS = {
     "type": "array",
     "items": {"type": "object", "properties": {
@@ -532,7 +540,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "with send 1-8, low_cut / high_cut (Hz; the filter is switched on), eq_gain (dB) / eq_freq (Hz) / eq_q "
             "with band 1-4, quick_control (0..1) with index 1-8 (instrument parameters assigned to it), plugin "
             "(insert + param; 0..1, display=true for its own numbers). Curve: points [[pos, value]...], ramp "
-            "{from, to, shape}, lfo {min, max, period '1/4', wave, phase} or steps {values, every '1/8'}; straight "
+            "{from, to, shape}, lfo {min, max, period '1/4', wave, phase}, steps {values, every '1/8'} or duck "
+            "{trigger: kick track, from, to, release} (a dip at every trigger note: side-chain-style pumping); straight "
             "lines run in the parameter's 0..1 range like Cubase's own. lanes=[{parameter, curve...}] writes several "
             "parameters of the track in one pass. Assumes Cubase's Touch mode (default); the automation outside the "
             "range stays. Each lane is read back where Cubase follows it (verify; one retry). quiet=true mutes the "
@@ -542,8 +551,8 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({
             "track": {"type": "string"},
             **_AUTOMATION_TARGET,
-            **_AUTOMATION_CURVE,
-            "lanes": {"type": "array", "items": {"type": "object", "properties": {**_AUTOMATION_TARGET, **_AUTOMATION_CURVE},
+            **_AUTOMATION_CURVE, **_DUCK,
+            "lanes": {"type": "array", "items": {"type": "object", "properties": {**_AUTOMATION_TARGET, **_AUTOMATION_CURVE, **_DUCK},
                                                  "required": ["parameter"], "additionalProperties": False},
                       "description": "Several parameters of the track in one pass (instead of the single-lane fields)."},
             "from_bar": _POSITION,
@@ -735,7 +744,9 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Routes sends or channel outputs to channels that already exist (the API cannot): changes=[{channel, "
             "send: 1-8, to: FX / group channel, on (default true), level_db} or {channel, output: true, to: group / FX "
-            "/ output channel}]. Saves the project, closes it, sets the routing in the saved project file and opens it "
+            "/ output channel}; sidechain=<insert on `to`> feeds that plug-in's side-chain input instead (switch "
+            "the side-chain on once in the plug-in window: the bridge cannot). Saves the project, closes it, sets the "
+            "routing in the saved project file and opens it "
             "again (a copy of the file is kept in %LOCALAPPDATA%/CubaseAIBridge/backups and put back if the new routing "
             "does not show). dry_run=true lists the changes. ~10 s + the project's loading time. Cubase 15.0.20+. "
             "Zone=yellow ([DESTRUCTIVE]-like: pass confirm=true)."
@@ -744,6 +755,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "changes": {"type": "array", "items": {"type": "object", "properties": {
                 "channel": {"type": "string"}, "send": {"type": "integer", "minimum": 1, "maximum": 8},
                 "output": {"type": "boolean"}, "to": {"type": "string"}, "on": {"type": "boolean"},
+                "sidechain": {"type": ["integer", "string"], "description": "Insert (number / name) on `to` whose side-chain input the send feeds."},
                 "level_db": {"type": "number", "maximum": 6}}, "required": ["channel", "to"]}},
             "confirm": {"type": "boolean", "default": False},
             "dry_run": {"type": "boolean", "default": False},
@@ -1199,7 +1211,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             from cubase_ai_bridge.automation import AutomationOps
 
             target = ("parameter", "send", "band", "index", "insert", "param", "display")
-            curve = ("points", "ramp", "lfo", "steps", "interpolation")
+            curve = ("points", "ramp", "lfo", "steps", "interpolation", "duck")
             lane = {k: args[k] for k in target + curve if args.get(k) is not None}
             if name == "cubase_read_automation":
                 return AutomationOps(pm).read(str(args["track"]), args["from_bar"], args.get("to_bar"),

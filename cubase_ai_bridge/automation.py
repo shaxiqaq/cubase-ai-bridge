@@ -747,6 +747,12 @@ class AutomationOps:
         tr0 = self._stopped(ops)
         tempo, tempo_source = self.arr.tempo_map(ops)
         try:
+            for s in specs:
+                if s.get("duck") is not None:
+                    if from_bar is None or to_bar is None:
+                        raise AutomationError("duck needs from_bar and to_bar")
+                    a, b = self._plan([{"ramp": {}}], tempo, from_bar, to_bar)
+                    s["points"] = self._duck_points(ops, s.pop("duck"), tempo, a, b)
             start, end = self._plan(specs, tempo, from_bar, to_bar)
             ref, cid, resolved = self._resolve(ops, track, specs, for_write=not dry_run)
             for ln in resolved:
@@ -874,6 +880,68 @@ class AutomationOps:
         return {"ok": True, "track": ref.name, "parameter": ln.label, "unit": ln.unit, "every": str(every),
                 "constant": len({str(v) for v in values}) == 1, "values": [["position", "value", "display"]] + rows,
                 "read_was_on": read_was, "took_s": round(time.monotonic() - t0, 1)}
+
+    def _duck_points(self, ops: Any, spec: Any, tempo: TempoMap, start: int, end: int) -> list[list[Any]]:
+        """A side-chain-style dip at every note of a trigger track: {trigger, from (the normal value), to (the dip),
+        attack ('5ms' or a note value; default 5 ms before the hit), hold (default 0), release ('1/8'), keys
+        (pitches of the trigger to follow, e.g. [36] for the kick)}."""
+        if not isinstance(spec, dict) or not spec.get("trigger") or spec.get("from") is None or spec.get("to") is None:
+            raise AutomationError("duck is {trigger: <track with the hits>, from: <normal value>, to: <dipped value>, "
+                                  "release: '1/8'}")
+        try:
+            content = self.arr.track_content(ops, str(spec["trigger"]), with_parts=False)
+        except Exception as e:  # noqa: BLE001 - the trigger must be a note track
+            raise AutomationError(f"duck trigger: {e}") from None
+        keys = spec.get("keys")
+        if keys is not None:
+            from cubase_ai_bridge.compose import pitch
+
+            want = {pitch(k) for k in (keys if isinstance(keys, list) else [keys])}
+        hits = sorted({round(n["start"]) for n in content["notes"]
+                       if start <= n["start"] < end and (keys is None or n["key"] in want)})
+        if not hits:
+            raise AutomationError(f"no notes of {spec['trigger']!r} in the range to duck to")
+
+        def span(value: Any, at: int, default: str) -> int:
+            v = default if value is None else value
+            if str(v).strip().lower() in ("0", "0ms", "0.0"):
+                return 0
+            if isinstance(v, str) and v.strip().lower().endswith("ms"):
+                sec = float(v.strip()[:-2]) / 1000
+                return max(1, round(tempo.seconds_to_ticks(tempo.ticks_to_seconds(at) + sec) - at))
+            return max(0, length_ticks(tempo, v, at))
+
+        try:
+            hi, lo = float(spec["from"]), float(spec["to"])
+        except (TypeError, ValueError):
+            raise AutomationError("duck from / to are numbers in the parameter's unit (dB for volume)") from None
+        pts: list[tuple[int, float]] = [(start, hi)]
+        recovering: tuple[int, int] | None = None  # (release start, release length) of a dip not back up yet
+
+        def value_at(t: int) -> float:
+            if recovering is None:
+                return hi
+            r0, rlen = recovering
+            return lo + (hi - lo) * (min(1.0, max(0.0, (t - r0) / rlen)) if rlen else 1.0)
+
+        for k, t in enumerate(hits):
+            att = span(spec.get("attack"), t, "5ms")
+            hold, rel = span(spec.get("hold"), t, "0"), span(spec.get("release"), t, "1/8")
+            pre = t - att
+            if pre > pts[-1][0]:
+                pts.append((pre, value_at(pre)))
+            pts.append((t, lo))
+            if hold:
+                pts.append((t + hold, lo))
+            r0 = t + hold
+            nxt = hits[k + 1] - att if k + 1 < len(hits) else end - 1
+            if r0 + rel < nxt:
+                pts.append((r0 + rel, hi))
+                recovering = None
+            else:
+                recovering = (r0, rel)
+        pts.append((end - 1, value_at(end - 1)))
+        return [[tempo.position(t), round(v, 3)] for t, v in sorted(dict(pts).items())]
 
     def clear(self, track: str, confirm: bool = False) -> dict[str, Any]:
         """Delete all automation of one track (every parameter): the project logical editor preset 'Delete All

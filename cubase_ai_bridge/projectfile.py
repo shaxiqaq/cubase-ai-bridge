@@ -118,6 +118,20 @@ class CprPatch:
                 offs.append(f)
         return self._patch(offs, bus, what)
 
+    def sidechain_bus(self, plugin_id: int) -> int:
+        """The side-chain input bus of a plug-in ('Sidechain Bus Id 0' in its entry, before its state)."""
+        uids = set()
+        for o in self._copies(plugin_id):
+            ac = self.b.rfind(_member("audioComponent"), 0, o)
+            uid_at = self.b.rfind(_member("Plugin UID"), 0, ac)
+            sc = self.b.rfind(_member("Sidechain Bus Id 0") + INT, uid_at, ac)
+            if ac > 0 and uid_at > 0 and sc > 0:
+                uids.add(self._value(sc + len(_member("Sidechain Bus Id 0")) + 2))
+        if len(uids) != 1:
+            raise ProjectFileError("the plug-in has no side-chain input in the project file" if not uids else
+                                   f"several side-chain buses for the plug-in ({sorted(uids)})")
+        return uids.pop()
+
     def plugin_state(self, plugin_id: int, class_id: str) -> dict[str, tuple[int, int]]:
         """(offset of the length field, length) of the audioComponent / editController blobs of the plug-in
         instance whose RuntimeID is plugin_id; its IDString must start with class_id (one copy only)."""
@@ -201,10 +215,18 @@ class RoutingOps:
             kind = "send" if ch.get("send") is not None else "output" if ch.get("output") else None
             if kind is None:
                 raise self.Error("give send (1-8) or output: true")
-            if dst["type"] not in TARGET_TYPES[kind]:
+            sidechain = ch.get("sidechain")
+            if sidechain is not None:
+                if kind != "send":
+                    raise self.Error("a side-chain input is fed by a send: give send (1-8)")
+                _, _, slots_to = ops.direct._channel(dst["name"])
+                plug = ops.direct._pick_slot(slots_to, sidechain)
+            elif dst["type"] not in TARGET_TYPES[kind]:
                 raise self.Error(f"a {kind} goes to {' / '.join(TARGET_TYPES[kind])} channels; {dst['name']!r} is "
-                                 f"a {dst['type']} channel")
+                                 f"a {dst['type']} channel (or give sidechain=<insert> for a plug-in's side-chain)")
             row = {"kind": kind, "channel": src, "to": dst, "on": ch.get("on", True), "level_db": ch.get("level_db")}
+            if sidechain is not None:
+                row["sidechain"] = {"slot": plug["slot"], "plugin": plug["plugin"], "plugin_id": plug["plugin_id"]}
             if kind == "send":
                 n = int(ch["send"])
                 slots = self._slots(ops, src["id"])
@@ -287,7 +309,8 @@ class RoutingOps:
         t0 = time.monotonic()
         plan = self._resolve(ops, changes)
         report = [{"channel": r["channel"]["name"], **({"send": r["send"]} if r["kind"] == "send" else {"output": True}),
-                   "from": r["before"], "to": r["to"]["name"]} for r in plan]
+                   "from": r["before"], "to": r["to"]["name"] + (f" ({r['sidechain']['plugin']} side-chain)" if r.get("sidechain") else "")}
+                  for r in plan]
         if dry_run:
             return {"ok": True, "changes": report, "dry_run": "nothing was changed"}
         if not confirm:
@@ -298,7 +321,8 @@ class RoutingOps:
 
         def locate(patch: CprPatch) -> None:
             for r in plan:
-                r["bus"] = patch.own_bus(r["to"]["id"])
+                r["bus"] = (patch.sidechain_bus(r["sidechain"]["plugin_id"]) if r.get("sidechain")
+                            else patch.own_bus(r["to"]["id"]))
                 what = f"{r['channel']['name']} send {r['send']}" if r["kind"] == "send" else f"{r['channel']['name']} output"
                 if r["kind"] == "send":
                     patch.set_send(r["slot"], slot_ids, r["bus"], what)
@@ -318,7 +342,15 @@ class RoutingOps:
             if r["kind"] == "send":
                 slot = self._slots(ops, ch["id"])[r["send"] - 1]
                 now = ops.direct.call("getParameterDisplayValue", slot, SEND_DEST)
-                row = {"channel": ch["name"], "send": r["send"], "destination": now, "ok": now == r["to"]["name"]}
+                want = r["to"]["name"]
+                if r.get("sidechain"):  # Cubase shows '<channel>: Ins. <n> - <plug-in>'
+                    ok = now.startswith(f"{want}:") and r["sidechain"]["plugin"] in now
+                else:
+                    ok = now == want
+                row = {"channel": ch["name"], "send": r["send"], "destination": now, "ok": ok}
+                if ok and r.get("sidechain"):
+                    row["note"] = ("routed to the plug-in's side-chain input; switch the side-chain on once in the "
+                                   "plug-in window (Cubase keeps that switch where the bridge cannot reach)")
                 if row["ok"] and (r["on"] is not None or r["level_db"] is not None):
                     setting = ops.strip.set_send(ch["name"], r["send"], None if r["on"] is None else bool(r["on"]),
                                                  r["level_db"])

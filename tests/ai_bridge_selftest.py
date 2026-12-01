@@ -3137,7 +3137,26 @@ def test_round3() -> None:
     rows = AM.chords_per_window(np.stack([chords_audio] * 2, 1), sr, [0, 2 * sr, 4 * sr])
     assert [r["chord"] for r in rows] == ["Am7", "Dm7"], rows
     assert HA.key_of(AM.weights_of_chords(rows, [1, 1]))["key"] in ("A minor", "C major", "D minor", "F major")
-    print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start, harmony)")
+    # side-chain-style ducking: a dip at every trigger note, a dip that is not back up continues from where it is
+    from cubase_ai_bridge.automation import AutomationOps
+
+    class _Arr:
+        def track_content(self, ops: Any, name: str, with_parts: bool = True) -> dict[str, Any]:
+            return {"notes": [{"start": t, "end": t + 60, "key": 36} for t in (0, 480, 960, 1440)] +
+                             [{"start": 240, "end": 300, "key": 42}]}
+
+    au = AutomationOps.__new__(AutomationOps)
+    au.arr = _Arr()
+    t120 = AR.TempoMap([(0, 120)])
+    pts = au._duck_points(None, {"trigger": "Kick", "from": 0, "to": -12, "release": "1/8", "keys": [36]}, t120, 0, 1920)
+    ticks = [(t120.parse_position(p), v) for p, v in pts]
+    assert (0, -12.0) in ticks and (240, 0.0) in ticks and (480, -12.0) in ticks and ticks[-1][0] == 1919, ticks
+    assert (475, 0.0) in ticks, ticks  # 5 ms (4.8 ticks at 120 BPM) before the second hit, back up
+    fast = au._duck_points(None, {"trigger": "Kick", "from": 0, "to": -12, "release": "1/2"}, t120, 0, 1920)
+    mid = [(t120.parse_position(p), v) for p, v in fast]
+    assert (235, -9.062) in mid and (955, -6.062) in mid, mid  # the next hit comes mid-recovery
+    print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start, harmony, "
+          "audio -> MIDI, ducking)")
 
 
 def main() -> int:
