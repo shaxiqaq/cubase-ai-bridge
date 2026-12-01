@@ -3099,7 +3099,26 @@ def test_round3() -> None:
         raise AssertionError("fit_bars without tempo")
     except AE.AudioEditError:
         pass
-    print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start)")
+    # harmony of written notes: key, chords per window, Roman numerals, drum tracks left out
+    from cubase_ai_bridge import harmony as HA
+    from cubase_ai_bridge.compose import build
+
+    def track(name: str, chords: str, bass: str | None = None, **kw: Any) -> dict[str, Any]:
+        p = build(chords=chords, bass=bass, play_chords=bass is None, **kw)
+        return {"name": name, "notes": [{"start": round(s * 480), "end": round((s + ln) * 480), "key": k, "vel": v,
+                                         "channel": 0} for s, ln, k, v in p["notes"]]}
+
+    r = HA.analyze([track("Keys", "C Am F G"), track("Bass", "C Am F G", bass="roots"),
+                    {"name": "Drums", "notes": [{"start": 0, "end": 100, "key": 36, "vel": 100, "channel": 0}]}],
+                   tm, 0, 7680)
+    assert r["key"]["key"] == "C major" and r["excluded"] == ["Drums"], r["key"]
+    assert [(c["chord"], c["roman"]) for c in r["chords"]] == [("C", "I"), ("Am", "vi"), ("F", "IV"), ("G", "V")], r["chords"]
+    r = HA.analyze([track("Keys", "Am7 Fmaj7 Cmaj7 G", style="arp")], tm, 0, 7680)
+    assert [c["chord"] for c in r["chords"]] == ["Am7", "Fmaj7", "Cmaj7", "G"], r["chords"]
+    r = HA.analyze([track("Keys", "Dm7:2 G7:2 Cmaj7")], tm, 0, 3840, per="half")
+    assert [c.get("roman") for c in r["chords"]] == ["ii7", "V7", "Imaj7"], r["chords"]
+    assert HA.key_of([0.0] * 12) is None and HA.roman("F#m", {"tonic": 0, "mode": "major"}) is None
+    print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start, harmony)")
 
 
 def main() -> int:

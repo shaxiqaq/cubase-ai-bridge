@@ -582,6 +582,21 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"track": {"type": "string"}, "confirm": {"type": "boolean", "default": False}}, ["track"]),
     ),
     Tool(
+        name="cubase_analyze_harmony",
+        description=(
+            "Analyses the notes already in the project (instrument / MIDI tracks; drum tracks left out by name, "
+            "exclude=[...] for more): the key (Krumhansl profiles, with a runner-up), the chord per bar / half bar / "
+            "beat (per) with Roman numerals in that key, and per track its range, notes per bar and polyphony. "
+            "tracks / from_bar / to_bar narrow it. One arrangement read (~10 s). Read-only (zone=green)."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "from_bar": {"type": "integer", "minimum": 1}, "to_bar": {"type": "integer", "minimum": 1},
+            "per": {"type": "string", "enum": ["bar", "half", "beat"], "default": "bar"},
+            "exclude": {"type": "array", "items": {"type": "string"}},
+        }),
+    ),
+    Tool(
         name="cubase_read_tempo_map",
         description=(
             "Reads the tempo track (tempo changes, ramps) and time signatures through File > Export Master Track "
@@ -1045,6 +1060,7 @@ PROJECT_TOOLS = {
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
+    "cubase_analyze_harmony",
 }
 
 
@@ -1171,6 +1187,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             keys = ("lanes", "from_bar", "to_bar", "quiet", "verify", "retry", "dry_run")
             return AutomationOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None},
                                            **lane)
+        if name == "cubase_analyze_harmony":
+            from cubase_ai_bridge.harmony import HarmonyOps
+
+            return HarmonyOps(pm).analyze(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
+                                          str(args.get("per", "bar")), args.get("exclude"))
         if name == "cubase_export_stems":
             from cubase_ai_bridge.mixcheck import MixCheckOps
 
