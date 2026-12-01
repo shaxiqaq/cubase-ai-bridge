@@ -3119,6 +3119,24 @@ def test_round3() -> None:
     r = HA.analyze([track("Keys", "Dm7:2 G7:2 Cmaj7")], tm, 0, 3840, per="half")
     assert [c.get("roman") for c in r["chords"]] == ["ii7", "V7", "Imaj7"], r["chords"]
     assert HA.key_of([0.0] * 12) is None and HA.roman("F#m", {"tonic": 0, "mode": "major"}) is None
+
+    # audio -> MIDI on synthetic tones (5 harmonics): a legato melody and two chords
+    from cubase_ai_bridge import audiomidi as AM
+
+    def tone(m: int, dur: float, amp: float = 0.3) -> Any:
+        f = 440 * 2 ** ((m - 69) / 12)
+        tt = np.arange(int(sr * dur)) / sr
+        return sum(amp / h * np.sin(2 * np.pi * f * h * tt) for h in range(1, 6)) * np.minimum(1, tt / 0.01)
+
+    mel = np.concatenate([tone(m, 0.45) for m in (57, 60, 64, 62, 60)])
+    found = AM.melody(np.stack([mel, mel], 1), sr)
+    assert [n["key"] for n in found] == [57, 60, 64, 62, 60], found
+    assert all(abs(n["start_s"] - 0.45 * k) < 0.03 for k, n in enumerate(found)), [round(n["start_s"], 3) for n in found]
+    chords_audio = np.concatenate([sum(tone(m, 2.0, 0.15) for m in (45, 57, 60, 64, 67)),
+                                   sum(tone(m, 2.0, 0.15) for m in (38, 62, 65, 69, 72))])
+    rows = AM.chords_per_window(np.stack([chords_audio] * 2, 1), sr, [0, 2 * sr, 4 * sr])
+    assert [r["chord"] for r in rows] == ["Am7", "Dm7"], rows
+    assert HA.key_of(AM.weights_of_chords(rows, [1, 1]))["key"] in ("A minor", "C major", "D minor", "F major")
     print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start, harmony)")
 
 

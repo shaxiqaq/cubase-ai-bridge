@@ -711,6 +711,26 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track", "at", "action"]),
     ),
     Tool(
+        name="cubase_audio_to_midi",
+        description=(
+            "Reads the notes out of one audio event (`track` at `at`): mode='melody' (one voice: YIN pitch tracking, "
+            "notes with position, pitch, length, velocity; quantize='1/16' snaps them) or 'chords' (per bar or half "
+            "bar: chord symbol, fit, Roman numeral), plus the key. write_to=<track> writes them there "
+            "(new_track='instrument' / 'midi' + instrument to create it; through cubase_write_midi, read back). "
+            "Polyphonic material in melody mode gives the strongest voice at best. WAV sources. ~15 s. Read-only "
+            "unless write_to (zone=green / yellow)."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"}, "at": _POSITION,
+            "mode": {"type": "string", "enum": ["melody", "chords"], "default": "melody"},
+            "per": {"type": "string", "enum": ["bar", "half"], "default": "bar"},
+            "quantize": {"type": "string"},
+            "write_to": {"type": "string"},
+            "new_track": {"type": "string", "enum": ["instrument", "midi"]},
+            "instrument": {"type": "string"},
+        }, ["track", "at"]),
+    ),
+    Tool(
         name="cubase_set_routing",
         description=(
             "Routes sends or channel outputs to channels that already exist (the API cannot): changes=[{channel, "
@@ -1060,7 +1080,7 @@ PROJECT_TOOLS = {
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
-    "cubase_analyze_harmony",
+    "cubase_analyze_harmony", "cubase_audio_to_midi",
 }
 
 
@@ -1187,6 +1207,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             keys = ("lanes", "from_bar", "to_bar", "quiet", "verify", "retry", "dry_run")
             return AutomationOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None},
                                            **lane)
+        if name == "cubase_audio_to_midi":
+            from cubase_ai_bridge.audiomidi import AudioMidiOps
+
+            return AudioMidiOps(pm).run(str(args["track"]), args["at"], str(args.get("mode", "melody")),
+                                        str(args.get("per", "bar")), args.get("write_to"), args.get("new_track"),
+                                        args.get("instrument"), args.get("quantize"))
         if name == "cubase_analyze_harmony":
             from cubase_ai_bridge.harmony import HarmonyOps
 
