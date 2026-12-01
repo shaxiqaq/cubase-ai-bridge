@@ -169,10 +169,191 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["channel", "insert"]),
     ),
     Tool(
+        name="cubase_get_channel_strip",
+        description=(
+            "Reads a channel's strip as Cubase displays it: pre-filter (low_cut = high-pass, high_cut = low-pass: on, "
+            "frequency, slope; pre-gain, phase), channel EQ (4 bands: on, type, gain, frequency, Q), strip modules "
+            "(slot 1-6: loaded module, on, bypass), sends (destination, on, level, pre-fader; free_sends = unrouted "
+            "slots) and the output routing. Cubase 15.0.20+. Read-only, zone=green."
+        ),
+        inputSchema=_schema({"channel": _CHANNEL}, ["channel"]),
+    ),
+    Tool(
+        name="cubase_set_channel_filter",
+        description=(
+            "Sets a channel's pre-filter. low_cut = high-pass filter (removes lows; 低切/高通), high_cut = low-pass "
+            "filter (removes highs; 高切/低通). *_hz in Hz, *_slope 6/12/24/36/48 dB/oct. Giving a frequency or slope "
+            "switches that filter on unless low_cut / high_cut is false. Returns before/after as displayed. "
+            "Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "channel": _CHANNEL,
+            "low_cut": {"type": "boolean"},
+            "low_cut_hz": {"type": "number", "minimum": 20, "maximum": 20000},
+            "low_cut_slope": {"type": "integer", "enum": [6, 12, 24, 36, 48]},
+            "high_cut": {"type": "boolean"},
+            "high_cut_hz": {"type": "number", "minimum": 20, "maximum": 20000},
+            "high_cut_slope": {"type": "integer", "enum": [6, 12, 24, 36, 48]},
+        }, ["channel"]),
+    ),
+    Tool(
+        name="cubase_set_channel_eq",
+        description=(
+            "Sets one band (1-4) of a channel's built-in EQ: gain_db, freq_hz, q, type (as Cubase names it, e.g. "
+            "'Parametric II', 'Low Shelf II', 'High Shelf II'; an unknown type lists the available ones), on. Shaping "
+            "a band switches it on unless on=false. Returns before/after as displayed. Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "channel": _CHANNEL,
+            "band": {"type": "integer", "minimum": 1, "maximum": 4},
+            "on": {"type": "boolean"},
+            "type": {"type": "string"},
+            "gain_db": {"type": "number", "minimum": -24, "maximum": 24},
+            "freq_hz": {"type": "number", "minimum": 20, "maximum": 20000},
+            "q": {"type": "number", "minimum": 0.1, "maximum": 12},
+        }, ["channel", "band"]),
+    ),
+    Tool(
+        name="cubase_set_strip_module",
+        description=(
+            "Controls a module loaded in a channel's strip: module = 'gate', 'compressor', 'eq', 'tools', "
+            "'saturation', 'limiter' (or 门/压缩/均衡/饱和/限制), part of the module name, or strip slot 1-6; on, "
+            "bypass, params = {parameter name: number in display units | text | true/false}. The API cannot load strip "
+            "modules: for an empty slot use an insert plug-in (cubase_load_plugin). Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "channel": _CHANNEL,
+            "module": {"type": ["string", "integer"]},
+            "on": {"type": "boolean"},
+            "bypass": {"type": "boolean"},
+            "params": {"type": "object", "additionalProperties": {"type": ["number", "string", "boolean"]}},
+        }, ["channel", "module"]),
+    ),
+    Tool(
+        name="cubase_set_send",
+        description=(
+            "Sets a send of a channel: send = slot 1-8 or (part of) its destination's name; level_db (<= -120 = -inf; "
+            "a level switches the send on unless on=false), on, pre_fader. The API cannot change send destinations: "
+            "for a new destination use cubase_create_bus type='fx'. Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "channel": _CHANNEL,
+            "send": {"type": ["string", "integer"]},
+            "level_db": {"type": "number", "maximum": 6},
+            "on": {"type": "boolean"},
+            "pre_fader": {"type": "boolean"},
+        }, ["channel", "send"]),
+    ),
+    Tool(
+        name="cubase_create_bus",
+        description=(
+            "Creates a channel routed from another one with Cubase's 'Add Track To Selected' commands: type='fx' adds "
+            "an FX channel fed by a new send of channel (send on; level_db / pre_fader set it), type='group' adds a "
+            "group channel and routes channel's output into it. name names the new channel; plugin swaps the effect "
+            "in its slot 1 (an FX channel otherwise keeps what the Add FX Track dialog preselects, normally "
+            "REVerence). Selects channel. Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "channel": _CHANNEL,
+            "type": {"type": "string", "enum": ["fx", "group"], "default": "fx"},
+            "name": {"type": "string"},
+            "plugin": {"type": "string"},
+            "vendor": {"type": "string"},
+            "level_db": {"type": "number", "maximum": 6},
+            "pre_fader": {"type": "boolean"},
+        }, ["channel"]),
+    ),
+    Tool(
+        name="cubase_import_audio",
+        description=(
+            "Imports an audio file (wav, aiff, mp3, flac ...) onto a track at a position: selects channel, moves the "
+            "cursor to position (bar number, or a time string as cubase_get_transport shows it), runs File > Import "
+            "Audio File and answers the file picker and import options. Checks the result through the track's next "
+            "event boundary (event_end). Cubase copies the file into the project as its preferences say. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "path": {"type": "string"},
+            "channel": _CHANNEL,
+            "position": {"type": ["integer", "string"], "description": "Bar number (bars+beats display) or a time string."},
+        }, ["path"]),
+    ),
+    Tool(
+        name="cubase_import_midi",
+        description=(
+            "Imports a MIDI file into the open project (File > Import MIDI File; answers 'create a new project?' with "
+            "no). Its tracks become new MIDI tracks at the file's own timing (bar 1 = file start); name renames the "
+            "new track when there is one. Returns the new tracks. Zone=yellow."
+        ),
+        inputSchema=_schema({"path": {"type": "string"}, "name": {"type": "string"}}, ["path"]),
+    ),
+    Tool(
+        name="cubase_export_mixdown",
+        description=(
+            "Exports the main mix (File > Export Audio Mixdown + Audio Export > Perform Audio Export) with the "
+            "format set in that window, over start..end (bar numbers or time strings; default: the cycle locators, "
+            "which start/end overwrite). name = file name; the file goes to <project>/Mixdown and is moved to folder "
+            "when given. An existing file gets a unique name unless overwrite=true ([DESTRUCTIVE] replaces it). "
+            "analyze=true adds the cubase_analyze_audio result. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "name": {"type": "string"},
+            "start": {"type": ["integer", "string"]},
+            "end": {"type": ["integer", "string"]},
+            "folder": {"type": "string"},
+            "overwrite": {"type": "boolean", "default": False},
+            "analyze": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
+        name="cubase_analyze_audio",
+        description=(
+            "Analyses a WAV file (no Cubase needed): integrated loudness (LUFS, ITU-R BS.1770-4 / EBU R128), "
+            "momentary and short-term maxima, loudness range (LU), sample peak and true peak (dBTP, 4x oversampled, "
+            "±0.1 dB), RMS, crest factor, DC offset, clipped samples, stereo correlation and side level, energy per "
+            "band (sub .. air) and the gain to common loudness targets. Read-only, zone=green."
+        ),
+        inputSchema=_schema({"path": {"type": "string"}}, ["path"]),
+    ),
+    Tool(
+        name="cubase_snapshot_save",
+        description=(
+            "Saves the mix of the open project as a named snapshot (<project>/.ai_snapshots/<name>.json): for every "
+            "channel (all of them, beyond 64 too) volume, mute, solo, panner, pre-filter, strip modules, sends "
+            "(destination, on, level, pre-fader) and every insert / instrument plug-in with its UID and all parameters "
+            "(value + display). Replacing an existing snapshot needs overwrite=true. Cubase 15.0.20+. Zone=green "
+            "(writes only the snapshot file)."
+        ),
+        inputSchema=_schema({"name": {"type": "string"}, "overwrite": {"type": "boolean", "default": False}}, ["name"]),
+    ),
+    Tool(
+        name="cubase_snapshot_list",
+        description="Lists the mix snapshots saved for the open project. Read-only, zone=green.",
+        inputSchema=_schema({}),
+    ),
+    Tool(
+        name="cubase_snapshot_diff",
+        description=(
+            "Compares two snapshots, or a snapshot with the current mix (b omitted): changed parameters as Cubase "
+            "displays them (channel, where, parameter, from, to), plus channels / plug-ins added, removed or swapped. "
+            "Read-only, zone=green."
+        ),
+        inputSchema=_schema({"a": {"type": "string"}, "b": {"type": "string"}}, ["a"]),
+    ),
+    Tool(
+        name="cubase_snapshot_restore",
+        description=(
+            "Restores a snapshot's mix: writes the saved values (by parameter tag) wherever the current mix differs. "
+            "Never changes routing, names or selection, and never loads or swaps plug-ins: slots holding another "
+            "plug-in are listed in skipped. Without confirm=true it only reports what would change (dry run). "
+            "Cubase 15.0.20+. [DESTRUCTIVE] with confirm (overwrites the current mix values). Zone=red."
+        ),
+        inputSchema=_schema({"name": {"type": "string"}, "confirm": {"type": "boolean", "default": False}}, ["name"]),
+    ),
+    Tool(
         name="cubase_direct_access",
         description=(
-            "Low-level access to Cubase's object tree (Cubase 15.0.20+), for things the other tools do not cover "
-            "(channel EQ, strip modules, sends ...). action=tree: objects below obj (default: mixer root) up to "
+            "Low-level access to Cubase's object tree (Cubase 15.0.20+), for things the other tools do not cover. "
+            "Never write routing parameters (channel output, send destination: their values are indexes). action=tree: objects below obj (default: mixer root) up to "
             "depth; action=params: every parameter of obj (tag, title, value, display); action=call: one "
             "whitelisted direct-access function fn with args (the active mapping is prepended), e.g. "
             "fn='setParameterDisplayValue', args=[obj, tag, '-3 dB']. Zone=yellow when it sets values."
@@ -256,7 +437,10 @@ BRIDGE_TOOLS: list[Tool] = [
     ),
     Tool(
         name="cubase_rename_track",
-        description="Renames a track (any language). Selects it first. Zone=yellow.",
+        description=(
+            "Renames a track (any language). Cubase 15 writes the channel's name directly; Cubase 14 selects the "
+            "track and uses the name editor. Zone=yellow."
+        ),
         inputSchema=_schema({"channel": _CHANNEL, "name": {"type": "string"}}, ["channel", "name"]),
     ),
     Tool(
@@ -354,6 +538,8 @@ def _ops() -> BridgeOps:
 PROJECT_TOOLS = {
     "cubase_list_projects", "cubase_open_project", "cubase_new_project", "cubase_save_project", "cubase_close_project",
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
+    "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
+    "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
 }
 
 
@@ -395,7 +581,44 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             return pm.remove_track(args["channel"], bool(args.get("confirm", False)))
         if name == "cubase_answer_dialog":
             return pm.answer_dialog(str(args["button"]), args.get("title"))
+        if name == "cubase_create_bus":
+            return pm.create_bus(args["channel"], str(args.get("type", "fx")), args.get("name"), args.get("plugin"),
+                                 args.get("vendor"), args.get("level_db"), args.get("pre_fader"))
+        if name.startswith("cubase_snapshot_"):
+            from cubase_ai_bridge.snapshot import SnapshotOps
+
+            snaps = SnapshotOps(pm)
+            if name == "cubase_snapshot_save":
+                return snaps.save(str(args["name"]), bool(args.get("overwrite", False)))
+            if name == "cubase_snapshot_list":
+                return snaps.list_snapshots()
+            if name == "cubase_snapshot_diff":
+                return snaps.diff(str(args["a"]), args.get("b"))
+            if name == "cubase_snapshot_restore":
+                return snaps.restore(str(args["name"]), bool(args.get("confirm", False)))
+        from cubase_ai_bridge.media import MediaOps
+
+        media = MediaOps(pm)
+        if name == "cubase_import_audio":
+            return media.import_audio(str(args["path"]), args.get("channel"), args.get("position"))
+        if name == "cubase_import_midi":
+            return media.import_midi(str(args["path"]), args.get("name"))
+        if name == "cubase_export_mixdown":
+            result = media.export_mixdown(args.get("name"), args.get("start"), args.get("end"), args.get("folder"),
+                                          bool(args.get("overwrite", False)))
+            if args.get("analyze") and result.get("ok"):
+                result["analysis"] = _analyze(result["file"])
+            return result
     raise KeyError(name)
+
+
+def _analyze(path: str) -> Any:
+    from cubase_ai_bridge import analysis
+
+    try:
+        return analysis.analyze(path)
+    except (OSError, ValueError, RuntimeError) as e:
+        raise OpError(f"cannot analyse {path}: {e}") from None
 
 
 def _guard_commands() -> None:
@@ -414,6 +637,8 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         _guard_commands()
     if name == "cubase_search_commands":
         return {"commands": command_table.search(str(args["query"]), int(args.get("limit", 25)))}
+    if name == "cubase_analyze_audio":
+        return _analyze(str(args["path"]))
     if name == "cubase_remove_plugin" and not args.get("confirm"):
         raise OpError("removing a plug-in discards its settings; pass confirm=true if the user asked for it")
     ops = _ops()
@@ -441,6 +666,18 @@ def _run(name: str, args: dict[str, Any]) -> Any:
             return ops.load_plugin(args["channel"], str(args["plugin"]), args.get("slot"), args.get("vendor"), bool(args.get("replace", False)))
         if name == "cubase_remove_plugin":
             return ops.remove_plugin(args["channel"], args["insert"])
+        if name == "cubase_get_channel_strip":
+            return ops.strip.read(args["channel"])
+        if name == "cubase_set_channel_filter":
+            return ops.strip.set_filter(args["channel"], **{k: args.get(k) for k in (
+                "low_cut", "low_cut_hz", "low_cut_slope", "high_cut", "high_cut_hz", "high_cut_slope")})
+        if name == "cubase_set_channel_eq":
+            return ops.strip.set_eq(args["channel"], int(args["band"]), args.get("on"), args.get("type"),
+                                    args.get("gain_db"), args.get("freq_hz"), args.get("q"))
+        if name == "cubase_set_strip_module":
+            return ops.strip.set_module(args["channel"], args["module"], args.get("on"), args.get("bypass"), args.get("params"))
+        if name == "cubase_set_send":
+            return ops.strip.set_send(args["channel"], args["send"], args.get("on"), args.get("level_db"), args.get("pre_fader"))
         if name == "cubase_direct_access":
             return ops.direct_access(
                 str(args["action"]), obj=args.get("obj"), depth=int(args.get("depth", 1)),

@@ -3,7 +3,7 @@
 > 本文件随仓库维护。
 
 AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，也不模拟键盘鼠标。
-代码在独立仓库 `cubase-ai-bridge`，入口 `run_server.py`（stdio MCP 服务）。桥接脚本当前版本 1.3.1
+代码在独立仓库 `cubase-ai-bridge`，入口 `run_server.py`（stdio MCP 服务）。桥接脚本当前版本 1.4.1
 （1.3.0 是改名前装在 `kistudio` 文件夹里的旧脚本，协议相同）。
 
 - **Cubase 15.0.20 及以上**（本机 15.0.30）：全部功能，包括加载、删除插件和乐器（MIDI Remote API 1.3 的 Direct Access 和插件管理器）。
@@ -28,9 +28,28 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_new_project` | 新建空工程（默认放在 `文档\Cubase Projects\<名字>`）；默认先关掉其他工程，结果的 `closed` 列出关掉了哪些 |
 | `cubase_save_project` / `cubase_close_project` | 保存 / 关闭当前工程；有未保存改动时关闭要明确 `save=true/false` |
 | `cubase_add_track` | 加轨：audio、instrument、midi、group、fx、folder 等，可命名、可一次加多条。FX 轨加好后是空的：Cubase「添加 FX 轨」对话框预选的效果器（默认 REVerence）会被删掉，列在 `removed_dialog_effects`，之后 `cubase_load_plugin` 装进第 1 槽｜删除需 Cubase 15 |
-| `cubase_rename_track` / `cubase_duplicate_track` | 改名（中文也行）/ 复制轨道 |
+| `cubase_rename_track` / `cubase_duplicate_track` | 改名（中文也行；Cubase 15 直接写通道名参数，不用选中轨道）/ 复制轨道 |
+| `cubase_create_bus` | 从某条轨道新建并接好一条通道：`type="fx"` 新建 FX 通道并从该轨道开一路发送（可设 `level_db`、`pre_fader`）；`type="group"` 新建编组并把该轨道的输出路由进去。可命名，`plugin` 换掉 FX 通道第 1 槽的效果器（默认是「添加 FX 轨」对话框预选的，通常 REVerence）｜Cubase 15 |
 | `cubase_remove_track` | 删除轨道，需 `confirm=true` |
 | `cubase_answer_dialog` | 按按钮文字回答 Cubase 的对话框（只在意图明确时用） |
+
+**混音快照**（Windows，Cubase 15）
+
+| 工具 | 作用 |
+|---|---|
+| `cubase_snapshot_save` | 把当前混音存成命名快照 `<工程>\.ai_snapshots\<名字>.json`：混音器对象树里的**所有**通道（不受 64 条限制）的音量、静音、独奏、声像、前置滤波、通道条模块、发送（目标、开关、电平、推子前）、每个插槽和乐器插件的名字、UID 和全部参数（值 + 显示）。同名快照要 `overwrite=true` 才替换 |
+| `cubase_snapshot_list` | 列出本工程的快照 |
+| `cubase_snapshot_diff` | 比较两个快照，或快照和当前混音（不给 `b`）：改了哪些参数（通道、位置、参数名、从、到），以及增删或换掉的通道 / 插件 |
+| `cubase_snapshot_restore` | 按参数 tag 把快照里的原始值写回去，只写不同的。不改路由、名字、选中状态，不打开编辑器，也不加载或替换插件（插件 UID 不同的插槽列在 `skipped`）。不带 `confirm=true` 只列出会改什么 |
+
+**导入、导出与分析**（Windows）
+
+| 工具 | 作用 |
+|---|---|
+| `cubase_import_audio` | 把音频文件导入到指定轨道的指定位置（`position` 写小节号，或照 `cubase_get_transport` 的格式写时间）；自动回答文件选择框、导入选项、"素材池里已有此文件"（选"重新使用"）。结果里的 `event_end` 是从导入点往后的第一个事件边界，用来证明事件确实落在那里 |
+| `cubase_import_midi` | 导入 MIDI 文件到当前工程（"创建新工程？"自动选"否"），文件里的轨道变成新 MIDI 轨，按文件自身时间放（文件开头 = 第 1 小节）；`name` 给唯一的新轨改名 |
+| `cubase_export_mixdown` | 导出总混：`start`/`end` 设定左右定位器（不给就用现有定位器），`name` 文件名，文件在 `<工程>\Mixdown`，给 `folder` 就移过去；同名文件默认"创建唯一文件名称"，`overwrite=true` 才覆盖；`analyze=true` 顺带分析。格式用导出窗口里现有的设置 |
+| `cubase_analyze_audio` | 分析 WAV（不需要 Cubase）：综合响度 LUFS（ITU-R BS.1770-4 / EBU R128）、瞬时/短期最大值、响度范围 LRA、采样峰值、真峰值 dBTP（4 倍过采样，±0.1 dB）、RMS、峰均比、直流偏移、削波采样数、立体声相关性和侧/中比、各频段能量占比、到常见目标（-14/-16/-23 LUFS）需要的增益 |
 
 **混音与插件**
 
@@ -47,7 +66,12 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_get_plugin_params` | 插件参数名、当前值、显示文字；`query` 按名字筛选（乐器常有几千个参数） |
 | `cubase_set_plugin_param` | 按参数名或序号设置：0–1 原值、显示数值（如 -4.5 dB、800 Hz、25 %）或文字（如 Peak） |
 | `cubase_set_insert_state` | 插件开关、旁通 |
-| `cubase_direct_access` | 底层对象树访问（通道 EQ、通道条、发送等暂无专用工具的部分）｜Cubase 15 |
+| `cubase_get_channel_strip` | 一条通道的通道条：前置滤波（低切/高切的开关、频率、斜率，前级增益，反相）、通道 EQ 4 段（开关、类型、增益、频率、Q）、通道条模块（6 个槽里装了什么、开关、旁通）、发送（目标、开关、电平、推子前）和输出路由｜Cubase 15 |
+| `cubase_set_channel_filter` | 前置滤波：`low_cut`=高通（切低频，"低切/高通"），`high_cut`=低通（切高频，"高切/低通"）；`*_hz` 频率、`*_slope` 6/12/24/36/48 dB/oct。给了频率或斜率就自动打开该滤波器｜Cubase 15 |
+| `cubase_set_channel_eq` | 通道 EQ 某一段（1–4）：`gain_db`、`freq_hz`、`q`、`type`（如 Parametric II、Low Shelf II；写错会列出可选值）、`on`。改了参数自动打开该段｜Cubase 15 |
+| `cubase_set_strip_module` | 通道条里**已加载**的模块（gate/compressor/eq/tools/saturation/limiter，或 门/压缩/均衡/饱和/限制，或槽号 1–6）：开关、旁通、参数（`params={"Threshold": -20}`）｜Cubase 15 |
+| `cubase_set_send` | 已有发送（槽号 1–8 或目标名）：`level_db`（≤ -120 为 -∞，给电平会自动打开发送）、`on`、`pre_fader`｜Cubase 15 |
+| `cubase_direct_access` | 底层对象树访问（专用工具没覆盖的部分）；不要写路由参数（通道输出、发送目标的值是索引）｜Cubase 15 |
 | `cubase_get_transport` / `cubase_set_transport` | 播放/停止/循环/节拍器/速度/位置；录音需要显式确认 |
 | `cubase_search_commands` / `cubase_run_command` | 按名字执行 Cubase 快捷键命令（1592 条）；关闭、删除、保存类命令需要确认 |
 
@@ -73,11 +97,41 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
   采样率与声卡不同时默认停下来问（`sample_rate="adjust"` 或 `"keep"`），新建工程自动选"调整"。
 - 删除有内容的轨道会弹"是/否"确认，`confirm=true` 时自动选"是"。
 
+## 混音工具实测（2026-12-01，测试曲01）
+
+- 人声低切 100 Hz / 24 dB/oct、高切 12 kHz；EQ 第 2 段 -3 dB @ 400 Hz、Q 2.0，类型换成 Parametric I；发送电平 -12 dB：都按显示值一步写入，读回一致。读一条通道的通道条约 0.8 秒。
+- 斜率、EQ 类型这类选项列表用扫一遍的方式选（Cubase 的文字解析会选错，"24 dB/Oct" 会变成 "48 dB/Oct"）。开关参数忽略 "On" 这类文字，工具直接写 0/1。
+- 鼓 → 新 FX 通道"鼓混响"（REVerence，发送 -10 dB）约 8 秒；贝斯 → 新编组"低频编组"（贝斯输出已改到编组）约 5 秒。
+- 改名写通道名参数（tag 1024）约 1 秒，发送目标显示会跟着变。
+- 贝斯"压缩器开、阈值 -20 dB"：通道条压缩器无法通过 API 加载，用插槽插件 Compressor（Steinberg）代替：`cubase_load_plugin` + `cubase_set_plugin_param Threshold=-20`。
+
+## 混音快照实测（2026-12-01，测试曲01）
+
+- 10 条通道、4 个插件、2995 个参数：保存约 5 秒，和当前混音对比约 4 秒，两个快照文件之间对比约 1.3 秒。
+- 改了人声音量 -6 dB、贝斯声像 L30、贝斯 Compressor 阈值 -30 dB、人声发送 -20 dB、人声低切 150 Hz 之后：对比准确列出这 5 处；恢复先演练（列出 5 处、什么都没改），确认后写回 5 处，再对比差异为 0。
+- 速度：逐个参数读（脚本 1.3.1）一次要约 17 秒；脚本 1.4 加了批量读取 `dapack` 和列表打包（请求带 `pk=1` 时多行合并成一条消息，旧脚本忽略这个字段），参数标题按插件 UID / 对象类型只读一次并缓存，现在约 4 秒。每条 MIDI 消息约 4 ms，是主要开销。
+- 换了脚本要重启 Cubase：保存测试工程 → `File/Quit`（约 5–10 秒退出）→ `cubase_open_project` 重新启动并打开（约 25 秒）。
+
+## 导入导出实测（2026-12-01，测试曲01）
+
+- 音频导入：贝斯第 2 小节、鼓第 6 小节、人声第 3 小节都落到了指定位置（每次约 8–11 秒）。导入后的事件不会被选中，所以验证用 "Locate Next Event" 读选中轨道上的下一个事件边界，不需要截图。
+- MIDI 导入：约 10 秒，新建了 MIDI 轨。Cubase 不会把这种方式新建的通道名字发给桥接，工具从混音器对象树里补上。
+- 导出：1–5 小节约 15 秒（这台机器上按实时导出），1–9 小节的 24-bit/48k 文件 4.1 MB。同名文件出现"创建唯一文件名称 / 覆盖 / 取消"，工具默认选前者。
+- 分析：EBU 测试信号 -23 / -33 dBFS 得到 -23.0 / -33.0 LUFS，Tech 3342 测试得到 LRA 10.0 LU，K 加权系数和 BS.1770 表格一致；7 秒立体声约 0.1 秒，40 秒约 0.6 秒。只支持 WAV（PCM 8/16/24/32 位和浮点）。
+
 ## 已知限制
+
+- MIDI 导入不能指定位置：唯一的移动办法"从光标到结尾全选 + 移到光标"会选中**所有轨道**的事件（试过一次，把别的轨道也挪了，已撤销），所以没有做。
+- 导出窗口的路径、格式、采样率是自绘控件，读不到也改不了；只有文件名框是真 Edit。导出到别的目录靠导出后移动文件。
+
+- **路由只读**：通道输出和发送目标在 API 里是索引值，写入无效（发送目标写 59、写"人声混响"都不变）；扫描输出参数还会把通道打到"无总线"。
+  所以扫描/二分查找会拒绝这类参数。要新的发送目标或编组用 `cubase_create_bus`；接到**已有**的 FX/编组通道只能在 MixConsole 里手动选一次，之后电平、开关、推子前都能调。
+- **通道条模块只能控制、不能加载**：Cubase 15 默认只装了 EQ 模块，其余槽显示"未加载"；`trySetSlotPlugin` 拒绝通道条槽，可选模块列表为空。手动在 MixConsole 里加载一次后就能用 `cubase_set_strip_module` 控制。
+- 通过对象树选中轨道是单选的（选一条会取消其他），`cubase_create_bus` 一次只接一条轨道。
 
 - 不会打开插件编辑器窗口（避免复古插件卡死 Cubase）。
 - MIDI 轨的插槽只能装 MIDI 插件。
-- 按文字设置离散参数、按数值二分查找时，参数会在短时间内被扫过，播放中可能听得到。
+- 按文字设置离散参数（含滤波斜率、EQ 类型）、按数值二分查找时，参数会在短时间内被扫过，播放中可能听得到。
 - 命令执行没有完成回报；会弹对话框的命令照样会弹。
 - 轨道操作每步约 2–6 秒（要等 Cubase 的对话框和回报）。
 - `MIDI Remote/Scripting Tools: Reload Scripts` 命令通过桥接触发无效；换新脚本要重启 Cubase。

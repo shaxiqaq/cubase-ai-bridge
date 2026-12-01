@@ -159,6 +159,19 @@ def click(button_hwnd: int) -> None:
     user32.SendMessageW(button_hwnd, win32con.BM_CLICK, 0, 0)
 
 
+def post_click(button_hwnd: int) -> None:
+    """Click without waiting: for buttons whose handler opens the next modal dialog (SendMessage would block)."""
+    user32.PostMessageW(button_hwnd, win32con.BM_CLICK, 0, 0)
+
+
+def child_edit(hwnd: int, ctrl_id: int | None = None) -> int | None:
+    """A visible Edit below hwnd (with that control ID if given; 1148 = file name box of the Windows file picker)."""
+    for c in _children(hwnd):
+        if win32gui.GetClassName(c) == "Edit" and win32gui.IsWindowVisible(c) and (ctrl_id is None or win32gui.GetDlgCtrlID(c) == ctrl_id):
+            return c
+    return None
+
+
 def press(hwnd: int, vk: int) -> None:
     user32.PostMessageW(hwnd, win32con.WM_KEYDOWN, vk, 0x00000001)
     user32.PostMessageW(hwnd, win32con.WM_KEYUP, vk, 0xC0000001)

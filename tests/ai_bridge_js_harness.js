@@ -218,6 +218,14 @@ function passMock() {
   check(r[0].ok === false && /not allowed/.test(r[0].err), 'direct access rejects calls outside the whitelist')
   r = send({ op: 'datree', id: 21, depth: 1 })
   check(r[0].ok && r[r.length - 1].t === 'rows_end', 'datree answers with rows + rows_end')
+  r = send({ op: 'dapack', id: 23, objs: [7, 8], t: 1 })
+  const packed = r.filter(e => e.t === 'row').map(e => e.r)
+  check(r[0].ok && packed.length === 2 && packed[0].o === 7 && packed[1].o === 8 && r[r.length - 1].t === 'rows_end',
+    'dapack answers one row per object (more for big ones) + rows_end')
+  r = send({ op: 'datree', id: 24, depth: 1, pk: 1 })
+  check(r[0].ok && r.some(e => e.t === 'rows' && Array.isArray(e.r)) && !r.some(e => e.t === 'row') && r[r.length - 1].t === 'rows_end',
+    'pk=1 packs listing rows into rows messages')
+  check(r.every(e => JSON.stringify(e).length < 900), 'packed messages stay below 900 bytes')
   r = send({ op: 'rid', id: 22, ref: 'nothing' })
   check(r[0].ok === false, 'rid rejects unknown host refs')
 

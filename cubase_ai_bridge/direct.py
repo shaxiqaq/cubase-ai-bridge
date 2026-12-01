@@ -66,6 +66,29 @@ class DirectOps:
         rows = self.c.rows("dapar", d="mix", obj=obj, timeout=60, **fields)
         return [r for r in rows if not query or query.casefold() in r["title"].casefold()]
 
+    def pack(self, objs: list[int], titles: bool = False) -> dict[int, list[dict[str, Any]]]:
+        """Values of many objects at once: {obj: [{tag, p, d(, title)}]}. Script 1.4+ packs them ('dapack',
+        ~10x faster for big plug-ins); older scripts are read parameter by parameter ('dapar')."""
+        from cubase_ai_bridge.client import BridgeError
+
+        out: dict[int, list[dict[str, Any]]] = {int(o): [] for o in objs}
+        ids = list(out)
+        try:
+            for i in range(0, len(ids), 40):
+                for r in self.c.rows("dapack", d="mix", objs=ids[i:i + 40], t=1 if titles else 0, timeout=120):
+                    for item in r["v"]:
+                        entry = {"tag": int(item[0]), "p": item[1], "d": item[2]}
+                        if titles:
+                            entry["title"] = item[3]
+                        out[int(r["o"])].append(entry)
+        except BridgeError as e:
+            if "unknown op" not in str(e):
+                raise
+            for o in ids:
+                out[o] = [{"tag": int(p["tag"]), "p": p["p"], "d": p["d"], **({"title": p["title"]} if titles else {})}
+                          for p in self.params(o)]
+        return out
+
     def channel_id(self, ref: "ChannelRef") -> int:
         return int(self.c.request("rid", ref=f"{ref.g}:{ref.i}")["rid"])
 
@@ -382,30 +405,11 @@ class DirectOps:
             raise self.OpError(f"parameter {param!r} not found (or ambiguous) on {slot['plugin']}", [p["title"] for p in params][:120])
         obj, tag = slot["plugin_id"], target["tag"]
         before = _shown(target)
-        method = ""
         if value is not None:
             self.call("setParameterProcessValue", obj, tag, min(1.0, max(0.0, float(value))))
             method, ok = "value", True
         else:
-            text = str(display).strip()
-            # "2.5", "-3.5 dB", "1200 Hz", "50%" count as numbers; "1/16" or "Low Shelf" are texts.
-            number = None
-            if isinstance(display, (int, float)) and not isinstance(display, bool):
-                number = float(display)
-            elif _NUMERIC_TEXT.fullmatch(text):
-                number = parse_number(text)
-            # 1) let Cubase parse the text, 2) plain-value conversion, 3) sweep for the closest/matching display
-            self.call("setParameterDisplayValue", obj, tag, text)
-            ok = self._matches(self._read(obj, tag), text, number)
-            method = "display_text"
-            if not ok and number is not None:
-                p = float(self.call("convertParameterPlainToProcessValue", obj, tag, number))
-                self.call("setParameterProcessValue", obj, tag, min(1.0, max(0.0, p)))
-                ok, method = self._matches(self._read(obj, tag), text, number), "plain_value"
-            if not ok and number is not None:
-                ok, method = self._bisect(obj, tag, number), "bisect"
-            if not ok and number is None:
-                ok, method = self._sweep(obj, tag, text, None), "sweep"
+            ok, method = self.write_value(obj, tag, display)
         after = self._read(obj, tag)
         result = {
             "ok": ok, "channel": ref.label(), "slot": slot["slot"], "plugin": slot["plugin"],
@@ -415,6 +419,59 @@ class DirectOps:
         if not ok:
             result["error"] = f"could not reach {display!r}; Cubase shows {_shown(after)!r}"
         return result
+
+    def write_value(self, obj: int, tag: int, display: Any, choice: bool = False) -> tuple[bool, str]:
+        """Reach a display value; returns (reached, method).
+
+        Numbers ("2.5", "-3.5 dB", "1200 Hz", "50%"; "1/16" or "Low Shelf" are texts) go through Cubase's
+        text parser, then plain-value conversion, then bisection; texts through the parser, then a sweep
+        for the matching display. choice=True sweeps straight away: for some option lists Cubase's parser
+        picks a wrong entry (pre-filter slope '24 dB/Oct' -> '48 dB/Oct')."""
+        text = str(display).strip()
+        number = None
+        if isinstance(display, (int, float)) and not isinstance(display, bool):
+            number = float(display)
+        elif _NUMERIC_TEXT.fullmatch(text):
+            number = parse_number(text)
+        if choice:
+            return self._sweep(obj, tag, text, None), "sweep"
+        self.call("setParameterDisplayValue", obj, tag, text)
+        if self._matches(self._read(obj, tag), text, number):
+            return True, "display_text"
+        if number is None:
+            return self._sweep(obj, tag, text, None), "sweep"
+        p = self.call("convertParameterPlainToProcessValue", obj, tag, number)
+        if p is not None:  # None: the number is outside the parameter's range
+            self.call("setParameterProcessValue", obj, tag, min(1.0, max(0.0, float(p))))
+            if self._matches(self._read(obj, tag), text, number):
+                return True, "plain_value"
+        return self._bisect(obj, tag, number), "bisect"
+
+    def flag(self, obj: int, tag: int) -> bool:
+        return float(self.call("getParameterProcessValue", obj, tag)) >= 0.5
+
+    def set_flag(self, obj: int, tag: int, on: bool) -> dict[str, Any]:
+        """On/off parameters ignore display texts such as 'On'; their process value is 0 or 1."""
+        if self.flag(obj, tag) == bool(on):
+            return {"ok": True, "was_already": True}
+        self.call("setParameterProcessValue", obj, tag, 1.0 if on else 0.0)
+        return {"ok": self.flag(obj, tag) == bool(on)}
+
+    def is_index_param(self, obj: int, tag: int) -> bool:
+        """Parameters whose process value is an index instead of 0..1: output routing and send destinations
+        (e.g. 49 = 'Stereo Out'), mute, select. Their plain value converts to itself. Sweeping or bisecting one
+        walks through every choice -- a sweep of a channel's output once left it on 'no bus' -- so both refuse."""
+        p = float(self.call("getParameterProcessValue", obj, tag))
+        if not -1e-9 <= p <= 1.0 + 1e-9:
+            return True
+        two = self.call("convertParameterPlainToProcessValue", obj, tag, 2.0)
+        return two is not None and abs(float(two) - 2.0) < 1e-9
+
+    def _refuse_index_param(self, obj: int, tag: int) -> None:
+        if self.is_index_param(obj, tag):
+            title = self.call("getParameterTitle", obj, tag, 64)
+            raise self.OpError(f"parameter {title!r} holds an index (routing, selection or a switch), not a 0-1 value; "
+                               "it is not swept or bisected (that would step through every routing choice)")
 
     @staticmethod
     def _matches(now: dict[str, Any], text: str, number: float | None) -> bool:
@@ -431,6 +488,7 @@ class DirectOps:
             self.call("setParameterProcessValue", obj, tag, p)
             return parse_number(self.call("getParameterDisplayValue", obj, tag))
 
+        self._refuse_index_param(obj, tag)
         original = float(self.call("getParameterProcessValue", obj, tag))
         lo_v, hi_v = shown_at(0.0), shown_at(1.0)
         if lo_v is None or hi_v is None or not (min(lo_v, hi_v) - 1e-9 <= number <= max(lo_v, hi_v) + 1e-9):
@@ -455,6 +513,7 @@ class DirectOps:
         return self._matches(self._read(obj, tag), str(number), number)
 
     def _sweep(self, obj: int, tag: int, text: str, number: float | None) -> bool:
+        self._refuse_index_param(obj, tag)
         steps = self.c.rows("dascan", d="mix", obj=obj, tag=tag, timeout=15)
         if not steps:
             return False

@@ -125,6 +125,8 @@ class BridgeState:
                 self.chunks.setdefault(int(ev["id"]), []).append(ev)
             elif t == "row":
                 self.chunks.setdefault(int(ev["id"]), []).append(ev.get("r"))
+            elif t == "rows":  # several rows in one message (script 1.4+, requests with pk=1)
+                self.chunks.setdefault(int(ev["id"]), []).extend(ev.get("r") or [])
             elif t in ("dump_end", "meters_end", "rows_end"):
                 self.ends[int(ev.get("id", -1))] = t
             elif t == "online":
@@ -281,7 +283,9 @@ class BridgeClient:
 
     def rows(self, op: str, timeout: float = 4.0, **fields: Any) -> list[Any]:
         """Request answered with a stream of 'row' events (direct-access listings)."""
-        rid = self.request(op, **fields)["id"]
+        # The script acks only after building every row, which takes a while for large objects.
+        # pk=1: script 1.4+ packs rows into few messages (each MIDI message costs ~4 ms); older ones ignore it.
+        rid = self.request(op, timeout=timeout, pk=1, **fields)["id"]
         st = self.state
         if not self.wait_for(lambda: st.ends.get(rid) == "rows_end", timeout):
             raise BridgeTimeout(f"listing {op!r} from Cubase did not finish")

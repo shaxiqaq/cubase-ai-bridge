@@ -72,10 +72,17 @@ class BridgeOps:
             self._direct = DirectOps(self)
         return self._direct
 
-    def _need_direct(self) -> Any:
+    def _need_direct(self, what: str = "loading and removing plug-ins") -> Any:
         if self.direct is None:
-            raise OpError("loading and removing plug-ins needs Cubase 15.0.20 or newer (MIDI Remote API 1.3)")
+            raise OpError(f"{what} needs Cubase 15.0.20 or newer (MIDI Remote API 1.3)")
         return self.direct
+
+    @property
+    def strip(self) -> Any:
+        """ChannelStrip (pre-filter, channel EQ, strip modules, sends); Cubase 15.0.20+."""
+        from cubase_ai_bridge.mixing import ChannelStrip
+
+        return ChannelStrip(self._need_direct("the channel strip (pre-filter, EQ, strip modules, sends)"))
 
     # ------------------------------------------------------------ helpers --
 
@@ -571,7 +578,7 @@ class BridgeOps:
         return self._need_direct().remove_plugin(spec, insert)
 
     def direct_access(self, action: str, **kw: Any) -> Any:
-        return self._need_direct().raw(action, **kw)
+        return self._need_direct("direct access").raw(action, **kw)
 
     # ---------------------------------------------------------- transport --
 
