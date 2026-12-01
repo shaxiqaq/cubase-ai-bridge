@@ -1,0 +1,299 @@
+"""
+Editing the notes already on an instrument or MIDI track between two bars (Windows, Cubase 15).
+
+How it is done (each step checked in Cubase 15):
+- The track is read through the arrangement exports: notes and controller events (CC, pitch bend, aftertouch,
+  program changes) in exact ticks from the MIDI export; parts from the DAWproject clips (instrument tracks) or from
+  the track's event boundaries (MIDI tracks).
+- Only the parts holding notes to change (for 'replace': the parts overlapping the range) are rewritten. Each one is
+  deleted on its own: only the track selected (its mixer object), Edit/Select None, the cursor inside the part,
+  Edit/Select Events under Cursor, Edit/Delete. The logical-editor preset 'Delete All Data on Selected Tracks inside
+  Cycle' cannot be used (it ignores the cycle and clears the whole track) nor Edit/Split Loop (it cuts every track).
+  Automation stays as it is.
+- Their notes come back in one MIDI import - one file track per part, with the controller events it held - the notes
+  outside the range unchanged, those starting inside it edited; each becomes a part from its first note to the end of
+  its last (part names and colours are not kept).
+- The track is read again and compared note by note with what it should now hold.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+from typing import TYPE_CHECKING, Any
+
+from cubase_ai_bridge.arrangement import PPQ, TempoMap, note_name
+from cubase_ai_bridge.compose import ComposeError, build, midi_file_tracks, pitch
+
+if TYPE_CHECKING:
+    from cubase_ai_bridge.project import ProjectOps
+
+ACTIONS = ("modify", "delete", "replace")
+GRID = re.compile(r"^(?:1/)?(\d+)(t?)$", re.I)
+
+
+def grid_ticks(value: Any) -> int:
+    """'1/16', '16', 16 -> 120 ticks; '1/8T' -> a triplet eighth (160)."""
+    m = GRID.match(str(value).strip().replace(" ", ""))
+    if not m or int(m.group(1)) not in (1, 2, 4, 8, 16, 32, 64):
+        raise ComposeError(f"quantize grid {value!r}: use 1/4, 1/8, 1/16, 1/32 (add T for triplets, e.g. 1/8T)")
+    ticks = PPQ * 4 // int(m.group(1))
+    return ticks * 2 // 3 if m.group(2) else ticks
+
+
+def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = None, strength: float = 100.0,
+              quantize_ends: bool = False, velocity: int | None = None, velocity_scale: float | None = None,
+              velocity_add: int | None = None, humanize_timing: int = 0, humanize_velocity: int = 0, seed: int = 1,
+              length: Any = None, length_scale: float | None = None) -> list[dict[str, Any]]:
+    """The edited copies of notes ({'start', 'end', 'key', 'vel', 'channel'}, ticks), in this order: transpose,
+    quantize (toward the grid by `strength` %), length (legato / quarters / scale), velocity (set, scale %, add),
+    humanize (random offsets up to the given ticks / velocity, repeatable through `seed`)."""
+    if not 0 <= strength <= 100:
+        raise ComposeError("strength is 0..100 %")
+    out = [dict(n) for n in sorted(notes, key=lambda n: (n["start"], n["key"]))]
+    for n in out:
+        n["key"] += int(transpose)
+        if not 0 <= n["key"] <= 127:
+            raise ComposeError(f"transposing {note_name(n['key'] - int(transpose))} by {transpose} leaves MIDI 0..127")
+    if quantize is not None:
+        g = grid_ticks(quantize)
+        for n in out:
+            dur = n["end"] - n["start"]
+            target = round(n["start"] / g) * g
+            n["start"] = round(n["start"] + (target - n["start"]) * strength / 100)
+            n["end"] = n["start"] + dur
+            if quantize_ends:
+                end = max(n["start"] + g, round(n["end"] / g) * g)
+                n["end"] = round(n["start"] + dur + (end - n["start"] - dur) * strength / 100)
+    if length is not None:
+        if str(length).lower() == "legato":
+            starts = sorted({n["start"] for n in out})
+            for n in out:
+                later = [s for s in starts if s > n["start"]]
+                if later:
+                    n["end"] = later[0]
+        else:
+            q = float(length)
+            if q <= 0:
+                raise ComposeError("length is 'legato' or a positive number of quarters")
+            for n in out:
+                n["end"] = n["start"] + round(q * PPQ)
+    if length_scale is not None:
+        if length_scale <= 0:
+            raise ComposeError("length_scale must be positive")
+        for n in out:
+            n["end"] = n["start"] + max(1, round((n["end"] - n["start"]) * length_scale))
+    for n in out:
+        if velocity is not None:
+            n["vel"] = int(velocity)
+        if velocity_scale is not None:
+            n["vel"] = round(n["vel"] * velocity_scale / 100)
+        if velocity_add is not None:
+            n["vel"] += int(velocity_add)
+    if humanize_timing or humanize_velocity:
+        rng = random.Random(seed)
+        for n in out:
+            if humanize_timing:
+                shift = rng.randint(-int(humanize_timing), int(humanize_timing))
+                shift = max(shift, -n["start"])
+                n["start"] += shift
+                n["end"] += shift
+            if humanize_velocity:
+                n["vel"] += rng.randint(-int(humanize_velocity), int(humanize_velocity))
+    for n in out:
+        n["vel"] = max(1, min(127, int(n["vel"])))
+        n["end"] = max(n["start"] + 1, int(n["end"]))
+    return out
+
+
+def _key(n: dict[str, Any]) -> tuple[int, int, int, int]:
+    return int(n["start"]), int(n["end"]), int(n["key"]), int(n["vel"])
+
+
+class MidiEditOps:
+    def __init__(self, pm: "ProjectOps") -> None:
+        from cubase_ai_bridge.compose import ComposeOps
+
+        self.pm = pm
+        self.compose = ComposeOps(pm)
+        self.arr = self.compose.arr
+        self.media = self.compose.media
+        self.Error = self.compose.Error
+
+    @staticmethod
+    def _rows(notes: list[dict[str, Any]], tempo: TempoMap) -> list[list[Any]]:
+        return [[tempo.position(n["start"]), n["key"], note_name(n["key"]), round((n["end"] - n["start"]) / PPQ, 3), n["vel"]]
+                for n in sorted(notes, key=lambda n: (n["start"], n["key"]))]
+
+    @staticmethod
+    def _free_point(part: tuple[int, int], parts: list[tuple[int, int]]) -> int | None:
+        """A tick inside `part` that no other part covers (Select Events under Cursor takes every part there)."""
+        a, b = part
+        others = list(parts)
+        if part in others:
+            others.remove(part)  # only itself: an identical second part still counts as another one
+        cuts = sorted({a, b, *(x for p in others for x in p if a < x < b)})
+        for lo, hi in zip(cuts, cuts[1:]):
+            mid = (lo + hi) // 2
+            if hi - lo >= 2 and not any(p[0] <= mid < p[1] for p in others):
+                return mid
+        return None
+
+    def plan(self, content: dict[str, Any], from_bar: int, to_bar: int | None, action: str,
+             pitch_low: Any = None, pitch_high: Any = None, mods: dict[str, Any] | None = None,
+             new: dict[str, Any] | None = None) -> dict[str, Any]:
+        """What the edit changes: affected parts, their new contents, and the notes the track must hold afterwards."""
+        tempo: TempoMap = content["tempo"]
+        notes, parts, events = content["notes"], content["parts"], content["events"]
+        r0 = tempo.bar_start(from_bar)
+        lo = pitch(pitch_low) if pitch_low is not None else 0
+        hi = pitch(pitch_high) if pitch_high is not None else 127
+        added: list[dict[str, Any]] = []
+        if action == "replace":
+            entry = tempo._bar_entry(r0)
+            built = build(bar_q=entry[2] * 4 / entry[3], **(new or {}))
+            added = [{"start": r0 + round(s * PPQ), "end": r0 + round((s + l) * PPQ), "key": k, "vel": v, "channel": 0}
+                     for s, l, k, v in built["notes"]]
+            r1 = tempo.bar_start(to_bar + 1) if to_bar else r0 + round(built["length_q"] * PPQ)
+            added = [n for n in added if n["start"] < r1]
+        else:
+            r1 = tempo.bar_start(to_bar + 1) if to_bar else max([n["end"] for n in notes] + [r0]) + 1
+        def holder(t: int) -> tuple[int, int] | None:
+            return next((p for p in parts if p[0] <= t < p[1]), None)
+
+        chosen = [n for n in notes if r0 <= n["start"] < r1 and lo <= n["key"] <= hi and holder(n["start"]) is not None]
+        affected = {holder(n["start"]) for n in chosen}
+        if action == "replace":
+            affected |= {p for p in parts if p[0] < r1 and p[1] > r0}
+        affected_list = sorted(affected)
+        chosen_ids = {id(n) for n in chosen}
+
+        def kept(p: tuple[int, int]) -> list[dict[str, Any]]:
+            return [n for n in notes if p[0] <= n["start"] < p[1] and id(n) not in chosen_ids]
+
+        def evts(p: tuple[int, int]) -> list[tuple[int, Any]]:
+            return [(t, m) for t, m in events if p[0] <= t < p[1]]
+
+        groups: list[dict[str, Any]] = []
+        if action == "modify":
+            # Each edited note stays in its own part, inside its bounds: a rewritten part never reaches into another.
+            edited = transform([{**n, "_i": i} for i, n in enumerate(chosen)], **(mods or {}))
+            for n in edited:
+                p = holder(chosen[n.pop("_i")]["start"])
+                n["start"] = min(max(n["start"], p[0]), p[1] - 1)
+                n["end"] = max(n["start"] + 1, min(n["end"], p[1]))
+                n["_part"] = p
+            added = edited
+            for p in affected_list:
+                groups.append({"part": p, "notes": kept(p) + [n for n in edited if n["_part"] == p], "events": evts(p)})
+            for n in edited:
+                n.pop("_part")
+        elif action == "delete":
+            added = []
+            groups = [{"part": p, "notes": kept(p), "events": evts(p)} for p in affected_list]
+        else:
+            # Replace: what remains of the parts overlapping the range and the new notes become one part.
+            added = [{**n, "end": min(n["end"], r1)} for n in added]
+            span = (min([p[0] for p in affected_list] + [r0]), max([p[1] for p in affected_list] + [r1]))
+            groups = [{"part": span, "notes": [n for p in affected_list for n in kept(p)] + added,
+                       "events": [e for p in affected_list for e in evts(p)]}]
+        untouched = [n for n in notes if holder(n["start"]) not in affected]
+        expected = untouched + [n for g in groups for n in g["notes"]]
+        return {"range": (r0, r1), "chosen": chosen, "added": added, "affected": affected_list,
+                "groups": [g for g in groups if g["notes"] or g["events"]], "expected": expected}
+
+    def edit(self, track: str, from_bar: int, to_bar: int | None = None, action: str = "modify",
+             pitch_low: Any = None, pitch_high: Any = None, transpose: int = 0, quantize: Any = None,
+             strength: float = 100.0, quantize_ends: bool = False, velocity: int | None = None,
+             velocity_scale: float | None = None, velocity_add: int | None = None, humanize_timing: int = 0,
+             humanize_velocity: int = 0, seed: int = 1, length: Any = None, length_scale: float | None = None,
+             new: dict[str, Any] | None = None, verify: bool = True, dry_run: bool = False) -> dict[str, Any]:
+        if action not in ACTIONS:
+            raise self.Error(f"action is one of {', '.join(ACTIONS)}")
+        if from_bar < 1 or (to_bar is not None and to_bar < from_bar):
+            raise self.Error("bars: from_bar >= 1 and to_bar >= from_bar")
+        mods = dict(transpose=transpose, quantize=quantize, strength=strength, quantize_ends=quantize_ends,
+                    velocity=velocity, velocity_scale=velocity_scale, velocity_add=velocity_add,
+                    humanize_timing=humanize_timing, humanize_velocity=humanize_velocity, seed=seed, length=length,
+                    length_scale=length_scale)
+        if action == "modify" and not (transpose or quantize is not None or velocity is not None or velocity_scale is not None
+                                       or velocity_add is not None or humanize_timing or humanize_velocity
+                                       or length is not None or length_scale is not None):
+            raise self.Error("modify needs at least one change: transpose, quantize, velocity*, humanize_*, length*")
+        if action == "replace" and not new:
+            raise self.Error("replace needs new={chords / bass / drums / notes ...} like cubase_write_midi")
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        t0 = time.monotonic()
+        cursor = ops.transport().get("position")
+        content = self.arr.track_content(ops, track)
+        tempo = content["tempo"]
+        target = content["channel"]
+        try:
+            plan = self.plan(content, from_bar, to_bar, action, pitch_low, pitch_high, mods, new)
+        except ComposeError as e:
+            raise self.Error(str(e)) from None
+        result: dict[str, Any] = {
+            "track": target["name"], "action": action,
+            "range": [tempo.position(plan["range"][0]), tempo.position(plan["range"][1])],
+            "notes_in_range": len(plan["chosen"]),
+            "before": self._rows(plan["chosen"], tempo)[:100],
+            "after": self._rows(plan["added"], tempo)[:100],
+            "parts_rewritten": [[tempo.position(a), tempo.position(b)] for a, b in plan["affected"]],
+            "controller_events_kept": sum(len(g["events"]) for g in plan["groups"]),
+            "note_columns": ["position", "key", "name", "length_quarters", "velocity"],
+        }
+        if not plan["chosen"] and not plan["added"]:
+            result.update(ok=True, changed=0, note="no notes in that range (and pitch range): nothing to do")
+            return result
+        if dry_run:
+            result.update(ok=True, dry_run="nothing was changed in Cubase")
+            return result
+        for p in plan["affected"]:
+            if self._free_point(p, content["parts"]) is None:
+                raise self.Error("overlapping parts on this track: a part to rewrite has no spot of its own to select it",
+                                 {"part": [tempo.position(p[0]), tempo.position(p[1])]})
+        steps: list[str] = []
+        mixer = self.compose._mixer(ops)
+        channel = next(c for c in mixer if c["id"] == target["id"])
+        for p in plan["affected"]:
+            ops.run_command("Edit/Select None")
+            self.compose._select(ops, channel, mixer)
+            ops.set_transport(position=tempo.position(self._free_point(p, content["parts"])))
+            ops.run_command("Edit/Select Events under Cursor")
+            time.sleep(0.2)
+            ops.run_command("Edit/Delete", confirm=True)
+            time.sleep(0.3)
+        if plan["affected"]:
+            steps.append(f"deleted {len(plan['affected'])} part(s) of {target['name']!r}")
+        groups = plan["groups"]
+        if groups:
+            entry = tempo._bar_entry(plan["range"][0])
+            data = midi_file_tracks([{"name": f"ai_edit_{i + 1}",
+                                      "notes": [(n["start"], n["end"], n["key"], n["vel"], n.get("channel", 0)) for n in g["notes"]],
+                                      "events": g["events"]} for i, g in enumerate(groups)],
+                                    tempo.bpm, (entry[2], entry[3]))
+            self.compose.place(ops, channel, data, len(groups), steps)
+        if cursor:
+            ops.set_transport(position=cursor)
+        result["steps"] = steps
+        result["changed"] = len(plan["chosen"]) + len(plan["added"])
+        if verify:
+            after = self.arr.track_content(ops, target["name"], with_parts=False)
+            got = sorted(_key(n) for n in after["notes"])
+            want = sorted(_key(n) for n in plan["expected"])
+            missing = [k for k in want if k not in got]
+            extra = [k for k in got if k not in want]
+            result["verified"] = got == want
+            if not result["verified"]:
+                result["read_back"] = {
+                    "missing": [[tempo.position(k[0]), k[2], note_name(k[2]), round((k[1] - k[0]) / PPQ, 3), k[3]] for k in missing[:20]],
+                    "unexpected": [[tempo.position(k[0]), k[2], note_name(k[2]), round((k[1] - k[0]) / PPQ, 3), k[3]] for k in extra[:20]],
+                    "undo": "Edit/Undo steps back through the deletes, the import and the moves",
+                }
+            else:
+                result["read_back"] = {"notes_on_track": len(got)}
+        result["took_s"] = round(time.monotonic() - t0, 1)
+        result["ok"] = result.get("verified", True) is not False
+        return result

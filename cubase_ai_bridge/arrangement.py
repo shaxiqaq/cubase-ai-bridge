@@ -45,6 +45,7 @@ OPTION_WINDOWS = ("导出选项", "Export Options")
 CANCELS = {"取消", "cancel", "中断", "abort"}
 BAR_FORMATS = ("小节+节拍", "bars+beats")
 POSITION = re.compile(r"^\s*(-?\d+)\.\s*(\d+)\.\s*(\d+)\.\s*(\d+)\s*$")
+NOTE_TRACK_TYPES = ("instrument", "midi", "sampler")
 CONTENT_TYPES = {"audio": "audio", "notes": "instrument", "tracks": "folder", "markers": "marker", "video": "video",
                  "automation": "automation"}
 
@@ -338,6 +339,9 @@ def _decode_name(name: str) -> str:
     return name
 
 
+CONTROLLER_TYPES = ("control_change", "pitchwheel", "aftertouch", "polytouch", "program_change")
+
+
 def read_midi_file(data: bytes) -> dict[str, Any]:
     """Tempo map, markers and per-track notes (ticks scaled to PPQ 480) of a standard MIDI file."""
     import mido
@@ -353,6 +357,7 @@ def read_midi_file(data: bytes) -> dict[str, Any]:
         name = ""
         active: dict[tuple[int, int], list[tuple[float, int]]] = {}
         notes: list[dict[str, Any]] = []
+        events: list[tuple[float, Any]] = []  # controllers, pitch bend, aftertouch, program changes
         for msg in tr:
             now += msg.time
             t = now * scale
@@ -371,11 +376,13 @@ def read_midi_file(data: bytes) -> dict[str, Any]:
                 if started:
                     t0, vel = started.pop(0)
                     notes.append({"start": t0, "end": t, "key": msg.note, "vel": vel, "channel": msg.channel})
+            elif msg.type in CONTROLLER_TYPES:
+                events.append((t, msg.copy(time=0)))
         for (ch, key), rest in active.items():  # no note-off: ends with the track
             notes += [{"start": t0, "end": now * scale, "key": key, "vel": vel, "channel": ch} for t0, vel in rest]
-        if notes:
+        if notes or events:
             notes.sort(key=lambda n: (n["start"], n["key"]))
-            tracks.append({"name": name, "notes": notes})
+            tracks.append({"name": name, "notes": notes, "events": events})
     return {"tempo": TempoMap(tempos, sigs), "markers": markers, "tracks": tracks}
 
 
@@ -391,7 +398,7 @@ def _match(name: str, wanted: list[str] | None) -> bool:
 def summarize(dp: DawProject | None, midi: dict[str, Any] | None, tempo: TempoMap,
               mixer: list[tuple[str, str]] | None = None, tracks: list[str] | None = None,
               from_bar: int | None = None, to_bar: int | None = None, notes: str = "auto",
-              max_notes: int = 400) -> dict[str, Any]:
+              max_notes: int = 400, midi_parts: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, Any]:
     """The arrangement as compact JSON: tracks in mixer order with clips and notes, positions in bars+beats."""
     lo = tempo.bar_start(from_bar) if from_bar else None
     hi = tempo.bar_start(to_bar + 1) if to_bar else None
@@ -411,7 +418,13 @@ def summarize(dp: DawProject | None, midi: dict[str, Any] | None, tempo: TempoMa
     for mt in (midi["tracks"] if midi else []):
         if mt["name"] in covered and mt["name"] not in midi_types:
             continue  # an instrument track: its clips came from the DAWproject file
-        found.append({"name": mt["name"], "type": "midi", "folder": None, "clips": None, "notes": mt["notes"], "automation": {}})
+        if not mt["notes"]:
+            continue
+        clips = None
+        if midi_parts and mt["name"] in midi_parts:
+            clips = [{"start": a, "end": b, "name": "", "files": [],
+                      "notes": sum(1 for n in mt["notes"] if a <= n["start"] < b)} for a, b in midi_parts[mt["name"]]]
+        found.append({"name": mt["name"], "type": "midi", "folder": None, "clips": clips, "notes": mt["notes"], "automation": {}})
     if mixer:
         order = {}
         for n, (name, _) in enumerate(mixer):
@@ -487,6 +500,9 @@ def summarize(dp: DawProject | None, midi: dict[str, Any] | None, tempo: TempoMa
 # ------------------------------------------------------------ Cubase side --
 
 class ArrangementOps:
+    STEADY_S = 1.0         # an export counts as written once its size stays put this long
+    LOCATE_WAIT_S = 0.15   # Cubase moves the cursor ~50 ms after a locate command; longer = it did not move
+
     def __init__(self, pm: "ProjectOps") -> None:
         from cubase_ai_bridge.project import ProjectError
 
@@ -565,7 +581,7 @@ class ArrangementOps:
                 size = path.stat().st_size
                 if size != last:
                     last, since = size, time.monotonic()
-                elif size > 0 and time.monotonic() - since >= 1.0 and valid(path) and self.desk.file_released(path):
+                elif size > 0 and time.monotonic() - since >= self.STEADY_S and valid(path) and self.desk.file_released(path):
                     return answered
             elif time.monotonic() - t0 > 10 and any(d.hwnd == picker.hwnd for d in self.desk.dialogs()):
                 raise self.Error(f"{why}: the save picker is still open (path refused?)", {"path": str(path)})
@@ -594,13 +610,13 @@ class ArrangementOps:
         types = ops.direct.CHANNEL_TYPES
         return [(r["title"], types.get(r["tname"].lower(), r["tname"].lower())) for r in ops.direct.tree(root, depth=1)[1:]]
 
-    @staticmethod
-    def _after(ops: Any, command: str, read: Any, timeout: float = 0.15) -> Any:
+    @classmethod
+    def _after(cls, ops: Any, command: str, read: Any, timeout: float | None = None) -> Any:
         """Run a locate command and return read(transport) once it changes, or after timeout: it did not move
         (the transport follows a locate command within ~50 ms)."""
         before = read(ops.transport())
         ops.run_command(command)
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + (cls.LOCATE_WAIT_S if timeout is None else timeout)
         while True:
             now = read(ops.transport())
             if now != before or time.monotonic() > deadline:
@@ -628,6 +644,7 @@ class ArrangementOps:
 
         markers: list[dict[str, Any]] = []
         cycles: list[dict[str, Any]] = []
+        content_end = None
         try:
             self._after(ops, "Transport/Return to Zero", pos)
             walk: list[str] = []
@@ -641,6 +658,7 @@ class ArrangementOps:
             remaining = set(walk)
             # The 'not moved' mark: the end of the last event (Goto End) unless a marker sits there, else 1.1.1.1.
             sentinel = self._after(ops, "Transport/Goto End", pos)
+            content_end = sentinel  # Locate Next Marker also stops at the end of the last event
             use_end = sentinel not in remaining
             if not use_end:
                 ops.set_transport(position="1. 1. 1.  1")
@@ -696,6 +714,7 @@ class ArrangementOps:
             ops.set_transport(position=tr0["position"], cycle_left=tr0["cycle_left"], cycle_right=tr0["cycle_right"])
         out: dict[str, Any] = {"markers": markers, "cycle_markers": cycles,
                                "markers_note": "marker names are not readable (tick 'Export Markers' in the MIDI export options to get them)"}
+        remaining.discard(content_end)
         if remaining:
             out["other_marker_positions"] = sorted(remaining, key=key)  # IDs above 9
         return out
@@ -725,21 +744,12 @@ class ArrangementOps:
             except OSError:
                 pass
 
-    def read(self, tracks: list[str] | None = None, from_bar: int | None = None, to_bar: int | None = None,
-             notes: str = "auto", max_notes: int = 400, markers: bool = True, keep_files: bool = False) -> dict[str, Any]:
-        if notes not in ("auto", "all", "none"):
-            raise self.Error("notes is 'auto', 'all' or 'none'")
-        if isinstance(tracks, str):
-            tracks = [tracks]
-        if from_bar is not None and to_bar is not None and to_bar < from_bar:
-            raise self.Error("to_bar is before from_bar")
-        self.pm.guard_single_project()
-        ops = self.pm._ops()
+    def _exports(self, ops: Any, keep_files: bool = False) -> dict[str, Any]:
+        """Both exports, read: DAWproject (dp), MIDI file (midi, None without MIDI data), tempo map, timings."""
         self._sweep_temp()
         t0 = time.monotonic()
         dawp, mid = self._temp(".dawproject"), self._temp(".mid")
         timings: dict[str, float] = {}
-        dialogs: list[str] = []
         try:
             self._save_as(ops, "Export/DAWproject", dawp, "exporting DAWproject", self._valid_dawproject)
             timings["dawproject_s"] = round(time.monotonic() - t0, 1)
@@ -751,7 +761,6 @@ class ArrangementOps:
                 xml = z.read("project.xml")
                 audio_bytes = sum(i.file_size for i in z.infolist() if i.filename.startswith("audio/"))
             midi = read_midi_file(mid.read_bytes()) if answered is not None else None
-            dialogs += answered or []
         finally:
             if not keep_files:
                 for p in (dawp, mid):
@@ -760,10 +769,100 @@ class ArrangementOps:
                     except OSError:
                         pass
         dp = DawProject(xml, midi["tempo"] if midi else None)
-        tempo = dp.tempo
+        return {"dp": dp, "midi": midi, "tempo": dp.tempo, "timings": timings, "audio_bytes": audio_bytes,
+                "dialogs": answered or [], "files": [str(dawp), str(mid)]}
+
+    @staticmethod
+    def _channels(ops: Any) -> list[dict[str, Any]]:
+        types = ops.direct.CHANNEL_TYPES
+        return [{"id": r["id"], "name": r["title"], "type": types.get(r["tname"].lower(), r["tname"].lower())}
+                for r in ops.direct.tree(int(ops.direct.call("getBaseObjectID")), depth=1)[1:]]
+
+    def part_spans(self, ops: Any, channel_id: int, tempo: TempoMap, starts: list[float]) -> list[tuple[int, int]]:
+        """Parts of a MIDI track: its event boundaries (Transport/Locate Next Event with only that track selected),
+        as the intervals between them that hold note starts. Selection and cursor are put back."""
+        channels = [c for c in self._channels(ops) if c["type"] != "output"]
+        before = [c["id"] for c in channels if ops.direct.flag(c["id"], 4000)]
+        cursor = ops.transport()["position"]
+        bounds: list[int] = []
+        try:
+            ops.direct.set_flag(channel_id, 4000, True)
+            self._after(ops, "Transport/Return to Zero", lambda tr: tr["position"])
+            prev = tempo.parse_position(ops.transport()["position"]) or 0
+            if any(abs(s - prev) < 1 for s in starts):
+                bounds.append(prev)  # a part starting at the very cursor position is not a 'next' event
+            for _ in range(4096):
+                here = tempo.parse_position(self._after(ops, "Transport/Locate Next Event", lambda tr: tr["position"]))
+                if here is None or here <= prev:
+                    break  # no further event: the cursor stays (or wraps around)
+                bounds.append(here)
+                prev = here
+        finally:
+            if len(before) == 1:
+                ops.direct.set_flag(before[0], 4000, True)
+            ops.set_transport(position=cursor)
+        return [(a, b) for a, b in zip(bounds, bounds[1:]) if any(a <= s < b for s in starts)]
+
+    def track_content(self, ops: Any, name: str, with_parts: bool = True) -> dict[str, Any]:
+        """One instrument / MIDI track for editing: notes and controller events (MIDI export, exact ticks), parts
+        (DAWproject clips, or the event boundaries of a MIDI track) and the tempo map."""
+        if ops.direct is None:
+            raise self.Error("editing MIDI needs Cubase 15.0.20+ (mixer tree)")
+        channels = self._channels(ops)
+        channel = next((c for c in channels if c["name"] == name), None)
+        if channel is None:
+            parts = [c for c in channels if name.casefold() in c["name"].casefold()]
+            if len(parts) == 1:
+                channel = parts[0]
+        if channel is None:
+            raise self.Error(f"no track {name!r}", [c["name"] for c in channels if c["type"] in NOTE_TRACK_TYPES])
+        if channel["type"] not in NOTE_TRACK_TYPES:
+            raise self.Error(f"{channel['name']!r} is a {channel['type']} track: only instrument and MIDI tracks hold notes")
+        exp = self._exports(ops)
+        dp, midi, tempo = exp["dp"], exp["midi"], exp["tempo"]
+        mt = next((t for t in (midi["tracks"] if midi else []) if t["name"] == channel["name"]), {"notes": [], "events": []})
+        notes = [{**n, "start": round(n["start"]), "end": round(n["end"])} for n in mt["notes"]]
+        events = [(round(t), m) for t, m in mt.get("events", [])]
+        if not with_parts:
+            parts = []
+        elif channel["type"] == "midi":
+            parts = self.part_spans(ops, channel["id"], tempo, [n["start"] for n in notes] + [t for t, _ in events])
+        else:
+            track = next((t for t in dp.tracks if t["name"] == channel["name"]), None)
+            parts = [(round(c["start"]), round(c["end"])) for c in (track["clips"] if track else []) if c["end"] is not None]
+        return {"channel": channel, "tempo": tempo, "notes": notes, "events": events, "parts": sorted(parts),
+                "timings": exp["timings"]}
+
+    def read(self, tracks: list[str] | None = None, from_bar: int | None = None, to_bar: int | None = None,
+             notes: str = "auto", max_notes: int = 400, markers: bool = True, keep_files: bool = False,
+             midi_parts: bool = True) -> dict[str, Any]:
+        if notes not in ("auto", "all", "none"):
+            raise self.Error("notes is 'auto', 'all' or 'none'")
+        if isinstance(tracks, str):
+            tracks = [tracks]
+        if from_bar is not None and to_bar is not None and to_bar < from_bar:
+            raise self.Error("to_bar is before from_bar")
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        t0 = time.monotonic()
+        exp = self._exports(ops, keep_files)
+        dp, midi, tempo, timings = exp["dp"], exp["midi"], exp["tempo"], exp["timings"]
+        audio_bytes, dialogs = exp["audio_bytes"], list(exp["dialogs"])
+        dawp, mid = exp["files"]
         mixer = self._mixer(ops)
+        parts: dict[str, list[tuple[int, int]]] = {}
+        if midi_parts and midi and ops.direct is not None:
+            t3 = time.monotonic()
+            midi_channels = {c["name"]: c["id"] for c in self._channels(ops) if c["type"] == "midi"}
+            for mt in midi["tracks"]:
+                if mt["name"] in midi_channels and mt["notes"] and _match(mt["name"], tracks):
+                    parts[mt["name"]] = self.part_spans(ops, midi_channels[mt["name"]], tempo,
+                                                        [n["start"] for n in mt["notes"]])
+            if parts:
+                timings["midi_parts_s"] = round(time.monotonic() - t3, 1)
+        self.last_tempo = tempo
         result = {"project": next(iter(self.desk.project_windows()), None), **summarize(
-            dp, midi, tempo, mixer, tracks, from_bar, to_bar, notes, max_notes)}
+            dp, midi, tempo, mixer, tracks, from_bar, to_bar, notes, max_notes, parts)}
         marks = (midi["markers"] if midi else []) or dp.markers
         if marks:
             result["markers"] = [{"position": tempo.position(m["ticks"]), "name": m["name"]} for m in marks]

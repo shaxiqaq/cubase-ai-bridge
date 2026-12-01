@@ -48,7 +48,8 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Lists MixConsole channels with full names (any language) and Cubase's own displays: volume "
             "(e.g. '-6.02 dB'), pan, mute, solo, record enable, monitor, selected; plus output channels "
-            "(main out = output 1). Up to 64 channels. Read-only, zone=green."
+            "(main out = output 1). Up to 64 channels; with all 64 in use, beyond_bank lists the rest (name, type). "
+            "Names Cubase never sends (tracks made by a MIDI import) come from the mixer tree. Read-only, zone=green."
         ),
         inputSchema=_schema({"include_empty": {"type": "boolean", "default": False}}),
     ),
@@ -305,6 +306,56 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_list_sounds",
+        description=(
+            "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
+            "...), with every option and the current one, e.g. UJAM Beatmakers' 'Kit' and 'Style'; set one with "
+            "cubase_set_plugin_param(param=..., display=<option>). Plug-ins that keep their presets only in their own "
+            "window (Surge XT, EZkeys, XO, FabFilter ...) report none: the bridge never opens plug-in windows. "
+            "Listing steps through the choices once (the value is put back). Cubase 15.0.20+. Zone=green."
+        ),
+        inputSchema=_schema({"channel": _CHANNEL, "insert": _INSERT}, ["channel"]),
+    ),
+    Tool(
+        name="cubase_index_samples",
+        description=(
+            "Analyses the WAV / AIFF files below the given folders (no Cubase needed; tempo and key written in file names "
+            "such as '86 BPM A Min' win over the estimate): tempo (BPM, snapped for loops cut "
+            "to whole beats), key (or the note of a single-note sound), loop / one-shot / sustained, length, loudness "
+            "(LUFS), brightness (spectral centroid), low end. Results are kept in %LOCALAPPDATA%\\CubaseAIBridge\\"
+            "samples.json; unchanged files are not analysed again. max_seconds limits one call (call again to go on). "
+            "Zone=green (writes the index only)."
+        ),
+        inputSchema=_schema({
+            "folders": {"type": "array", "items": {"type": "string"}},
+            "max_seconds": {"type": "number", "minimum": 5, "maximum": 600, "default": 120},
+        }, ["folders"]),
+    ),
+    Tool(
+        name="cubase_find_samples",
+        description=(
+            "Searches the sample index (cubase_index_samples): bpm (± bpm_tolerance, half / double time count unless "
+            "half_double=false), key ('A minor', 'Am', 'F#'; the relative major / minor counts unless relative=false), "
+            "kind (loop / one-shot / sustained), min_s / max_s length, brightness (dark / bright, against the rest of "
+            "the index), words (all must appear in the path), folder. Best matches first; import one with "
+            "cubase_import_audio. Read-only, zone=green."
+        ),
+        inputSchema=_schema({
+            "bpm": {"type": "number"},
+            "bpm_tolerance": {"type": "number", "default": 4},
+            "half_double": {"type": "boolean", "default": True},
+            "key": {"type": "string"},
+            "relative": {"type": "boolean", "default": True},
+            "kind": {"type": "string", "enum": ["loop", "one-shot", "sustained"]},
+            "min_s": {"type": "number"},
+            "max_s": {"type": "number"},
+            "brightness": {"type": "string", "enum": ["dark", "bright"]},
+            "words": {"type": "string"},
+            "folder": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+        }),
+    ),
+    Tool(
         name="cubase_analyze_audio",
         description=(
             "Analyses a WAV file (no Cubase needed): integrated loudness (LUFS, ITU-R BS.1770-4 / EBU R128), "
@@ -323,7 +374,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "when 'Export Markers' is ticked in Cubase's MIDI export options). Positions as Cubase shows bars+beats. "
             "Exports DAWproject + a MIDI file to a temp folder and deletes them (the audio the project uses is copied "
             "into the export, so big projects take longer); ~10 s. tracks / from_bar / to_bar narrow it; notes='auto' "
-            "lists notes up to max_notes. MIDI tracks' parts are not listed (only their notes). Read-only, zone=green."
+            "lists notes up to max_notes. A MIDI track's parts come from stepping through its event edges (moves the "
+            "cursor and selection, both put back). Read-only, zone=green."
         ),
         inputSchema=_schema({
             "tracks": {"type": "array", "items": {"type": "string"}, "description": "Track names (exact or part)."},
@@ -372,6 +424,73 @@ BRIDGE_TOOLS: list[Tool] = [
             "dry_run": {"type": "boolean", "default": False},
             "file": {"type": "string", "description": "Also save the generated .mid here."},
         }, ["track"]),
+    ),
+    Tool(
+        name="cubase_edit_arrangement",
+        description=(
+            "Song structure on all tracks at once: action='insert_bars' (bar, bars: empty bars before `bar`, the "
+            "rest moves right), 'delete_bars' (from_bar..to_bar removed, the rest moves left), 'copy_bars' (from_bar.."
+            "to_bar copied to bar `to`; insert=true (default) first makes room there, false lays the copy over what is "
+            "there), 'move_bars' (moved to before bar `to`, as numbered before the move), 'add_marker' (bar, name; "
+            "to_bar makes a cycle marker). Markers move with inserted / deleted time. Copy / move split every track at "
+            "the range edges; notes crossing them would be cut in two, so the edit stops and lists them unless "
+            "allow_split=true. tracks=[...] (instrument / MIDI tracks) copies or moves notes only, without splitting "
+            "or shifting anything. Reads the arrangement before and after and checks every note, audio event and "
+            "marker (verify); dry_run=true only plans. ~30 s. Zone=yellow ([DESTRUCTIVE] for delete_bars / "
+            "move_bars; Edit/Undo reverts step by step)."
+        ),
+        inputSchema=_schema({
+            "action": {"type": "string", "enum": ["insert_bars", "delete_bars", "copy_bars", "move_bars", "add_marker"]},
+            "bar": {"type": "integer", "minimum": 1},
+            "bars": {"type": "integer", "minimum": 1},
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "to": {"type": "integer", "minimum": 1, "description": "Destination bar for copy / move."},
+            "insert": {"type": "boolean", "default": True},
+            "allow_split": {"type": "boolean", "default": False},
+            "name": {"type": "string", "description": "Marker name."},
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["action"]),
+    ),
+    Tool(
+        name="cubase_edit_midi",
+        description=(
+            "Edits the notes already on an instrument or MIDI track whose start lies in from_bar..to_bar (to_bar "
+            "omitted: to the end; pitch_low / pitch_high narrow it): action='modify' with any of transpose "
+            "(semitones), quantize ('1/16', '1/8T' ...; strength %, quantize_ends), velocity (set) / velocity_scale "
+            "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
+            "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
+            "cubase_write_midi (chords, bass, drums, notes ...). Only the parts holding those notes are rewritten "
+            "(controller data kept, automation untouched); each becomes a part from its first note to its last note's "
+            "end. The track is read back and every note checked (verify). dry_run=true shows before/after without "
+            "changing anything. ~20 s. Cubase 15.0.20+. Zone=yellow ([DESTRUCTIVE] for delete / replace; Edit/Undo "
+            "reverts the steps)."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "action": {"type": "string", "enum": ["modify", "delete", "replace"], "default": "modify"},
+            "pitch_low": {"type": ["string", "integer"]},
+            "pitch_high": {"type": ["string", "integer"]},
+            "transpose": {"type": "integer", "minimum": -48, "maximum": 48},
+            "quantize": {"type": "string"},
+            "strength": {"type": "number", "minimum": 0, "maximum": 100, "default": 100},
+            "quantize_ends": {"type": "boolean", "default": False},
+            "velocity": {"type": "integer", "minimum": 1, "maximum": 127},
+            "velocity_scale": {"type": "number", "minimum": 1, "maximum": 400},
+            "velocity_add": {"type": "integer", "minimum": -126, "maximum": 126},
+            "humanize_timing": {"type": "integer", "minimum": 0, "maximum": 480},
+            "humanize_velocity": {"type": "integer", "minimum": 0, "maximum": 64},
+            "seed": {"type": "integer", "default": 1},
+            "length": {"type": ["string", "number"], "description": "'legato' or quarters."},
+            "length_scale": {"type": "number", "minimum": 0.05, "maximum": 8},
+            "new": {"type": "object", "description": "For replace: chords, bass, drums, notes, style ... as in cubase_write_midi."},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track", "from_bar"]),
     ),
     Tool(
         name="cubase_mix_check",
@@ -621,7 +740,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
 }
 
 
@@ -678,6 +797,19 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                 return snaps.diff(str(args["a"]), args.get("b"))
             if name == "cubase_snapshot_restore":
                 return snaps.restore(str(args["name"]), bool(args.get("confirm", False)))
+        if name == "cubase_edit_arrangement":
+            from cubase_ai_bridge.structure import StructureOps
+
+            keys = ("bar", "bars", "from_bar", "to_bar", "to", "insert", "allow_split", "name", "tracks", "verify", "dry_run")
+            return StructureOps(pm).edit(str(args["action"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_edit_midi":
+            from cubase_ai_bridge.midiedit import MidiEditOps
+
+            keys = ("to_bar", "action", "pitch_low", "pitch_high", "transpose", "quantize", "strength", "quantize_ends",
+                    "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
+                    "length", "length_scale", "new", "verify", "dry_run")
+            return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
+                                        **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_mix_check":
             from cubase_ai_bridge.mixcheck import MixCheckOps
 
@@ -739,6 +871,17 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         return {"commands": command_table.search(str(args["query"]), int(args.get("limit", 25)))}
     if name == "cubase_analyze_audio":
         return _analyze(str(args["path"]))
+    if name in ("cubase_index_samples", "cubase_find_samples"):
+        from cubase_ai_bridge import samples
+
+        try:
+            if name == "cubase_index_samples":
+                return samples.index_folders([str(f) for f in args["folders"]], float(args.get("max_seconds", 120)))
+            keys = ("bpm", "bpm_tolerance", "half_double", "key", "relative", "kind", "min_s", "max_s", "brightness",
+                    "words", "folder", "limit")
+            return samples.find(**{k: args[k] for k in keys if args.get(k) is not None})
+        except (OSError, ValueError, RuntimeError) as e:
+            raise OpError(str(e)) from None
     if name == "cubase_remove_plugin" and not args.get("confirm"):
         raise OpError("removing a plug-in discards its settings; pass confirm=true if the user asked for it")
     ops = _ops()
@@ -756,6 +899,10 @@ def _run(name: str, args: dict[str, Any]) -> Any:
             return ops.list_inserts(args["channel"])
         if name == "cubase_get_plugin_params":
             return ops.plugin_params(args["channel"], args["insert"], args.get("query"), args.get("limit"))
+        if name == "cubase_list_sounds":
+            from cubase_ai_bridge.sounds import list_sounds
+
+            return list_sounds(ops, args["channel"], args.get("insert", "instrument"))
         if name == "cubase_set_plugin_param":
             return ops.set_plugin_param(args["channel"], args["insert"], args["param"], args.get("value"), args.get("display"))
         if name == "cubase_set_insert_state":

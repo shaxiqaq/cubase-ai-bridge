@@ -25,6 +25,9 @@ MAX_PARAM_PAGES = 8
 MASTER_ALIASES = {"master", "main", "main out", "stereo out", "output", "master bus", "总线", "主输出"}
 
 
+SELECT_TAG = 4000  # a mixer channel's 'selected' parameter (direct access)
+
+
 class OpError(BridgeError):
     def __init__(self, message: str, details: Any = None) -> None:
         super().__init__(message)
@@ -232,7 +235,58 @@ class BridgeOps:
             info["selected"] = _on(self.st.value(g, i, "sel"))
         return info
 
+    def _mixer_channels(self) -> list[dict[str, Any]]:
+        root = int(self.direct.call("getBaseObjectID"))
+        return [r for r in self.direct.tree(root, depth=1)[1:] if r["tname"] != "OutputChannel"]
+
+    def complete_titles(self) -> int:
+        """Names Cubase never sent: a channel made by a MIDI import gets no title event, so its bank position looks
+        empty although it holds a channel. Its name comes from the mixer tree (Cubase 15.0.20+). Returns how many
+        positions were filled."""
+        if self.direct is None:
+            return 0
+        try:
+            chans = {r["id"]: r["title"] for r in self._mixer_channels() if r["title"]}
+        except BridgeError:
+            return 0
+        named = sum(1 for i in range(self.nch) if self.st.title("ch", i))
+        if len(chans) <= named:
+            return 0
+        filled = misses = 0
+        for i in range(self.nch):
+            if self.st.title("ch", i):
+                misses = 0
+                continue
+            try:
+                rid = int(self.c.request("rid", ref=f"ch:{i}")["rid"])
+            except (BridgeError, KeyError, TypeError, ValueError):
+                rid = 0
+            if rid in chans:
+                self.st.titles[("ch", i)] = chans[rid]
+                filled += 1
+                misses = 0
+            else:
+                misses += 1
+                if misses >= 3:
+                    break
+        return filled
+
+    def _beyond_bank(self) -> list[dict[str, Any]]:
+        """Channels past the 64 bank positions (all positions in use): name and type from the mixer tree."""
+        if self.direct is None:
+            return []
+        try:
+            rows = self._mixer_channels()
+            in_bank = set()
+            for i in range(self.nch):
+                in_bank.add(int(self.c.request("rid", ref=f"ch:{i}")["rid"]))
+        except (BridgeError, KeyError, TypeError, ValueError):
+            return []
+        types = self.direct.CHANNEL_TYPES
+        return [{"name": r["title"], "type": types.get(r["tname"].lower(), r["tname"].lower())} for r in rows if r["id"] not in in_bank]
+
     def list_channels(self, include_empty: bool = False) -> dict[str, Any]:
+        self.complete_titles()
         tracks = [self.channel("ch", i) for i in range(self.nch) if include_empty or self.st.title("ch", i)]
         outputs = [self.channel("out", i) for i in range(self.nout) if include_empty or self.st.title("out", i)]
         if self.direct is not None and tracks:
@@ -248,10 +302,25 @@ class BridgeOps:
             "selected_track": self.st.title("sel", 0) or None,
         }
         if all(self.st.title("ch", i) for i in range(self.nch)):
-            result["note"] = f"All {self.nch} bank positions are used; channels beyond position {self.nch} are not visible."
+            beyond = self._beyond_bank()
+            if beyond:
+                result["beyond_bank"] = beyond
+                result["note"] = (f"All {self.nch} bank positions are used: the channels in beyond_bank (name and type "
+                                  "from the mixer tree) cannot be set by name with the bank tools")
+            else:
+                result["note"] = f"All {self.nch} bank positions are used; channels beyond position {self.nch} are not visible."
         return result
 
     def resolve(self, spec: Any) -> ChannelRef:
+        try:
+            return self._resolve(spec)
+        except OpError:
+            # A name Cubase never sent (a track made by a MIDI import): fill it in from the mixer tree, try again.
+            if isinstance(spec, str) and self.complete_titles():
+                return self._resolve(spec)
+            raise
+
+    def _resolve(self, spec: Any) -> ChannelRef:
         if isinstance(spec, bool) or spec is None:
             raise OpError("channel is required (name, 1-based position, or 'master')")
         pool = [("ch", i, self.st.title("ch", i)) for i in range(self.nch)]
@@ -333,6 +402,17 @@ class BridgeOps:
         ok = self.c.wait_for(
             lambda: self.st.title("sel", 0) == ref.name and bool(_on(self.st.value("ch", ref.i, "sel"))), 1.5
         )
+        if not ok and self.direct is not None:
+            # Cubase sends no selected-track name for a channel made by a MIDI import: select (and check) it through
+            # its mixer object instead - exclusive, like a click on the track.
+            try:
+                rid = int(self.c.request("rid", ref=f"{ref.g}:{ref.i}")["rid"])
+                self.direct.set_flag(rid, SELECT_TAG, True)
+                ok = self.c.wait_for(lambda: self.direct.flag(rid, SELECT_TAG), 1.5)
+                if ok:
+                    self.st.titles[("sel", 0)] = ref.name
+            except (BridgeError, KeyError, TypeError, ValueError):
+                pass
         self.c.settle(["is", "isp", "sel"], s0, first_ms=150)
         return {"ok": ok, "selected_track": self.st.title("sel", 0) or None}
 

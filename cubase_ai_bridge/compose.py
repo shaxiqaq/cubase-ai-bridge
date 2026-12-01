@@ -340,31 +340,38 @@ def build(chords: Any = None, bass: Any = None, drums: dict[str, str] | None = N
     return {"notes": out, "length_q": block * repeat, "parts": parts}
 
 
-def midi_file(notes: list[tuple[float, float, int, int]], offset_ticks: int, track: str, bpm: float = 120.0,
-              signature: tuple[int, int] = (4, 4)) -> bytes:
-    """A type-1 MIDI file: tempo / signature (Cubase ignores both on import), one track with the notes placed
-    `offset_ticks` after bar 1."""
+def midi_file_tracks(tracks: list[dict[str, Any]], bpm: float = 120.0, signature: tuple[int, int] = (4, 4)) -> bytes:
+    """A type-1 MIDI file with tempo / signature (Cubase ignores both on import) and one track per entry:
+    {'name', 'notes': [(start_tick, end_tick, key, velocity, channel)], 'events': [(tick, mido message)]}."""
     import mido
 
     mid = mido.MidiFile(ticks_per_beat=PPQ, type=1)
     mid.tracks.append(mido.MidiTrack([mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(bpm), time=0),
                                       mido.MetaMessage("time_signature", numerator=signature[0], denominator=signature[1], time=0)]))
-    ev: list[tuple[int, int, Any]] = []
-    for s, l, k, v in notes:
-        t0 = offset_ticks + round(s * PPQ)
-        t1 = max(t0 + 1, offset_ticks + round((s + l) * PPQ))
-        ev.append((t0, 1, mido.Message("note_on", note=k, velocity=max(1, min(127, v)))))
-        ev.append((t1, 0, mido.Message("note_off", note=k, velocity=0)))
-    ev.sort(key=lambda e: (e[0], e[1]))
-    tr = mido.MidiTrack([mido.MetaMessage("track_name", name=track, time=0)])
-    now = 0
-    for t, _, msg in ev:
-        tr.append(msg.copy(time=t - now))
-        now = t
-    mid.tracks.append(tr)
+    for t in tracks:
+        ev: list[tuple[int, int, Any]] = []
+        for t0, t1, k, v, ch in t["notes"]:
+            t0 = max(0, int(t0))
+            ev.append((t0, 2, mido.Message("note_on", channel=ch, note=k, velocity=max(1, min(127, int(v))))))
+            ev.append((max(t0 + 1, int(t1)), 0, mido.Message("note_off", channel=ch, note=k, velocity=0)))
+        ev += [(max(0, int(tick)), 1, msg.copy(time=0)) for tick, msg in t.get("events", [])]
+        ev.sort(key=lambda e: (e[0], e[1]))
+        tr = mido.MidiTrack([mido.MetaMessage("track_name", name=t["name"], time=0)])
+        now = 0
+        for tick, _, msg in ev:
+            tr.append(msg.copy(time=tick - now))
+            now = tick
+        mid.tracks.append(tr)
     buf = io.BytesIO()
     mid.save(file=buf)
     return buf.getvalue()
+
+
+def midi_file(notes: list[tuple[float, float, int, int]], offset_ticks: int, track: str, bpm: float = 120.0,
+              signature: tuple[int, int] = (4, 4)) -> bytes:
+    """One track: notes (start / length in quarters) placed `offset_ticks` after bar 1."""
+    rows = [(offset_ticks + round(s * PPQ), offset_ticks + round((s + l) * PPQ), k, v, 0) for s, l, k, v in notes]
+    return midi_file_tracks([{"name": track, "notes": rows}], bpm, signature)
 
 
 # ------------------------------------------------------------ Cubase side --
@@ -412,6 +419,61 @@ class ComposeOps:
                 raise self.Error(f"could not select only {channel['name']!r}",
                                  {"selected": [c["name"] for c in mixer if c["id"] in chosen]})
             time.sleep(0.1)
+
+    def place(self, ops: Any, target: dict[str, Any], data: bytes, tracks: int, steps: list[str]) -> None:
+        """Import a MIDI file holding `tracks` note tracks, move each new track's part onto the target (selected
+        through mixer objects), remove the emptied tracks - never one that still holds events."""
+        tag = f"ai_write_{int(time.time() * 1000) % 10**8}"
+        folder = Path(tempfile.gettempdir()) / "cubase_ai_bridge"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{tag}.mid"
+        path.write_bytes(data)
+        known = {c["id"] for c in self._mixer(ops)}
+        try:
+            imported = self.media.import_midi(str(path))
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        mixer = self._mixer(ops)
+        new = [c for c in mixer if c["id"] not in known]
+        if len(new) != tracks:
+            raise self.Error(f"the MIDI import made {len(new)} new track(s), expected {tracks}",
+                             {"new": [c["name"] for c in new], "import": imported})
+        steps.append(f"imported the notes into {len(new)} new track(s)")
+        for temp in new:
+            ops.run_command("Edit/Select None")
+            self._select(ops, temp, mixer)
+            ops.run_command("Edit/Select All on Tracks")
+            time.sleep(0.2)
+            self._select(ops, target, mixer)
+            ops.run_command("Edit/Move to Selected Track")
+            time.sleep(0.4)
+        steps.append(f"moved {'its part' if len(new) == 1 else f'{len(new)} parts'} onto {target['name']!r}")
+        for temp in reversed(new):
+            self._remove_empty(ops, temp, mixer)
+        steps.append("removed the emptied track" + ("" if len(new) == 1 else "s"))
+        self._select(ops, target, self._mixer(ops))
+
+    def _remove_empty(self, ops: Any, temp: dict[str, Any], mixer: list[dict[str, Any]]) -> None:
+        self._select(ops, temp, mixer)
+        probe = "1. 1. 1.  0"
+        if self.media._next_boundary(ops, probe) != probe:
+            raise self.Error(f"the part did not move: {temp['name']!r} still holds events (left in place, nothing deleted)")
+        ops.run_command("Project/Remove Selected Tracks", confirm=True)
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            d = self.pm._dialog()
+            if d is not None:  # Cubase asks only when the track still holds events: keep them
+                no = self.desk.find_button(d, "否", "No")
+                if no:
+                    self.desk.post_click(no)
+                raise self.Error(f"Cubase says {temp['name']!r} still holds events; it was not removed", d.describe())
+            if all(c["id"] != temp["id"] for c in self._mixer(ops)):
+                return
+            time.sleep(0.2)
+        raise self.Error(f"the emptied track {temp['name']!r} was not removed")
 
     def write(self, track: str, bar: int = 1, chords: Any = None, bass: Any = None, drums: dict[str, str] | None = None,
               notes: list[Any] | None = None, style: str = "block", rate: float = 0.5, voicing: str = "smooth",
@@ -466,54 +528,9 @@ class ComposeOps:
             plan = build(bar_q=bar_q, **kw)
         except ComposeError as e:
             raise self.Error(str(e)) from None
-        temp_name = f"ai_write_{int(time.time() * 1000) % 10**8}"
-        folder = Path(tempfile.gettempdir()) / "cubase_ai_bridge"
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{temp_name}.mid"
-        path.write_bytes(midi_file(plan["notes"], start, temp_name, tempo.bpm, (bar_entry[2], bar_entry[3])))
-        known = {c["id"] for c in mixer}
-        try:
-            imported = self.media.import_midi(str(path))
-        finally:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        mixer = self._mixer(ops)
-        new = [c for c in mixer if c["id"] not in known]
-        if len(new) != 1:
-            raise self.Error("the MIDI import did not make exactly one new track", {"new": [c["name"] for c in new],
-                                                                                    "import": imported})
-        temp = new[0]
-        steps_done.append(f"imported the notes into a new track {temp['name']!r}")
-        ops.run_command("Edit/Select None")
-        self._select(ops, temp, mixer)
-        ops.run_command("Edit/Select All on Tracks")
-        time.sleep(0.2)
-        self._select(ops, target, mixer)
-        ops.run_command("Edit/Move to Selected Track")
-        time.sleep(0.4)
-        steps_done.append(f"moved its part onto {target['name']!r}")
-        self._select(ops, temp, mixer)
-        probe = "1. 1. 1.  0"
-        if self.media._next_boundary(ops, probe) != probe:
-            raise self.Error(f"the part did not move: {temp['name']!r} still holds events (left in place, nothing deleted)")
-        ops.run_command("Project/Remove Selected Tracks", confirm=True)
-        deadline = time.monotonic() + 4.0
-        while time.monotonic() < deadline:
-            d = self.pm._dialog()
-            if d is not None:  # Cubase asks only when the track still holds events: keep them
-                no = self.desk.find_button(d, "否", "No")
-                if no:
-                    self.desk.post_click(no)
-                raise self.Error(f"Cubase says {temp['name']!r} still holds events; it was not removed", d.describe())
-            if all(c["id"] != temp["id"] for c in self._mixer(ops)):
-                break
-            time.sleep(0.2)
-        else:
-            raise self.Error(f"the emptied track {temp['name']!r} was not removed")
-        steps_done.append("removed the emptied track")
-        self._select(ops, target, self._mixer(ops))
+        rows = [(start + round(q * PPQ), start + round((q + l) * PPQ), k, v, 0) for q, l, k, v in plan["notes"]]
+        data = midi_file_tracks([{"name": "ai_write", "notes": rows}], tempo.bpm, (bar_entry[2], bar_entry[3]))
+        self.place(ops, target, data, 1, steps_done)
         if cursor:
             ops.set_transport(position=cursor)
         result = self._report(plan, tempo, bar, target["name"], file)

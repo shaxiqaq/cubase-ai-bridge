@@ -18,6 +18,7 @@ import re
 import time
 from typing import TYPE_CHECKING, Any
 
+from cubase_ai_bridge.client import BridgeTimeout
 from cubase_ai_bridge.protocol import parse_number
 
 _NUMERIC_TEXT = re.compile(r"\s*[-+−]?\d+(?:[.,]\d+)?\s*[A-Za-z%]*\s*")
@@ -38,6 +39,28 @@ def _shown(p: dict[str, Any]) -> str:
     return f"{d} {p['u']}".strip() if p.get("u") else d
 
 
+
+def _plugin_dialogs(words: list[str]) -> list[dict[str, Any]]:
+    """Visible standard message boxes of any process that name the plug-in (or its vendor) in their title or text:
+    plug-ins can open theirs outside Cubase's windows."""
+    try:
+        import win32gui
+
+        from cubase_ai_bridge import desktop
+    except ImportError:  # not on Windows
+        return []
+    found: list[int] = []
+    win32gui.EnumWindows(lambda h, acc: acc.append(h) if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770" else True, found)
+    out = []
+    for h in found:
+        texts = [desktop._get_text(k) for k in desktop._children(h) if win32gui.GetClassName(k) == "Static"]
+        buttons = [desktop._get_text(k).replace("&", "") for k in desktop._children(h) if win32gui.GetClassName(k) == "Button"]
+        title = win32gui.GetWindowText(h)
+        blob = (title + " " + " ".join(texts)).casefold()
+        if any(texts) and any(w and w.casefold() in blob for w in words):
+            out.append({"title": title, "text": " ".join(t for t in texts if t)[:400], "buttons": buttons})
+    return out
+
 class DirectOps:
     def __init__(self, ops: "BridgeOps") -> None:
         from cubase_ai_bridge.ops import OpError
@@ -45,6 +68,8 @@ class DirectOps:
         self.ops = ops
         self.c = ops.c
         self.OpError = OpError
+        if not hasattr(self.c, "plugin_objects"):
+            self.c.plugin_objects = set()  # plug-in instances seen in slots: their parameters are no routing
         # Plug-in lists are cached on the client so they survive across tool calls (one fetch takes ~2 s).
         if not hasattr(self.c, "plugin_catalogs"):
             self.c.plugin_catalogs = {}
@@ -54,8 +79,10 @@ class DirectOps:
 
     # ---------------------------------------------------------- primitives --
 
-    def call(self, fn: str, *args: Any) -> Any:
-        return self.c.request("da", d="mix", fn=fn, a=list(args), timeout=10)["r"]
+    LOAD_TIMEOUT_S = 90.0  # big instruments (sample players, XO ...) take well over 10 s to load
+
+    def call(self, fn: str, *args: Any, timeout: float = 10.0) -> Any:
+        return self.c.request("da", d="mix", fn=fn, a=list(args), timeout=timeout)["r"]
 
     def tree(self, obj: int, depth: int = 1, max_rows: int = 400) -> list[dict[str, Any]]:
         return self.c.rows("datree", d="mix", obj=obj, depth=depth, max=max_rows, timeout=15)
@@ -116,6 +143,8 @@ class DirectOps:
         if slot is None:
             return None
         plug = next((r for r in rows if r["parent"] == slot["id"]), None)
+        if plug:
+            self.c.plugin_objects.add(plug["id"])
         return {
             "slot": "instrument", "id": slot["id"],
             "plugin_id": plug["id"] if plug else None, "plugin": plug["title"] if plug else None,
@@ -135,6 +164,8 @@ class DirectOps:
         out = []
         for n, slot in enumerate(slots):
             plug = next((r for r in rows if r["parent"] == slot["id"]), None)
+            if plug:
+                self.c.plugin_objects.add(plug["id"])
             out.append({
                 "slot": n + 1,
                 "id": slot["id"],
@@ -316,7 +347,10 @@ class DirectOps:
                     "(its current settings are discarded)"
                 )
         entry = self.resolve_plugin(self._slot_catalog(slots, target), plugin, vendor)
-        ok = bool(self.call("pm.trySetSlotPlugin", target["id"], entry["uid"], True))
+        try:
+            ok = bool(self.call("pm.trySetSlotPlugin", target["id"], entry["uid"], True, timeout=15))
+        except BridgeTimeout:
+            ok = self._await_load(entry)
         after = self._wait_slot(cid, target["slot"], True)
         loaded = after["uid"] == entry["uid"]
         result = {
@@ -327,6 +361,22 @@ class DirectOps:
         if not result["ok"]:
             result["error"] = f"Cubase did not load {entry['name']} (trySetSlotPlugin returned {ok})"
         return result
+
+    def _await_load(self, entry: dict[str, Any]) -> bool:
+        """A load that takes longer than the request: watch for a window the plug-in opens (a missing-content warning
+        blocks Cubase until someone answers it) and wait until Cubase answers again."""
+        deadline = time.monotonic() + self.LOAD_TIMEOUT_S
+        while time.monotonic() < deadline:
+            shown = _plugin_dialogs([entry["name"], entry.get("vendor", "")])
+            if shown:
+                raise self.OpError(f"loading {entry['name']}: a window waits for an answer and blocks Cubase; answer it "
+                                   "there (it is not Cubase's own dialog)", shown)
+            try:
+                self.call("getBaseObjectID", timeout=3)
+                return True
+            except BridgeTimeout:
+                continue
+        raise self.OpError(f"loading {entry['name']}: Cubase has not answered for {self.LOAD_TIMEOUT_S:.0f} s")
 
     def remove_plugin(self, spec: Any, insert: Any) -> dict[str, Any]:
         ref, cid, slots = self._channel(spec)
@@ -339,7 +389,7 @@ class DirectOps:
         stand_in = next((e for name in preferred for e in catalog if e["name"] == name and e["uid"] != slot["uid"]), None) or \
             next((e for e in catalog if e["uid"] != slot["uid"]), None)
         if stand_in is not None:
-            self.call("pm.trySetSlotPlugin", slot["id"], stand_in["uid"], True)
+            self.call("pm.trySetSlotPlugin", slot["id"], stand_in["uid"], True, timeout=self.LOAD_TIMEOUT_S)
         self.call("pm.resetSlotPlugin", slot["id"])
         after = self._wait_slot(cid, slot["slot"], False)
         return {"ok": not after["plugin"], "channel": ref.label(), "slot": slot["slot"], "removed": slot["plugin"]}
@@ -464,6 +514,8 @@ class DirectOps:
         p = float(self.call("getParameterProcessValue", obj, tag))
         if not -1e-9 <= p <= 1.0 + 1e-9:
             return True
+        if obj in self.c.plugin_objects:
+            return False  # many plug-ins convert plain = normalized: that says nothing about routing
         two = self.call("convertParameterPlainToProcessValue", obj, tag, 2.0)
         return two is not None and abs(float(two) - 2.0) < 1e-9
 
@@ -526,13 +578,15 @@ class DirectOps:
             _, lo, hi = min(scored)
         else:
             want = text.casefold()
-            hits = [(lo, hi) for d, lo, hi in ranges if (d or "").strip().casefold() == want] or \
-                   [(lo, hi) for d, lo, hi in ranges if want in (d or "").casefold()]
+            hits = [(d, lo, hi) for d, lo, hi in ranges if (d or "").strip().casefold() == want] or \
+                   [(d, lo, hi) for d, lo, hi in ranges if want in (d or "").casefold()]
             if not hits:
                 raise self.OpError(f"no value displays {text!r}", {"available": [d for d, _, _ in ranges][:60]})
-            lo, hi = hits[0]
+            chosen, lo, hi = hits[0]  # a part of the name picks the first option that contains it
         self.call("setParameterProcessValue", obj, tag, (lo + hi) / 2 if hi > lo else lo)
-        return self._matches(self._read(obj, tag), text, number) if number is None else True
+        if number is not None:
+            return True
+        return self._matches(self._read(obj, tag), (chosen or "").strip(), None)
 
     # ------------------------------------------------------------ raw access --
 

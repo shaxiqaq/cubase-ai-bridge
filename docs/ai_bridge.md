@@ -44,6 +44,8 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | 工具 | 作用 |
 |---|---|
 | `cubase_write_midi` | 从第 `bar` 小节起往乐器轨或 MIDI 轨写音符：和弦进行（`"Fmaj7 Em7 \| Dm7:2 G7:2 \| %"`，默认每个和弦一小节，`:数字` 是四分音符数，`%` 重复上一个；支持 maj7、m7、7、m9、add9、sus4、m7b5、dim7、13、斜杠和弦等），声部 `voicing` = smooth（自动选转位，手不乱跳）/ root / spread（根音低八度），`style` = block / arp / arp_down / pulse；贝斯 `bass` = `"roots"`、`"root_fifth"`（跟着和弦）或 `"F1:4 E1:2 r:2"`；鼓 `drums` = `{"kick": "x...x...", "snare": "....x...", "hat": "x.x.x.x."}`（每个字符一个十六分音符，x 普通、X 重音、o 轻、g 鬼音、. 休止，GM 鼓号）；`notes` 直接给音符 `[音高, 起点, 时值, 力度]`（四分音符为单位，从起始小节算）。`swing` 50–75（`swing_unit` 16 或 8），`repeat` 重复整块，`play_chords=false` 时和弦只用来生成贝斯。目标轨不存在时 `new_track="instrument"`/`"midi"` 新建（`instrument` 顺便装乐器）。写完读回逐个核对音符（`verify`）。`dry_run=true` 只生成不写入，`file` 另存 .mid。约 15–20 秒 |
+| `cubase_edit_midi` | 改乐器轨 / MIDI 轨上已有的音符：起点落在 `from_bar`–`to_bar`（不给 `to_bar` 就到结尾；`pitch_low`/`pitch_high` 再按音高缩小）的音。`action="modify"` 时可以同时给：`transpose` 移调半音、`quantize` 量化（`"1/16"`、`"1/8T"` 等，`strength` 强度 %，`quantize_ends` 连结尾一起）、`velocity` 设定 / `velocity_scale` 按 % 缩放 / `velocity_add` 加减、`humanize_timing`（± tick，480 = 一拍）/ `humanize_velocity` 人性化（`seed` 固定随机，可复现）、`length`（`"legato"` 连奏或四分音符数）/ `length_scale`；`action="delete"` 删掉；`action="replace"` 删掉后写入 `new={...}`（参数同 `cubase_write_midi`）。只重写含这些音的片段（控制器数据保留，自动化不动），写完整轨读回逐个核对。`dry_run=true` 只列出改前 / 改后。约 20 秒 |
+| `cubase_edit_arrangement` | 编曲结构，一次作用于所有轨：`insert_bars`（`bar` 前插入 `bars` 个空小节，后面右移）、`delete_bars`（删掉 `from_bar`–`to_bar`，后面左移）、`copy_bars`（复制到第 `to` 小节；`insert=true` 默认先腾出位置，`false` 叠在原有内容上）、`move_bars`（移到原来的第 `to` 小节之前）、`add_marker`（`bar` + `name`；给 `to_bar` 就是循环标记）。插入 / 删除时标记跟着移动。复制 / 移动先在范围边界切开所有轨；跨过边界的音会被切成两个，所以会先停下并列出它们，`allow_split=true` 才执行。`tracks=[...]`（乐器 / MIDI 轨）改为只按音符复制 / 移动，什么都不切、不移位。前后各读一遍编曲，逐个核对音符、音频事件和标记；`dry_run=true` 只给计划。约 30 秒 |
 
 **混音快照**（Windows，Cubase 15）
 
@@ -62,6 +64,9 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_import_midi` | 导入 MIDI 文件到当前工程（"创建新工程？"自动选"否"），文件里的轨道变成新 MIDI 轨，按文件自身时间放（文件开头 = 第 1 小节）；`name` 给唯一的新轨改名 |
 | `cubase_export_mixdown` | 导出总混：`start`/`end` 设定左右定位器（不给就用现有定位器），`name` 文件名，文件在 `<工程>\Mixdown`，给 `folder` 就移过去；同名文件默认"创建唯一文件名称"，`overwrite=true` 才覆盖；`analyze=true` 顺带分析。格式用导出窗口里现有的设置 |
 | `cubase_mix_check` | 混音体检：把 `start`–`end`（小节号或时间，默认用循环定位器）导出到 `<工程>\.ai_mixchecksudio` 并测量（LUFS、真峰值、PLR、LRA、峰均比、短期响度分布、各频段宽度、1/3 倍频程平衡）。`reference` 给一个参考 WAV：按响度对齐后比较音色平衡、动态、宽度，列出最主要的差异（`main_differences`，频段按“相对其余频谱”计）。每次体检存一份 JSON，下一次自动报告变化（`vs_previous`）。`snapshot` 顺带存一个混音快照。`stems="all"` 或轨道列表：逐条独奏导出、测量，找出两条轨在同一频段“都很强、电平又接近”的掩蔽范围；独奏状态会还原，分轨文件默认删掉（`keep_stems`） |
+| `cubase_list_sounds` | 列出插件以参数形式提供的音色选择（名字像 Kit / Style / Preset / Program / Patch / Bank 的离散参数）和全部选项、当前值，例如 UJAM Beatmakers 的 Kit（10 种）和 Style（20 种）。用 `cubase_set_plugin_param(param=..., display=<选项>)` 设置，选项名写一部分也行。只在自己窗口里提供预设的插件（Surge XT、EZkeys、XO、FabFilter……）会报告"没有"：桥接从不打开插件窗口 |
+| `cubase_index_samples` | 分析文件夹里的 WAV / AIFF（不需要 Cubase）：速度（整拍剪好的 loop 会对齐到精确值）、调性（或单音的音高，例如 808 的根音）、loop / 单发 / 持续音、时长、响度 LUFS、明暗（频谱质心）、低频占比。结果存在 `%LOCALAPPDATA%\CubaseAIBridge\samples.json`，没变的文件不再分析；`max_seconds` 限制一次的时间（再调一次接着做） |
+| `cubase_find_samples` | 在采样索引里找：`bpm`（± `bpm_tolerance`，默认也算半速 / 倍速）、`key`（`"A minor"`、`"Am"`、`"F#"`，默认也算关系大小调）、`kind`、`min_s`/`max_s`、`brightness`（dark / bright，相对整个索引）、`words`（路径里都要有）、`folder`。按匹配程度排序；用 `cubase_import_audio` 导入 |
 | `cubase_analyze_audio` | 分析 WAV（不需要 Cubase）：综合响度 LUFS（ITU-R BS.1770-4 / EBU R128）、瞬时/短期最大值、响度范围 LRA、采样峰值、真峰值 dBTP（4 倍过采样，±0.1 dB）、RMS、峰均比、直流偏移、削波采样数、立体声相关性和侧/中比、各频段能量占比、到常见目标（-14/-16/-23 LUFS）需要的增益 |
 
 **混音与插件**
@@ -69,7 +74,7 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | 工具 | 作用 |
 |---|---|
 | `cubase_bridge_status` | 连接状态、脚本版本 |
-| `cubase_list_channels` | 通道（最多 64 条）+ 输出通道：完整轨名、类型（Cubase 15）、音量、声像、静音、独奏、录音待命、监听、选中 |
+| `cubase_list_channels` | 通道（最多 64 条）+ 输出通道：完整轨名、类型（Cubase 15）、音量、声像、静音、独奏、录音待命、监听、选中。64 个位置都用满时，`beyond_bank` 列出其余通道的名字和类型（来自混音器对象树）。Cubase 不发名字的通道（MIDI 导入新建的轨）也能列出名字 |
 | `cubase_set_channel` | 按轨名（中文也行）、位置或 `master` 设置音量（dB 精确到约 0.05）、声像、静音、独奏、录音待命、监听、选中 |
 | `cubase_get_meters` | 电平表快照（播放时有意义） |
 | `cubase_list_plugins` | 搜索已安装插件（名字、厂商、分类；本机约 420 个效果器）｜Cubase 15 |
@@ -154,12 +159,54 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - 第 10–11 小节（Pad 上的 440 Hz 测试音 + Surge XT 琶音）对粉红噪声参考：约 6 秒；sub / bass 远低于参考、中频偏多，400 Hz 那一段 +13 dB（测试音），和内容一致。第二次带分轨（5 条轨，3 条无声被标成 silent）+ 快照：约 37 秒，每条分轨约 6 秒；`vs_previous` 各项变化在 ±0.1 dB 内（内容没变）；独奏状态已还原，分轨文件已删。
 - 掩蔽判定用合成信号验证：底鼓和贝斯共用 63 Hz 被找出（56–71 Hz）；高频踩镲、电平低 30 dB 的重叠都不算。
 
+## 改 MIDI 实测（2026-12-01，测试曲02）
+
+- 先摸清了删除的办法：
+  - 逻辑编辑器预设 `Delete All Data on Selected Tracks inside Cycle` **不看循环范围**，会把选中轨上的片段全删掉（循环设在没有片段的第 6–7 小节也一样）；不碰自动化，Undo 可恢复。所以不用它删一段。
+  - `Edit/Split Loop` 会切开**所有轨**（Lead 的音频、另一条 MIDI 轨里跨过切点的音都被切成两段），不能用。
+  - `Edit/Select None` → 只选中目标轨（对象选中）→ 光标放进片段 → `Edit/Select Events under Cursor` → `Edit/Delete`：**只删目标轨上光标下的那个片段**，别的轨不动。工具用这个，一次删一个受影响的片段。
+- 写回：受影响片段里的音按一个 MIDI 文件一次导入（每个片段一条文件轨，带着它的 CC / 弯音 / 触后 / 音色切换），再像 `cubase_write_midi` 一样移到目标轨。修改过的音始终留在原来的片段范围内，替换时把重叠范围的片段合成一个——这样不会产生重叠片段（实测里人性化把一个音挪出原片段、变成单独片段，下一次编辑就选错了片段，读回核对把它查了出来，之后改成了现在的做法）。
+- 结果：乐器轨移调、替换（Dm7–G7），MIDI 轨力度减半、删除一小节、人性化、量化、只移调 G3 以上、连奏 + 统一力度，每次约 18–20 秒，读回全部一致；另一条轨的 28 个音量自动化点、片段结构、Lead 的音频都没动；8 个 CC1 事件编辑后位置和数值不变。
+- 通过桥接录自动化可行：打开通道的"写入自动化"（tag 4013），播放时改音量，就录下了 28 个音量点（为以后的自动化工具做的验证）。
+- `cubase_read_arrangement` 现在也列出 MIDI 轨的片段：只选中这条轨，用 `Transport/Locate Next Event` 走一遍片段边界（约 0.1 秒一个边界），读完还原选中和光标。
+
+## 编曲结构实测（2026-12-01，测试曲02）
+
+- 各命令的作用先逐个试过（每次都撤销复原）：
+  - `Edit/Insert Silence`（左右定位点 = 新小节）：所有轨从左定位点起右移，跨过的片段 / 音频事件在那里切开（音不切），标记也右移。
+  - `Edit/Delete Time`：删掉这几小节，后面左移，标记也跟着；从前面伸进来的音保留。
+  - `Edit/Split Loop`：所有轨在两个定位点切开，**跨过的音会被切成两个**。
+  - `Edit/Select in Loop`：不先切开时，选中和范围重叠的**整个**片段（连范围之前的部分）；切开后正好是范围内。
+  - `Edit/Copy`（光标在段首）+ 光标到目标 + `Edit/Paste Relative to Cursor`：按原来的相对位置贴到各自的轨上。
+  - `Marker/Add and Edit Position Marker` 打开"标记"窗口，新标记的名字是一个真 Edit：`WM_SETTEXT` + 回车就命名了（保存后在工程文件里能找到这个名字），工具随后关掉窗口。
+- 结果（每次约 27–34 秒，大部分是前后两次读取）：加位置标记和循环标记（带名字）、在第 3 小节插入一小节、删掉它、把第 2–3 小节叠加复制到第 13 小节、复制第 3–4 小节到第 6 小节（先腾位置）、把第 2–3 小节移到第 15 小节、只把编辑C 的第 13–14 小节音符复制到第 20 小节、把它第 4 小节的音移到第 22 小节——每次读回都和预期一致，标记的移动也对（例如 5→3、9→11→9）。往音频轨上做"只按音符"复制被拒绝。
+- 扫标记时 `Locate Next Marker` 还会停在最后一个事件的结尾，那个位置不再被当成标记报出。
+
+## 选音色 / 采样库实测（2026-12-01，测试曲02）
+
+- 预设入口逐个试过：`Preset/Track Preset: Open Browser` 打开的是自绘窗口（"结果"），`Mixer/Load FX Chain Preset for Selected Channel` 和 `Preset/Open Browser` 通过桥接执行没有反应，MIDI Remote API 里也没有预设函数。本机 27 个乐器里，只有 UJAM Beatmakers 把音色选择做成了带名字的离散参数（Kit、Style）；Arturia Stage-73 V2 的 "Next / Previous Preset" 参数和 VST 的 ProgramChange 参数设了也不换音色；Surge XT、EZkeys 2、XO、Kick 2、FabFilter One / Twin 3、DecentSampler 都没有这类参数。
+- BM-COZY：列出 Kit 10 种、Style 20 种（不到 1 秒），按名字换 Kit = Dusty、Style = "Burnt Toast"（只写一部分名字）都读回确认。
+- 顺带修了两处：路由保护（不扫"索引型"参数）原来也拦住了插件参数——很多插件的 plain 值等于 0..1 值，被误判；现在只对混音器对象这样判断。用部分名字扫到选项后，按扫到的那个选项核对，不再拿请求的文字去比。
+- 装载很慢或卡住的插件：装载请求 15 秒没回音时，工具会看有没有插件自己弹的窗口（Addictive Drums 2 找不到音色库时会弹一个"确定 / 取消"的警告框，把 Cubase 挡住，桥接一直没有回音），有就把内容报出来让人处理；没有就最多等 90 秒（XO 装载约 17 秒）。
+- 采样分析用合成信号核对：85 / 92 / 74 / 120 BPM 的 loop 都测成精确值，A 小调、C 大调和弦测对，噪声、底鼓单发不报速度也不报调性；每个文件约 20–60 毫秒。生成的 loop 经 `cubase_find_samples(bpm=92, kind="loop")` 找到后用 `cubase_import_audio` 导到 Pad 第 5 小节，读回位置正确。
+- 导入时 Cubase 复制文件会弹"正在复制文件..."（只有"中断"按钮），原来被当成需要回答的对话框而报错（其实导入成功了）；现在按进度窗口等待。
+
+## 没有名字的通道（2026-12-01，测试曲02）
+
+- Cubase 不给"MIDI 导入新建的轨"发名字和"选中轨名"事件，所以重新连接后这条轨在通道列表里是空名，按名字找不到、改名和删轨都失败。现在：列通道、按名字找不到时，从混音器对象树按对象 id 补上名字；选中时如果等不到"选中轨名"事件，就直接写这个通道对象的"选定"参数（tag 4000，排他）并按它确认。
+- 实测：导入一个 MIDI 文件后用新的连接列通道（显示 `nameless_probe`，类型 midi）、按这个名字改名成"AI 无名轨"、再按新名字删除，都成功。
+- 采样分析第 2 版：文件名里写的速度和调性（Cymatics 等采样包的"86 BPM A Min"、"170BPM"）优先于估计值（`bpm_source` / `key_source` 标明来源）；能量 85 % 以上集中在前 0.4 秒的算单发、不给调性（两秒多长尾的底鼓原来被当成持续音还带了调性）。第 3 版再加两条：只敲一下、之后只衰减不再起音的声音（909 底鼓的长尾、锣、镲）和名字或文件夹里有鼓件词（kick、snare、hat、cymbal、tom、perc……底鼓、军鼓、踩镲）的采样都算打击乐：不给调性，没有节拍就是单发。条目带版本号，分析方法变了会重新分析。
+
 ## 已知限制
 
 - **混音体检**：分轨靠逐条独奏导出，时间约等于轨数 × 单次导出；独奏时发往 FX 通道的效果声按 Cubase 自己的独奏规则处理。参考曲只读 WAV（MP3 等先转成 WAV）。掩蔽是按整段频谱能量的粗判（不分时间先后），提示“可能打架”的范围，最后要靠耳朵确认。
+- **选音色**：只能选插件以参数形式提供的音色；插件自己窗口里的预设、磁盘上的 .vstpreset、Cubase 的预设浏览器都碰不到。列出选项时会把选项过一遍（插件可能短暂加载每一个），之后恢复原值。
+- **采样库**：只分析 WAV 和不压缩的 AIFF（MP3 / FLAC 等要先转换）；每个文件只看前 30 秒。速度和调性是估计值：没有明显节拍的素材不给速度，和声不清楚或太短（< 1 秒）的不给调性。
+- **编曲结构**：插入 / 删除 / 复制 / 移动作用于所有轨（包括音频）；只对部分轨做时只能按音符（乐器 / MIDI 轨）。速度、拍号变化跟不跟着移动没有验证过（API 碰不到速度轨）。复制时标记不跟着复制。标记名能写不能读。
+- **改 MIDI**：被重写的片段变成"从第一个音到最后一个音结尾"，片段名字和颜色不保留；Note Expression 等 MIDI 文件装不下的数据会丢失。同一条轨上本来就重叠的片段无法单独选中，工具会拒绝。一次编辑在 Cubase 里是好几步撤销（删片段、导入、移动、删临时轨）。
 - **写 MIDI**：新音符作为一个新片段加到目标轨，不会替换或删除那里原有的音符（重叠的片段会一起发声）。一次只写一条轨；钢琴、贝斯、鼓分几次调用。音符全部在 MIDI 通道 1。
 - **读工程内容**：
-  - Cubase 的 DAWproject 导出不含普通 MIDI 轨和标记；MIDI 轨的音符改从 MIDI 导出读，但 MIDI 导出把一条轨的多个片段合成一条，所以 MIDI 轨只有音符、没有片段边界（乐器轨有）。
+  - Cubase 的 DAWproject 导出不含普通 MIDI 轨和标记；MIDI 轨的音符改从 MIDI 导出读；MIDI 轨的片段边界靠 `Locate Next Event` 走出来（同一条轨上重叠的片段会配错对）。
   - 标记的名字读不到（Cubase 自绘界面）。在 `文件 > 导出 > MIDI 文件` 的导出选项里勾上"导出标记"后，MIDI 文件里就带名字，工具会直接用。只扫编号 1–9 的标记和循环标记，更后面的只给位置（`other_marker_positions`）。
   - 和弦轨、自动化曲线的具体数值不读（自动化只报参数名和点数）。
   - DAWproject 导出会把工程用到的音频复制进临时包：大工程（LastRegrets 约 1 GB 音频）会慢一些，临时占用同样大的磁盘空间，读完即删。
