@@ -701,6 +701,23 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["sections", "form"]),
     ),
     Tool(
+        name="cubase_energy_map",
+        description=(
+            "How the song moves: one export of bars start..end (default the whole project), per bar loudness "
+            "(K-weighted, LUFS scale), brightness (spectral centroid), width (side vs mid, dB), low end (% below "
+            "120 Hz), tracks playing and notes starting; per section (the cycle markers - e.g. from "
+            "cubase_song_form -, else the position markers, else 8-bar blocks; or sections={name: [first, last]} / "
+            "bars_per_section) the same averaged, the change from the section before, and flags where an ear would "
+            "stop: 'no lift' (under 1 LU and no more tracks or brightness), drops of 4 LU+, jumps of 6 LU+. Plus the "
+            "loudest / quietest section and the span. ~15 s + the export. Read-only, zone=green."
+        ),
+        inputSchema=_schema({
+            "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1},
+            "sections": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "integer"}}},
+            "bars_per_section": {"type": "integer", "minimum": 1, "maximum": 64},
+        }),
+    ),
+    Tool(
         name="cubase_write_automation",
         description=(
             "Writes automation on a track by playing from_bar..to_bar (to_bar whole; points alone give the range) "
@@ -1296,7 +1313,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1504,6 +1521,10 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_energy_map":
+            from cubase_ai_bridge.energy import EnergyOps
+
+            return EnergyOps(pm).run(args.get("start"), args.get("end"), args.get("sections"), args.get("bars_per_section"))
         if name == "cubase_song_form":
             from cubase_ai_bridge.structure import StructureOps
 

@@ -3464,9 +3464,30 @@ def test_round4() -> None:
         extra = sum(1 for g in got if not any(abs(g - t) < 0.02 for t in want))
         assert found >= len(want) - (2 if drum == "hat" else 0) and extra == 0, (drum, found, len(want), extra)
     assert all(30 <= h["velocity"] <= 127 for h in hits)
+
+    # energy map: per-bar loudness / brightness / width / low end, and the section flags
+    from cubase_ai_bridge.energy import bar_metrics, sections_of
+
+    tt = np.arange(sr * 2) / sr
+    quiet_low = 0.05 * np.sin(2 * np.pi * 80 * tt)
+    loud_bright = 0.4 * np.sin(2 * np.pi * 3000 * tt)
+    wide = np.stack([loud_bright, -loud_bright * 0.5], 1)
+    x = np.concatenate([np.stack([quiet_low, quiet_low], 1), np.stack([loud_bright, loud_bright], 1), wide, np.zeros((sr * 2, 2))])
+    m = bar_metrics(x, sr, [0.0, 2.0, 4.0, 6.0, 8.0])
+    assert m[0]["lufs"] < m[1]["lufs"] - 15 and m[0]["low_pct"] > 95 and m[1]["low_pct"] < 1, m
+    assert abs(m[0]["centroid_hz"] - 80) < 10 and abs(m[1]["centroid_hz"] - 3000) < 50, m
+    assert m[1]["side_db"] is None and m[2]["side_db"] > -1, m  # mono has no side; out of phase is wide
+    assert m[3]["lufs"] is None
+    rows = [{"bar": b, "lufs": v, "centroid_hz": c, "side_db": -10.0, "low_pct": 20.0, "tracks": n, "notes": 8}
+            for b, v, c, n in ((1, -20.0, 1500, 3), (2, -20.0, 1500, 3), (3, -19.6, 1550, 3), (4, -19.6, 1550, 3),
+                               (5, -12.0, 2500, 6), (6, -12.0, 2500, 6), (7, -18.0, 1500, 2), (8, -18.0, 1500, 2))]
+    sec = sections_of(rows, [(1, 2, "intro"), (3, 4, "verse"), (5, 6, "chorus"), (7, 8, "break")])
+    assert [x.get("flag") for x in sec] == [None, "no lift: about as loud, as full and as bright as the section before",
+                                           "jumps 7.6 LU", "drops 6.0 LU"], sec
+    assert sec[2]["vs_previous"] == {"lu": 7.6, "tracks": 3, "brightness_hz": 950} and sec[0]["lufs"] == -20.0
     print("  round 4 OK (gain staging level over active passages, effect chain names and parameter writes, choice "
           "values at k/(n-1), reference EQ fit, MIDI file ranges in and out, structure read-back, tempo / loop / key, "
-          "drum hits)")
+          "drum hits, energy map)")
 
 def main() -> int:
     print("ai_bridge selftest")
