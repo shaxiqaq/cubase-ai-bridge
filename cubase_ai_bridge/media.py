@@ -296,7 +296,7 @@ class MediaOps:
                 raise self.Error("Cubase did not open the Export Audio Mixdown window")
         known.add(win)
         if name:
-            edit = self.desk.child_edit(win)
+            edit = self.desk.wait_for(lambda: self.desk.child_edit(win), 4.0)  # drawn a moment after the window
             if edit is None:
                 raise self.Error("the export window shows no file name box; close it and try again")
             self.desk.set_text(edit, name)

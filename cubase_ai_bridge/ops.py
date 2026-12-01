@@ -209,8 +209,18 @@ class BridgeOps:
             if p_orig is not None:
                 self._set_raw(g, i, k, p_orig)
             raise OpError(f"no value displays {wanted!r}", {"seen": sorted({d for _, d in seen})})
-        rec, _ = self._set_raw(g, i, k, hits[len(hits) // 2])
-        return hits[len(hits) // 2], rec
+        # option k of n at exactly k/(n-1): the display and the audio may round differently (see direct._step_value)
+        segments: list[tuple[str, float]] = []
+        for p, d in seen:
+            if not segments or segments[-1][0] != d:
+                segments.append((d, p))
+        option = next(n for n, (_, start) in enumerate(segments) if start == hits[0])
+        p = option / (len(segments) - 1) if len(segments) > 1 else hits[0]
+        rec, _ = self._set_raw(g, i, k, p)
+        if not rec or (rec.d or "").strip().casefold() != dict(seen).get(hits[0], "").strip().casefold():
+            p = hits[0]
+            rec, _ = self._set_raw(g, i, k, p)
+        return p, rec
 
     # ----------------------------------------------------------- channels --
 
