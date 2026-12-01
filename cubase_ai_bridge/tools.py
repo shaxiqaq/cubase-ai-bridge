@@ -677,6 +677,28 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["action"]),
     ),
     Tool(
+        name="cubase_song_form",
+        description=(
+            "Builds a song from sections already in the project: sections names bar ranges ({\"A\": [9, 12], "
+            "\"B\": [13, 16]}), form lists them in order - a name, or {section, name, repeat, bars: [first, last] of the "
+            "section} - and each entry is copied (all tracks: notes, audio, parts) to the next free bar after the "
+            "project's end (or from bar `at`, laid over what is there), with a named cycle marker per entry "
+            "(markers=false: none). The source ranges are split at their edges first; notes crossing an edge stop "
+            "the build unless allow_split=true. Reads the arrangement once before and once after and checks every "
+            "note, audio event and marker; dry_run=true returns the plan (the bars each entry lands on). ~20 s + ~4 s "
+            "per copy. Zone=yellow (Edit/Undo reverts step by step)."
+        ),
+        inputSchema=_schema({
+            "sections": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "integer"}}},
+            "form": {"type": "array", "items": {"type": ["string", "object"]}},
+            "at": {"type": "integer", "minimum": 1, "description": "First bar of the song (default: after the project's end)."},
+            "markers": {"type": "boolean", "default": True},
+            "allow_split": {"type": "boolean", "default": False},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["sections", "form"]),
+    ),
+    Tool(
         name="cubase_write_automation",
         description=(
             "Writes automation on a track by playing from_bar..to_bar (to_bar whole; points alone give the range) "
@@ -1267,7 +1289,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1475,6 +1497,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_song_form":
+            from cubase_ai_bridge.structure import StructureOps
+
+            return StructureOps(pm).form(args["sections"], args["form"], args.get("at"), bool(args.get("markers", True)),
+                                         bool(args.get("allow_split", False)), bool(args.get("dry_run", False)),
+                                         bool(args.get("verify", True)))
         if name == "cubase_export_midi":
             from cubase_ai_bridge.midifile import MidiFileOps
 

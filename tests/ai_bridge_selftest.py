@@ -3382,8 +3382,27 @@ def test_round4() -> None:
     assert [(n["start"], n["end"], n["key"]) for n in cut["tracks"][0]["notes"]] == [(0.0, 480.0, 64), (1680.0, 2880.0, 67)]
     assert [(t, m.value) for t, m in cut["tracks"][0]["events"]] == [(0.0, 127), (0.0, 40), (1490.0, 90)]
     assert round(cut["tempo"].bpm_at(0)) == 90 and cut["tempo"].bars[0][2:] == (3, 4) and len(cut["tracks"]) == 1
+
+    # structure checks: lane entries of one track merge, the marker scan's stops at cycle markers are not markers,
+    # every source range is split before a song form's copies
+    from cubase_ai_bridge.arrangement import TempoMap
+    from cubase_ai_bridge.structure import _state, expect_copy, expect_split
+
+    tm = TempoMap([(0, 120)])
+    read = {"tracks": [{"name": "Hats", "type": "instrument", "notes": [["1. 1. 1.  0", 42, "F#1", 0.25, 100]]},
+                       {"name": "Hats", "type": "instrument", "notes": [["3. 1. 1.  0", 42, "F#1", 0.25, 100]]},
+                       {"name": "Pad", "type": "audio", "clips": [{"start": "1. 1. 1.  0", "end": "5. 1. 1.  0", "file": "p.wav"}]}],
+            "markers": [{"position": "2. 1. 1.  0"}, {"position": "5. 1. 1.  0"}, {"position": "9. 1. 1.  0"}],
+            "cycle_markers": [{"start": "5. 1. 1.  0", "end": "7. 1. 1.  0"}]}
+    st = _state(read, tm)
+    assert [n[0] for n in st["tracks"]["Hats"]["notes"]] == [0, 3840], st["tracks"]["Hats"]
+    assert st["markers"] == [1920, 15360] and st["cycles"] == [(7680, 11520)], st
+    split = expect_split(st, [1920, 3840])
+    assert [(s, e) for s, e, _ in split["tracks"]["Pad"]["clips"]] == [(0, 1920), (1920, 3840), (3840, 7680)]
+    copied = expect_copy(split, 1920, 3840, 19200)
+    assert [(s, e) for s, e, _ in copied["tracks"]["Pad"]["clips"]][-1] == (19200, 21120)
     print("  round 4 OK (gain staging level over active passages, effect chain names and parameter writes, choice "
-          "values at k/(n-1), reference EQ fit, MIDI file ranges in and out)")
+          "values at k/(n-1), reference EQ fit, MIDI file ranges in and out, structure read-back)")
 
 def main() -> int:
     print("ai_bridge selftest")
