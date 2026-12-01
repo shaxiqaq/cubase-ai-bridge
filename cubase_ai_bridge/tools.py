@@ -861,6 +861,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "(semitones), quantize ('1/16', '1/8T' ...; strength %, quantize_ends, swing 50-75 delays every second "
             "grid step, groove_from=<track> takes that track's timing and accents per grid step instead), velocity "
             "(set) / velocity_scale "
+            "/ velocity_ramp {from, to}, scale (snap to it) / harmonize (scale degrees added), arpeggiate {rate, "
+            "pattern, octaves}, strum (ticks) / "
             "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
             "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
             "cubase_write_midi (chords, bass, drums, notes ...). controllers / sustain (as in cubase_write_midi) "
@@ -896,6 +898,18 @@ BRIDGE_TOOLS: list[Tool] = [
                                                             "the notes take, by strength %."},
             "groove_bars": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 2, "maxItems": 2},
             "groove_velocity": {"type": "boolean", "default": True},
+            "scale": {"type": "string", "description": "'A minor', 'F# dorian', 'C minor pentatonic': notes outside snap "
+                                                      "to the nearest scale tone (a tie goes down)."},
+            "harmonize": {"type": "array", "items": {"type": "integer"},
+                          "description": "Scale degrees to add to every note (with scale): [3] a third above, [-3] below, [3, 5], [6], [8]."},
+            "velocity_ramp": {"type": "object", "properties": {"from": {"type": "integer"}, "to": {"type": "integer"}},
+                              "description": "Velocities across the edited notes: a crescendo / fade."},
+            "arpeggiate": {"type": "object", "properties": {
+                "rate": {"type": "string"}, "pattern": {"type": "string", "enum": ["up", "down", "updown", "random"]},
+                "octaves": {"type": "integer", "minimum": 1, "maximum": 4}},
+                "description": "Chords (notes starting together) played as arpeggios over their length."},
+            "strum": {"type": "integer", "minimum": 0, "maximum": 240, "description": "Ticks between a chord's notes."},
+            "strum_direction": {"type": "string", "enum": ["up", "down", "alternate"], "default": "up"},
             "controllers": _CONTROLLERS,
             "sustain": _SUSTAIN,
             "verify": {"type": "boolean", "default": True},
@@ -1239,7 +1253,8 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             keys = ("to_bar", "action", "pitch_low", "pitch_high", "transpose", "quantize", "strength", "quantize_ends",
                     "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
                     "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing",
-                    "groove_from", "groove_bars", "groove_velocity")
+                    "groove_from", "groove_bars", "groove_velocity", "scale", "harmonize", "velocity_ramp", "arpeggiate",
+                    "strum", "strum_direction")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_clear_automation":

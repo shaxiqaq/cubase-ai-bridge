@@ -3188,6 +3188,27 @@ def test_round3() -> None:
     half = transform(straight, groove=gt, strength=50)
     assert half[1]["start"] == 134 and half[17]["start"] == 1920 + 134, (half[1], half[17])  # every bar alike
 
+    # scale snapping, harmony, velocity ramps, arpeggios, strums
+    from cubase_ai_bridge.midiedit import parse_scale
+
+    mel = [{"start": i * 480, "end": i * 480 + 400, "key": k, "vel": 100, "channel": 0} for i, k in enumerate([57, 61, 64, 66, 69])]
+    assert [n["key"] for n in transform(mel, scale="A minor")] == [57, 60, 64, 65, 69]
+    harm = transform(mel, scale="A minor", harmonize=[3])
+    assert [(n["start"], n["key"]) for n in harm][:6] == [(0, 57), (0, 60), (480, 60), (480, 64), (960, 64), (960, 67)], harm[:6]
+    chord = [{"start": 0, "end": 1920, "key": k, "vel": 90, "channel": 0} for k in (57, 60, 64)]
+    arp = transform(chord, arpeggiate={"rate": "1/8", "pattern": "updown"})
+    assert [(n["start"], n["key"]) for n in arp] == [(0, 57), (240, 60), (480, 64), (720, 60), (960, 57), (1200, 60),
+                                                    (1440, 64), (1680, 60)], arp
+    assert [(n["start"], n["key"]) for n in sorted(transform(chord, strum=20, strum_direction="down"), key=lambda n: n["start"])] == \
+        [(0, 64), (20, 60), (40, 57)]
+    assert [n["vel"] for n in transform(mel, velocity_ramp={"from": 40, "to": 120})] == [40, 60, 80, 100, 120]
+    assert parse_scale("Bb minor pentatonic") == (10, (0, 3, 5, 7, 10)) and parse_scale("F#")[0] == 6
+    try:
+        transform(mel, harmonize=[3])
+        raise AssertionError("harmony without a scale")
+    except ComposeError:
+        pass
+
     # project check findings
     from cubase_ai_bridge.health import findings_for
 
