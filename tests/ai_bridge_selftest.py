@@ -1018,38 +1018,57 @@ class FakeArrangementDesk(FakeMediaDesk):
 
 
 class FakeComposeDesk(FakeArrangementDesk):
-    """What cubase_write_midi meets: the imported MIDI file becomes a new MIDI track holding its notes; Edit/Select
-    None / Select All on Tracks / Move to Selected Track move them; removing a track that still holds events asks;
-    the MIDI export writes the notes of every track (none at all: Cubase's message instead of the picker)."""
+    """What cubase_write_midi / cubase_edit_midi meet, with parts: an imported MIDI file becomes one new MIDI track
+    per file track, holding one part (first note .. last note end, controllers included); Edit/Select None, Select
+    All on Tracks, Select Events under Cursor (parts of the selected track at the cursor), Delete and Move to Selected
+    Track work on parts; Locate Next Event steps through the part edges of the selected track; removing a track that
+    still holds parts asks; the MIDI export writes every track's notes and controllers (none at all: Cubase's
+    message instead of the picker)."""
 
     MIXER_TYPES = {**FakeArrangementDesk.MIXER_TYPES, "Instrument": "Synth"}
 
     def __init__(self, cubase: FakeCubase, project_dir: Path) -> None:
+        from cubase_ai_bridge.arrangement import TempoMap
+
         xml = """<Project version="1.0"><Application name="Cubase" version="15.0.30" />
           <Transport><Tempo unit="bpm" value="120" /><TimeSignature numerator="4" denominator="4" /></Transport>
           <Structure><Track contentType="audio" id="t1" name="Bass" /><Track contentType="audio" id="t2" name="钢琴 Piano" /></Structure>
           <Arrangement><Lanes timeUnit="seconds" /></Arrangement></Project>"""
         super().__init__(cubase, project_dir, arrangement_zip(xml), b"", markers=[], cycles=[], end="1. 1. 1.  0")
-        self.notes: dict[str, list[tuple[int, int, int, int]]] = {}
-        self.picked_events: set[int] = set()
+        self.parts: dict[str, list[dict]] = {}
+        self.chosen: list[tuple[str, dict]] = []
+        self.tm = TempoMap([(0, 120)])
+
+    def notes(self, track: str) -> list[tuple[int, int, int, int]]:
+        return sorted(n for part in self.parts.get(track, []) for n in part["notes"])
+
+    def _track(self) -> str:
+        return self.cubase.tracks[self.cubase.selected]
 
     def _import_midi(self) -> None:
         import mido
 
-        super()._import_midi()
         cb = self.cubase
-        name = cb.tracks[-1]
-        mid = mido.MidiFile(self.picked)
-        found, now, open_ = [], 0, {}
-        for msg in mid.tracks[1]:
-            now += msg.time
-            if msg.type == "note_on" and msg.velocity:
-                open_[msg.note] = (now, msg.velocity)
-            elif msg.type in ("note_on", "note_off") and msg.note in open_:
-                t0, vel = open_.pop(msg.note)
-                found.append((t0, now - t0, msg.note, vel))
-        self.notes[name] = found
-        self.events[len(cb.tracks) - 1] = [min(t for t, _, _, _ in found) // 1920 + 1]
+        for tr in mido.MidiFile(self.picked).tracks[1:]:
+            name = next(m.name for m in tr if m.type == "track_name")
+            i = len(cb.tracks)
+            cb.direct._channel(500 + i * 100, "MidiChannel", name)
+            cb.tracks.append(name)  # like Cubase: no title event for a channel created by a MIDI import
+            for k in ("vol", "pan", "mute", "solo", "rec", "mon", "sel"):
+                cb.v.setdefault(("ch", i, k), 0.7 if k == "vol" else 0.0)
+            notes, events, now, open_ = [], [], 0, {}
+            for msg in tr:
+                now += msg.time
+                if msg.type == "note_on" and msg.velocity:
+                    open_[(msg.channel, msg.note)] = (now, msg.velocity)
+                elif msg.type in ("note_on", "note_off") and (msg.channel, msg.note) in open_:
+                    t0, vel = open_.pop((msg.channel, msg.note))
+                    notes.append((t0, now - t0, msg.note, vel))
+                elif msg.type == "control_change":
+                    events.append((now, msg.control, msg.value))
+            ticks = [t for t, _, _, _ in notes] + [t for t, _, _ in events]
+            ends = [t + d for t, d, _, _ in notes] + [t + 1 for t, _, _ in events]
+            self.parts[name] = [{"start": min(ticks), "end": max(ends), "notes": notes, "events": events}]
 
     def command(self, name: str) -> None:
         cb = self.cubase
@@ -1057,23 +1076,36 @@ class FakeComposeDesk(FakeArrangementDesk):
             self.midi = self._midi_now()
             super().command(name)
         elif name == "Edit/Select None":
-            self.picked_events = set()
+            self.chosen = []
         elif name == "Edit/Select All on Tracks":
-            self.picked_events = {cb.selected}
+            self.chosen = [(self._track(), part) for part in self.parts.get(self._track(), [])]
+        elif name == "Edit/Select Events under Cursor":
+            tick = self.tm.parse_position(cb.times["pos"])
+            self.chosen = [(self._track(), part) for part in self.parts.get(self._track(), []) if part["start"] <= tick < part["end"]]
+        elif name == "Edit/Delete":
+            for track, part in self.chosen:
+                self.parts[track].remove(part)
+            self.chosen = []
         elif name == "Edit/Move to Selected Track":
-            for i in self.picked_events:
-                if i != cb.selected:
-                    self.notes.setdefault(cb.tracks[cb.selected], []).extend(self.notes.pop(cb.tracks[i], []))
-                    self.events.setdefault(cb.selected, []).extend(self.events.pop(i, []))
-            self.picked_events = set()
+            for track, part in self.chosen:
+                if track != self._track():
+                    self.parts[track].remove(part)
+                    self.parts.setdefault(self._track(), []).append(part)
+            self.chosen = []
+        elif name == "Transport/Locate Next Event":
+            now = self.tm.parse_position(cb.times["pos"])
+            edges = sorted({x for part in self.parts.get(self._track(), []) for x in (part["start"], part["end"])})
+            nxt = next((x for x in edges if x > now), None)
+            if nxt is not None:
+                cb.times["pos"] = self.tm.position(nxt)
         elif name == "Project/Remove Selected Tracks":
             i = cb.selected
-            if self.events.get(i):
+            if self.parts.get(cb.tracks[i]):
                 self.extra.append(FakeDialog(5900, "Cubase Pro", {"是": 5901, "否": 5902}))
                 return
             assert i == len(cb.tracks) - 1, "the fake only removes the last track"
             cb.direct.nodes[199]["children"].remove(500 + i * 100)
-            self.notes.pop(cb.tracks[i], None)
+            self.parts.pop(cb.tracks[i], None)
             self._set_tracks(cb.tracks[:i], 0)
         else:
             super().command(name)
@@ -1089,15 +1121,18 @@ class FakeComposeDesk(FakeArrangementDesk):
 
         import mido
 
-        if not any(self.notes.values()):
+        if not any(self.parts.values()):
             return None
         mid = mido.MidiFile(ticks_per_beat=480, type=1)
         mid.tracks.append(mido.MidiTrack([mido.MetaMessage("set_tempo", tempo=500000, time=0)]))
-        for name, notes in self.notes.items():
-            if not notes:
+        for name, parts in self.parts.items():
+            notes = [n for part in parts for n in part["notes"]]
+            ccs = [e for part in parts for e in part["events"]]
+            if not notes and not ccs:
                 continue
-            ev = sorted([(t, 1, mido.Message("note_on", note=k, velocity=v)) for t, _, k, v in notes] +
-                        [(t + d, 0, mido.Message("note_off", note=k, velocity=0)) for t, d, k, _ in notes], key=lambda e: (e[0], e[1]))
+            ev = sorted([(t, 2, mido.Message("note_on", note=k, velocity=v)) for t, _, k, v in notes] +
+                        [(t + d, 0, mido.Message("note_off", note=k, velocity=0)) for t, d, k, _ in notes] +
+                        [(t, 1, mido.Message("control_change", control=c, value=v)) for t, c, v in ccs], key=lambda e: (e[0], e[1]))
             tr = mido.MidiTrack([mido.MetaMessage("track_name", name=name.encode("gbk").decode("latin-1"), time=0)])
             now = 0
             for t, _, msg in ev:
@@ -1815,11 +1850,11 @@ def test_compose() -> None:
         assert r["ok"] and r["verified"] and r["track"] == "Drums" and r["start"] == "5. 1. 1.  0" and r["end"] == "7. 1. 1.  0", r
         assert r["notes_written"] == 10 and r["read_back"] == {"notes_in_range": 10, "missing": []} and r["tempo_map"] == "DAWproject export", r
         assert r["steps"][1:] == ["moved its part onto 'Drums'", "removed the emptied track"], r["steps"]
-        assert fake.tracks == ["Bass", "钢琴 Piano", "Drums"] and len(desk.notes["Drums"]) == 10 and fake.times["pos"] == "3. 1. 1.  0"
+        assert fake.tracks == ["Bass", "钢琴 Piano", "Drums"] and len(desk.notes("Drums")) == 10 and fake.times["pos"] == "3. 1. 1.  0"
         assert Path(r["file"]).is_file() and AR.read_midi_file(Path(r["file"]).read_bytes())["tracks"][0]["notes"][0]["start"] == 4 * 1920
         # a second write lands next to the first; the tempo map now comes from the MIDI export
         r = ops.write("Drums", bar=7, drums={"kick": "x...x...x...x..."}, verify=True)
-        assert r["verified"] and r["tempo_map"] == "MIDI export" and r["notes"][0][0] == "7. 1. 1.  0" and len(desk.notes["Drums"]) == 14, r
+        assert r["verified"] and r["tempo_map"] == "MIDI export" and r["notes"][0][0] == "7. 1. 1.  0" and len(desk.notes("Drums")) == 14, r
         # a new instrument track
         r = ops.write("AI 鼓", new_track="instrument", drums={"hat": "x.x."}, verify=False)
         assert r["ok"] and r["steps"][0] == "added instrument track 'AI 鼓'" and "AI 鼓" in fake.tracks and "verified" not in r, r
@@ -1836,6 +1871,117 @@ def test_compose() -> None:
         dry = ops.write("Anything", chords="C", dry_run=True)
         assert dry["dry_run"] and dry["notes_written"] == 3 and dry["notes"][0][0] == "1. 1. 1.  0", dry
     print("  compose (chords / bass / drums / notes -> MIDI part on the target track, read back) OK")
+
+
+def test_midiedit() -> None:
+    import tempfile
+
+    import mido
+
+    from cubase_ai_bridge import arrangement as AR
+    from cubase_ai_bridge import compose as C
+    from cubase_ai_bridge import midiedit as E
+    from cubase_ai_bridge.project import ProjectError, ProjectOps
+
+    assert [E.grid_ticks(g) for g in ("1/16", "16", 16, "1/8T", "1/4", "1/32")] == [120, 120, 120, 160, 480, 60]
+    for bad in ("1/12", "x"):
+        try:
+            E.grid_ticks(bad)
+        except C.ComposeError:
+            pass
+        else:
+            raise AssertionError(bad)
+
+    def n(start, end, key=60, vel=100):
+        return {"start": start, "end": end, "key": key, "vel": vel, "channel": 0}
+
+    tr = E.transform
+    assert [x["key"] for x in tr([n(0, 10), n(5, 10, 64)], transpose=2)] == [62, 66]
+    q = tr([n(1926, 2406), n(2410, 2800, 64)], quantize="1/16")
+    assert [(x["start"], x["end"]) for x in q] == [(1920, 2400), (2400, 2790)], q
+    assert tr([n(1926, 2406)], quantize="1/16", strength=50)[0]["start"] == 1923
+    assert tr([n(1926, 2350)], quantize="1/16", quantize_ends=True)[0]["end"] == 2400
+    legato = tr([n(0, 100), n(480, 500, 64), n(960, 1000, 67)], length="legato")
+    assert [x["end"] for x in legato] == [480, 960, 1000]
+    assert tr([n(0, 100)], length=0.5)[0]["end"] == 240 and tr([n(0, 100)], length_scale=2)[0]["end"] == 200
+    assert [x["vel"] for x in tr([n(0, 1, vel=100), n(1, 2, vel=1)], velocity_scale=50)] == [50, 1]
+    assert tr([n(0, 1, vel=100)], velocity_add=100)[0]["vel"] == 127 and tr([n(0, 1)], velocity=30)[0]["vel"] == 30
+    h1 = tr([n(480 * i, 480 * i + 100) for i in range(8)], humanize_timing=30, humanize_velocity=10, seed=3)
+    h2 = tr([n(480 * i, 480 * i + 100) for i in range(8)], humanize_timing=30, humanize_velocity=10, seed=3)
+    h3 = tr([n(480 * i, 480 * i + 100) for i in range(8)], humanize_timing=30, humanize_velocity=10, seed=4)
+    assert h1 == h2 and h1 != h3 and all(abs(x["start"] - 480 * i) <= 30 and 90 <= x["vel"] <= 110 for i, x in enumerate(h1))
+    try:
+        tr([n(0, 1, key=120)], transpose=12)
+    except C.ComposeError as e:
+        assert "0..127" in str(e)
+    else:
+        raise AssertionError("out of range transpose must fail")
+
+    # plans: only the parts holding chosen notes; edited notes stay inside their part; replace merges into one part
+    cc = mido.Message("control_change", control=1, value=64)
+    content = {"tempo": AR.TempoMap([(0, 120)]), "parts": [(1920, 3840), (3840, 5760)], "events": [(1930, cc), (4000, cc)],
+               "notes": [n(1920, 2400), n(2880, 3840, 64), n(3840, 4320, 67), n(4800, 5760, 72)]}
+    ops = E.MidiEditOps.__new__(E.MidiEditOps)
+    p = ops.plan(content, 2, 2, "modify", mods={"transpose": 2})
+    assert p["affected"] == [(1920, 3840)] and len(p["groups"]) == 1 and p["groups"][0]["events"] == [(1930, cc)], p
+    assert sorted(x["key"] for x in p["groups"][0]["notes"]) == [62, 66] and len(p["expected"]) == 4
+    p = ops.plan(content, 2, 2, "modify", pitch_low="E3", mods={"transpose": -1})
+    assert sorted(x["key"] for x in p["expected"]) == [60, 63, 67, 72]
+    p = ops.plan(content, 3, 3, "modify", mods={"humanize_timing": 400, "seed": 5, "length": 8})
+    assert all(3840 <= x["start"] < 5760 and x["end"] <= 5760 for x in p["groups"][0]["notes"]), p["groups"]
+    p = ops.plan(content, 3, 3, "delete", pitch_low="C4")
+    assert p["affected"] == [(3840, 5760)] and [x["key"] for x in p["groups"][0]["notes"]] == [67], p
+    p = ops.plan(content, 2, 3, "replace", new={"chords": "C:12"})
+    assert len(p["groups"]) == 1 and p["groups"][0]["part"] == (1920, 5760) and len(p["chosen"]) == 4, p
+    assert max(x["end"] for x in p["added"]) == 5760 and len(p["groups"][0]["events"]) == 2  # clipped to the range end
+    assert ops.plan(content, 9, 9, "delete")["chosen"] == []
+    assert E.MidiEditOps._free_point((0, 100), [(0, 100), (0, 40)]) == 70 and E.MidiEditOps._free_point((0, 100), [(0, 100), (0, 100)]) is None
+
+    # the Cubase side: parts deleted under the cursor, rewritten through one import, the track read back
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        project = Path(tmp_name) / "AIBridge_Test"
+        project.mkdir()
+        desk = FakeComposeDesk(fake, project)
+        pm = ProjectOps(BridgeClient(transport_factory=fake), desk=desk)
+        composer, editor = C.ComposeOps(pm), E.MidiEditOps(pm)
+        composer.write("Drums", bar=2, chords="C F G Am", verify=False)
+        composer.write("Drums", bar=8, chords="Dm", verify=False)
+        later = desk.parts["Drums"][1]
+        r = AR.ArrangementOps(pm).read(tracks=["Drums"], markers=False, notes="none")
+        assert [(c["start"], c["end"], c["notes"]) for c in r["tracks"][0]["clips"]] == \
+            [("2. 1. 1.  0", "6. 1. 1.  0", 12), ("8. 1. 1.  0", "9. 1. 1.  0", 3)], r["tracks"][0]
+        fake.times["pos"] = "4. 3. 1.  0"
+        r = editor.edit("Drums", 3, 3, transpose=2)
+        assert r["ok"] and r["verified"] and r["parts_rewritten"] == [["2. 1. 1.  0", "6. 1. 1.  0"]], r
+        assert [x[1] for x in r["after"]] == [62, 67, 71] and r["read_back"] == {"notes_on_track": 15}, r
+        assert desk.parts["Drums"][0] is later and len(desk.parts["Drums"]) == 2 and fake.times["pos"] == "4. 3. 1.  0"
+        assert [t for t in fake.tracks] == ["Bass", "钢琴 Piano", "Drums"]  # the import track is gone
+        r = editor.edit("Drums", 8, 8, action="delete")
+        assert r["verified"] and r["read_back"] == {"notes_on_track": 12} and len(desk.parts["Drums"]) == 1, r
+        dry = editor.edit("Drums", 4, 5, action="replace", new={"notes": [["C2", 0, 8, 90]]}, dry_run=True)
+        assert dry["dry_run"] and len(dry["before"]) == 6 and dry["after"] == [["4. 1. 1.  0", 48, "C2", 8.0, 90]], dry
+        r = editor.edit("Drums", 4, 5, action="replace", new={"notes": [["C2", 0, 8, 90]]})
+        assert r["verified"] and r["read_back"] == {"notes_on_track": 7}, r
+        # controller data in a rewritten part comes back with it
+        steps: list[str] = []
+        target = composer._find(composer._mixer(pm._ops()), "Drums")
+        composer.place(pm._ops(), target, C.midi_file_tracks([{"name": "cc", "notes": [(19200, 19680, 60, 90, 0)],
+                                                               "events": [(19210, mido.Message("control_change", control=1, value=99))]}]), 1, steps)
+        r = editor.edit("Drums", 11, 11, transpose=12)
+        assert r["verified"] and r["controller_events_kept"] == 1 and desk.parts["Drums"][-1]["events"] == [(19210, 1, 99)], r
+        assert editor.edit("Drums", 30, 31, velocity=10)["changed"] == 0
+        for kw, needle in ((dict(track="Drums", from_bar=2), "needs at least one change"),
+                           (dict(track="Drums", from_bar=2, action="replace"), "replace needs new"),
+                           (dict(track="Bass", from_bar=2, transpose=1), "only instrument and MIDI tracks"),
+                           (dict(track="Drums", from_bar=3, to_bar=2, transpose=1), "to_bar >= from_bar")):
+            try:
+                editor.edit(**kw)
+            except ProjectError as e:
+                assert needle in str(e), (needle, str(e))
+            else:
+                raise AssertionError(needle)
+    print("  edit MIDI (transform, plans, parts rewritten under the cursor, controllers kept, read back) OK")
 
 
 def test_mixcheck() -> None:
@@ -2049,7 +2195,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_mixcheck, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_mixcheck, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

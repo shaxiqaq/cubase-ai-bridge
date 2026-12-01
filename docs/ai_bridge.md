@@ -44,6 +44,7 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | 工具 | 作用 |
 |---|---|
 | `cubase_write_midi` | 从第 `bar` 小节起往乐器轨或 MIDI 轨写音符：和弦进行（`"Fmaj7 Em7 \| Dm7:2 G7:2 \| %"`，默认每个和弦一小节，`:数字` 是四分音符数，`%` 重复上一个；支持 maj7、m7、7、m9、add9、sus4、m7b5、dim7、13、斜杠和弦等），声部 `voicing` = smooth（自动选转位，手不乱跳）/ root / spread（根音低八度），`style` = block / arp / arp_down / pulse；贝斯 `bass` = `"roots"`、`"root_fifth"`（跟着和弦）或 `"F1:4 E1:2 r:2"`；鼓 `drums` = `{"kick": "x...x...", "snare": "....x...", "hat": "x.x.x.x."}`（每个字符一个十六分音符，x 普通、X 重音、o 轻、g 鬼音、. 休止，GM 鼓号）；`notes` 直接给音符 `[音高, 起点, 时值, 力度]`（四分音符为单位，从起始小节算）。`swing` 50–75（`swing_unit` 16 或 8），`repeat` 重复整块，`play_chords=false` 时和弦只用来生成贝斯。目标轨不存在时 `new_track="instrument"`/`"midi"` 新建（`instrument` 顺便装乐器）。写完读回逐个核对音符（`verify`）。`dry_run=true` 只生成不写入，`file` 另存 .mid。约 15–20 秒 |
+| `cubase_edit_midi` | 改乐器轨 / MIDI 轨上已有的音符：起点落在 `from_bar`–`to_bar`（不给 `to_bar` 就到结尾；`pitch_low`/`pitch_high` 再按音高缩小）的音。`action="modify"` 时可以同时给：`transpose` 移调半音、`quantize` 量化（`"1/16"`、`"1/8T"` 等，`strength` 强度 %，`quantize_ends` 连结尾一起）、`velocity` 设定 / `velocity_scale` 按 % 缩放 / `velocity_add` 加减、`humanize_timing`（± tick，480 = 一拍）/ `humanize_velocity` 人性化（`seed` 固定随机，可复现）、`length`（`"legato"` 连奏或四分音符数）/ `length_scale`；`action="delete"` 删掉；`action="replace"` 删掉后写入 `new={...}`（参数同 `cubase_write_midi`）。只重写含这些音的片段（控制器数据保留，自动化不动），写完整轨读回逐个核对。`dry_run=true` 只列出改前 / 改后。约 20 秒 |
 
 **混音快照**（Windows，Cubase 15）
 
@@ -154,12 +155,24 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - 第 10–11 小节（Pad 上的 440 Hz 测试音 + Surge XT 琶音）对粉红噪声参考：约 6 秒；sub / bass 远低于参考、中频偏多，400 Hz 那一段 +13 dB（测试音），和内容一致。第二次带分轨（5 条轨，3 条无声被标成 silent）+ 快照：约 37 秒，每条分轨约 6 秒；`vs_previous` 各项变化在 ±0.1 dB 内（内容没变）；独奏状态已还原，分轨文件已删。
 - 掩蔽判定用合成信号验证：底鼓和贝斯共用 63 Hz 被找出（56–71 Hz）；高频踩镲、电平低 30 dB 的重叠都不算。
 
+## 改 MIDI 实测（2026-12-01，测试曲02）
+
+- 先摸清了删除的办法：
+  - 逻辑编辑器预设 `Delete All Data on Selected Tracks inside Cycle` **不看循环范围**，会把选中轨上的片段全删掉（循环设在没有片段的第 6–7 小节也一样）；不碰自动化，Undo 可恢复。所以不用它删一段。
+  - `Edit/Split Loop` 会切开**所有轨**（Lead 的音频、另一条 MIDI 轨里跨过切点的音都被切成两段），不能用。
+  - `Edit/Select None` → 只选中目标轨（对象选中）→ 光标放进片段 → `Edit/Select Events under Cursor` → `Edit/Delete`：**只删目标轨上光标下的那个片段**，别的轨不动。工具用这个，一次删一个受影响的片段。
+- 写回：受影响片段里的音按一个 MIDI 文件一次导入（每个片段一条文件轨，带着它的 CC / 弯音 / 触后 / 音色切换），再像 `cubase_write_midi` 一样移到目标轨。修改过的音始终留在原来的片段范围内，替换时把重叠范围的片段合成一个——这样不会产生重叠片段（实测里人性化把一个音挪出原片段、变成单独片段，下一次编辑就选错了片段，读回核对把它查了出来，之后改成了现在的做法）。
+- 结果：乐器轨移调、替换（Dm7–G7），MIDI 轨力度减半、删除一小节、人性化、量化、只移调 G3 以上、连奏 + 统一力度，每次约 18–20 秒，读回全部一致；另一条轨的 28 个音量自动化点、片段结构、Lead 的音频都没动；8 个 CC1 事件编辑后位置和数值不变。
+- 通过桥接录自动化可行：打开通道的"写入自动化"（tag 4013），播放时改音量，就录下了 28 个音量点（为以后的自动化工具做的验证）。
+- `cubase_read_arrangement` 现在也列出 MIDI 轨的片段：只选中这条轨，用 `Transport/Locate Next Event` 走一遍片段边界（约 0.1 秒一个边界），读完还原选中和光标。
+
 ## 已知限制
 
 - **混音体检**：分轨靠逐条独奏导出，时间约等于轨数 × 单次导出；独奏时发往 FX 通道的效果声按 Cubase 自己的独奏规则处理。参考曲只读 WAV（MP3 等先转成 WAV）。掩蔽是按整段频谱能量的粗判（不分时间先后），提示“可能打架”的范围，最后要靠耳朵确认。
+- **改 MIDI**：被重写的片段变成"从第一个音到最后一个音结尾"，片段名字和颜色不保留；Note Expression 等 MIDI 文件装不下的数据会丢失。同一条轨上本来就重叠的片段无法单独选中，工具会拒绝。一次编辑在 Cubase 里是好几步撤销（删片段、导入、移动、删临时轨）。
 - **写 MIDI**：新音符作为一个新片段加到目标轨，不会替换或删除那里原有的音符（重叠的片段会一起发声）。一次只写一条轨；钢琴、贝斯、鼓分几次调用。音符全部在 MIDI 通道 1。
 - **读工程内容**：
-  - Cubase 的 DAWproject 导出不含普通 MIDI 轨和标记；MIDI 轨的音符改从 MIDI 导出读，但 MIDI 导出把一条轨的多个片段合成一条，所以 MIDI 轨只有音符、没有片段边界（乐器轨有）。
+  - Cubase 的 DAWproject 导出不含普通 MIDI 轨和标记；MIDI 轨的音符改从 MIDI 导出读；MIDI 轨的片段边界靠 `Locate Next Event` 走出来（同一条轨上重叠的片段会配错对）。
   - 标记的名字读不到（Cubase 自绘界面）。在 `文件 > 导出 > MIDI 文件` 的导出选项里勾上"导出标记"后，MIDI 文件里就带名字，工具会直接用。只扫编号 1–9 的标记和循环标记，更后面的只给位置（`other_marker_positions`）。
   - 和弦轨、自动化曲线的具体数值不读（自动化只报参数名和点数）。
   - DAWproject 导出会把工程用到的音频复制进临时包：大工程（LastRegrets 约 1 GB 音频）会慢一些，临时占用同样大的磁盘空间，读完即删。

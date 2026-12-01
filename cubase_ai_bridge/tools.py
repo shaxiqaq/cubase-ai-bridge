@@ -323,7 +323,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "when 'Export Markers' is ticked in Cubase's MIDI export options). Positions as Cubase shows bars+beats. "
             "Exports DAWproject + a MIDI file to a temp folder and deletes them (the audio the project uses is copied "
             "into the export, so big projects take longer); ~10 s. tracks / from_bar / to_bar narrow it; notes='auto' "
-            "lists notes up to max_notes. MIDI tracks' parts are not listed (only their notes). Read-only, zone=green."
+            "lists notes up to max_notes. A MIDI track's parts come from stepping through its event edges (moves the "
+            "cursor and selection, both put back). Read-only, zone=green."
         ),
         inputSchema=_schema({
             "tracks": {"type": "array", "items": {"type": "string"}, "description": "Track names (exact or part)."},
@@ -372,6 +373,44 @@ BRIDGE_TOOLS: list[Tool] = [
             "dry_run": {"type": "boolean", "default": False},
             "file": {"type": "string", "description": "Also save the generated .mid here."},
         }, ["track"]),
+    ),
+    Tool(
+        name="cubase_edit_midi",
+        description=(
+            "Edits the notes already on an instrument or MIDI track whose start lies in from_bar..to_bar (to_bar "
+            "omitted: to the end; pitch_low / pitch_high narrow it): action='modify' with any of transpose "
+            "(semitones), quantize ('1/16', '1/8T' ...; strength %, quantize_ends), velocity (set) / velocity_scale "
+            "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
+            "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
+            "cubase_write_midi (chords, bass, drums, notes ...). Only the parts holding those notes are rewritten "
+            "(controller data kept, automation untouched); each becomes a part from its first note to its last note's "
+            "end. The track is read back and every note checked (verify). dry_run=true shows before/after without "
+            "changing anything. ~20 s. Cubase 15.0.20+. Zone=yellow ([DESTRUCTIVE] for delete / replace; Edit/Undo "
+            "reverts the steps)."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "action": {"type": "string", "enum": ["modify", "delete", "replace"], "default": "modify"},
+            "pitch_low": {"type": ["string", "integer"]},
+            "pitch_high": {"type": ["string", "integer"]},
+            "transpose": {"type": "integer", "minimum": -48, "maximum": 48},
+            "quantize": {"type": "string"},
+            "strength": {"type": "number", "minimum": 0, "maximum": 100, "default": 100},
+            "quantize_ends": {"type": "boolean", "default": False},
+            "velocity": {"type": "integer", "minimum": 1, "maximum": 127},
+            "velocity_scale": {"type": "number", "minimum": 1, "maximum": 400},
+            "velocity_add": {"type": "integer", "minimum": -126, "maximum": 126},
+            "humanize_timing": {"type": "integer", "minimum": 0, "maximum": 480},
+            "humanize_velocity": {"type": "integer", "minimum": 0, "maximum": 64},
+            "seed": {"type": "integer", "default": 1},
+            "length": {"type": ["string", "number"], "description": "'legato' or quarters."},
+            "length_scale": {"type": "number", "minimum": 0.05, "maximum": 8},
+            "new": {"type": "object", "description": "For replace: chords, bass, drums, notes, style ... as in cubase_write_midi."},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track", "from_bar"]),
     ),
     Tool(
         name="cubase_mix_check",
@@ -621,7 +660,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi",
 }
 
 
@@ -678,6 +717,14 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                 return snaps.diff(str(args["a"]), args.get("b"))
             if name == "cubase_snapshot_restore":
                 return snaps.restore(str(args["name"]), bool(args.get("confirm", False)))
+        if name == "cubase_edit_midi":
+            from cubase_ai_bridge.midiedit import MidiEditOps
+
+            keys = ("to_bar", "action", "pitch_low", "pitch_high", "transpose", "quantize", "strength", "quantize_ends",
+                    "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
+                    "length", "length_scale", "new", "verify", "dry_run")
+            return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
+                                        **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_mix_check":
             from cubase_ai_bridge.mixcheck import MixCheckOps
 
