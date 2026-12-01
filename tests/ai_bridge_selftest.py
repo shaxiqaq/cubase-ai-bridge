@@ -3114,7 +3114,8 @@ def test_round3() -> None:
     assert r["key"]["key"] == "C major" and r["excluded"] == ["Drums"], r["key"]
     assert [(c["chord"], c["roman"]) for c in r["chords"]] == [("C", "I"), ("Am", "vi"), ("F", "IV"), ("G", "V")], r["chords"]
     r = HA.analyze([track("Keys", "Am7 Fmaj7 Cmaj7 G", style="arp")], tm, 0, 7680)
-    assert [c["chord"] for c in r["chords"]] == ["Am7", "Fmaj7", "Cmaj7", "G"], r["chords"]
+    # without a bass track the lowest arpeggio note is the bass: inversions come out as slash chords
+    assert [c["chord"] for c in r["chords"]] == ["Am7", "Fmaj7/A", "Cmaj7/B", "G/B"], r["chords"]
     r = HA.analyze([track("Keys", "Dm7:2 G7:2 Cmaj7")], tm, 0, 3840, per="half")
     assert [c.get("roman") for c in r["chords"]] == ["ii7", "V7", "Imaj7"], r["chords"]
     assert HA.key_of([0.0] * 12) is None and HA.roman("F#m", {"tonic": 0, "mode": "major"}) is None
