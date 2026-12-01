@@ -11,7 +11,8 @@ Analysis (own code, numpy / scipy), on the first 30 s of a file, mono, resampled
   with the Krumhansl-Kessler major / minor profiles in all twelve rotations; a weak best match (r < 0.6) gives none,
   and a sound dominated by one pitch class gets a note instead (e.g. an 808's root).
 - File names win where sample packs label them ('86 BPM A Min', '170BPM', 'F#m'): bpm_source / key_source say
-  which one an entry carries. A sound with 85 % of its energy in the first 0.4 s is a hit (one-shot, no key).
+  which one an entry carries. A hit (85 % of the energy in the first 0.4 s, or a single strike that only decays, or a drum piece by its
+  name or folder) gets no key, and is a one-shot unless it has a beat.
 - Brightness: spectral centroid (Hz); low end: share of the energy below 120 Hz; loudness: BS.1770 integrated
   LUFS (cubase_analyze_audio's code) when the file is long enough.
 """
@@ -36,7 +37,7 @@ FLATS = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#", "Cb": "B", 
 MAJOR = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
 MINOR = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
 KEY_MIN_R = 0.6
-ANALYSIS_VERSION = 2  # entries analysed by another version are analysed again
+ANALYSIS_VERSION = 3  # entries analysed by another version are analysed again
 TEMPO_MIN_CONF = 0.3
 KEY_MIN_S = 1.0
 NOTE_SHARE = 0.4  # one pitch class this dominant: a single note (an 808, a bass hit), not a key
@@ -191,14 +192,42 @@ def name_hints(name: str) -> dict[str, Any]:
     return out
 
 
+DRUM_WORDS = re.compile(r"(?i)(?<![a-z])(kicks?|bd|snares?|sd|hi-?hats?|hh|hats?|claps?|cymbals?|crash|ride|toms?|"
+                        r"percs?|percussion|rims?|shakers?|tamb\w*|gongs?|cowbell|congas?|bongos?|snaps?)(?![a-z])"
+                        r"|底鼓|军鼓|踩镲|镲|拍手|嗵鼓|打击")
+
+
+def drum_named(path: str | Path) -> bool:
+    """A drum piece by its name or its folder's ('Kick Davis 2', 'Samples/Drums/Cymbal/...'): no key from it."""
+    p = Path(path)
+    return bool(DRUM_WORDS.search(p.stem) or DRUM_WORDS.search(p.parent.name))
+
+
 def percussive(y: Any) -> bool:
-    """Most of the energy in the first 0.4 s: a hit (a kick with a long tail is still a one-shot)."""
+    """A hit: most of the energy in the first 0.4 s, or one strike - the loudest moment within 80 ms of the start
+    and no new attack after it (a 909 kick's long boom, a gong, a crash: one-shots without a key)."""
     np = _np()[0]
     if y.size == 0:
         return False
     e = y.astype(np.float64) ** 2
     total = float(e.sum())
-    return total > 0 and float(e[: int(0.4 * RATE)].sum()) / total >= 0.85
+    if total <= 0:
+        return False
+    if float(e[: int(0.4 * RATE)].sum()) / total >= 0.85:
+        return True
+    frame = int(0.02 * RATE)
+    n = e.size // frame
+    if n < 10:
+        return False
+    env = np.sqrt(e[: n * frame].reshape(n, frame).mean(axis=1))
+    peak = int(np.argmax(env))
+    if peak * 0.02 > 0.08:
+        return False
+    floor = 0.05 * env[peak]
+    for i in range(peak + 5, n):  # a new attack: twice the lowest level of the 100 ms before, and audible
+        if env[i] > floor and env[i] > 2.0 * env[i - 5:i].min():
+            return False
+    return True
 
 
 def analyse(path: str | Path) -> dict[str, Any]:
@@ -214,11 +243,11 @@ def analyse(path: str | Path) -> dict[str, Any]:
         total = float(psd.sum())
         out["centroid_hz"] = round(float((fr * psd).sum() / total)) if total > 0 else None
         out["low_end_pct"] = round(100 * float(psd[fr < 120].sum()) / total, 1) if total > 0 else None
-    hit = percussive(y)
+    hit = percussive(y) or drum_named(path)
     hints = name_hints(Path(path).stem)
     bpm, conf, onsets = tempo(y, duration)
     out.update(bpm=bpm, bpm_confidence=conf, onsets=onsets, bpm_source="audio" if bpm else None)
-    if hints.get("bpm") and duration >= 1.5 and not hit:
+    if hints.get("bpm") and duration >= 1.5:
         out.update(bpm=hints["bpm"], bpm_source="name")  # the pack's own label beats an estimate
     cv = chroma(y)
     k, r = key_of(cv) if duration >= KEY_MIN_S and not hit else (None, 0.0)  # hits carry no key
@@ -226,7 +255,7 @@ def analyse(path: str | Path) -> dict[str, Any]:
     if hints.get("key") and not hit:
         out.update(key=hints["key"], key_source="name")
     # loop: a steady tempo; one-shot: a hit, or anything under 2 s; sustained: longer, without a beat (pads, chords)
-    if hit:
+    if hit and not (out["bpm"] and onsets >= 4):  # a drum loop is still a loop
         out["kind"] = "one-shot"
     elif out["bpm"] and duration >= 1.5 and (onsets >= 4 or out["bpm_source"] == "name"):
         out["kind"] = "loop"
@@ -370,11 +399,11 @@ def find(bpm: float | None = None, bpm_tolerance: float = 4.0, half_double: bool
         if bpm is not None:
             if not v.get("bpm"):
                 continue
-            cands = [v["bpm"]] + ([v["bpm"] / 2, v["bpm"] * 2] if half_double else [])
-            dist = min(abs(c - bpm) for c in cands)
+            cands = [(v["bpm"], 0.0)] + ([(v["bpm"] / 2, 0.4), (v["bpm"] * 2, 0.4)] if half_double else [])
+            dist, penalty = min((abs(c - bpm), pen) for c, pen in cands)
             if dist > bpm_tolerance:
                 continue
-            score += 1.0 - dist / (bpm_tolerance + 1e-9) * 0.5
+            score += 1.0 - dist / (bpm_tolerance + 1e-9) * 0.5 - penalty  # half / double time after the real tempo
         if want_key is not None:
             km = _key_match(v.get("key"), want_key, relative)
             if km == 0:

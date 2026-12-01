@@ -2356,6 +2356,8 @@ def test_samples_and_sounds() -> None:
         assert SM.name_hints("Cymatics - 86 BPM A Min Piano") == {"bpm": 86.0, "key": "A minor"}
         assert SM.name_hints("170BPM_切片") == {"bpm": 170.0} and SM.name_hints("Kick Garage 2 V1") == {}
         assert SM.name_hints("Pad - C#") == {}  # no mode written: no key guessed
+        assert [SM.drum_named(x) for x in ("D:/Drums/Cymbal/Cymbal Gothik 2.wav", "D:/Kick/Kick Davis 2.wav", "D:/鼓/底鼓 1.wav",
+                                           "D:/Keys/Rhodes Am.wav", "D:/Loops/Tomorrow.wav")] == [True, True, True, False, False]
         wavfile.write(root / "Loops/flat_beat 100 BPM F#m.wav", fs, np.stack([beat(100, 8)] * 2, axis=1).astype(np.float32))
         named = SM.analyse(root / "Loops/flat_beat 100 BPM F#m.wav")
         assert named["bpm"] == 100.0 and named["bpm_source"] == "name" and named["key"] == "F# minor", named
