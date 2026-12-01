@@ -500,6 +500,9 @@ def summarize(dp: DawProject | None, midi: dict[str, Any] | None, tempo: TempoMa
 # ------------------------------------------------------------ Cubase side --
 
 class ArrangementOps:
+    STEADY_S = 1.0         # an export counts as written once its size stays put this long
+    LOCATE_WAIT_S = 0.15   # Cubase moves the cursor ~50 ms after a locate command; longer = it did not move
+
     def __init__(self, pm: "ProjectOps") -> None:
         from cubase_ai_bridge.project import ProjectError
 
@@ -578,7 +581,7 @@ class ArrangementOps:
                 size = path.stat().st_size
                 if size != last:
                     last, since = size, time.monotonic()
-                elif size > 0 and time.monotonic() - since >= 1.0 and valid(path) and self.desk.file_released(path):
+                elif size > 0 and time.monotonic() - since >= self.STEADY_S and valid(path) and self.desk.file_released(path):
                     return answered
             elif time.monotonic() - t0 > 10 and any(d.hwnd == picker.hwnd for d in self.desk.dialogs()):
                 raise self.Error(f"{why}: the save picker is still open (path refused?)", {"path": str(path)})
@@ -607,13 +610,13 @@ class ArrangementOps:
         types = ops.direct.CHANNEL_TYPES
         return [(r["title"], types.get(r["tname"].lower(), r["tname"].lower())) for r in ops.direct.tree(root, depth=1)[1:]]
 
-    @staticmethod
-    def _after(ops: Any, command: str, read: Any, timeout: float = 0.15) -> Any:
+    @classmethod
+    def _after(cls, ops: Any, command: str, read: Any, timeout: float | None = None) -> Any:
         """Run a locate command and return read(transport) once it changes, or after timeout: it did not move
         (the transport follows a locate command within ~50 ms)."""
         before = read(ops.transport())
         ops.run_command(command)
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + (cls.LOCATE_WAIT_S if timeout is None else timeout)
         while True:
             now = read(ops.transport())
             if now != before or time.monotonic() > deadline:
@@ -641,6 +644,7 @@ class ArrangementOps:
 
         markers: list[dict[str, Any]] = []
         cycles: list[dict[str, Any]] = []
+        content_end = None
         try:
             self._after(ops, "Transport/Return to Zero", pos)
             walk: list[str] = []
@@ -654,6 +658,7 @@ class ArrangementOps:
             remaining = set(walk)
             # The 'not moved' mark: the end of the last event (Goto End) unless a marker sits there, else 1.1.1.1.
             sentinel = self._after(ops, "Transport/Goto End", pos)
+            content_end = sentinel  # Locate Next Marker also stops at the end of the last event
             use_end = sentinel not in remaining
             if not use_end:
                 ops.set_transport(position="1. 1. 1.  1")
@@ -709,6 +714,7 @@ class ArrangementOps:
             ops.set_transport(position=tr0["position"], cycle_left=tr0["cycle_left"], cycle_right=tr0["cycle_right"])
         out: dict[str, Any] = {"markers": markers, "cycle_markers": cycles,
                                "markers_note": "marker names are not readable (tick 'Export Markers' in the MIDI export options to get them)"}
+        remaining.discard(content_end)
         if remaining:
             out["other_marker_positions"] = sorted(remaining, key=key)  # IDs above 9
         return out
@@ -854,6 +860,7 @@ class ArrangementOps:
                                                         [n["start"] for n in mt["notes"]])
             if parts:
                 timings["midi_parts_s"] = round(time.monotonic() - t3, 1)
+        self.last_tempo = tempo
         result = {"project": next(iter(self.desk.project_windows()), None), **summarize(
             dp, midi, tempo, mixer, tracks, from_bar, to_bar, notes, max_notes, parts)}
         marks = (midi["markers"] if midi else []) or dp.markers

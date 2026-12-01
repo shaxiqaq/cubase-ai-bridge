@@ -375,6 +375,35 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_edit_arrangement",
+        description=(
+            "Song structure on all tracks at once: action='insert_bars' (bar, bars: empty bars before `bar`, the "
+            "rest moves right), 'delete_bars' (from_bar..to_bar removed, the rest moves left), 'copy_bars' (from_bar.."
+            "to_bar copied to bar `to`; insert=true (default) first makes room there, false lays the copy over what is "
+            "there), 'move_bars' (moved to before bar `to`, as numbered before the move), 'add_marker' (bar, name; "
+            "to_bar makes a cycle marker). Markers move with inserted / deleted time. Copy / move split every track at "
+            "the range edges; notes crossing them would be cut in two, so the edit stops and lists them unless "
+            "allow_split=true. tracks=[...] (instrument / MIDI tracks) copies or moves notes only, without splitting "
+            "or shifting anything. Reads the arrangement before and after and checks every note, audio event and "
+            "marker (verify); dry_run=true only plans. ~30 s. Zone=yellow ([DESTRUCTIVE] for delete_bars / "
+            "move_bars; Edit/Undo reverts step by step)."
+        ),
+        inputSchema=_schema({
+            "action": {"type": "string", "enum": ["insert_bars", "delete_bars", "copy_bars", "move_bars", "add_marker"]},
+            "bar": {"type": "integer", "minimum": 1},
+            "bars": {"type": "integer", "minimum": 1},
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "to": {"type": "integer", "minimum": 1, "description": "Destination bar for copy / move."},
+            "insert": {"type": "boolean", "default": True},
+            "allow_split": {"type": "boolean", "default": False},
+            "name": {"type": "string", "description": "Marker name."},
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["action"]),
+    ),
+    Tool(
         name="cubase_edit_midi",
         description=(
             "Edits the notes already on an instrument or MIDI track whose start lies in from_bar..to_bar (to_bar "
@@ -660,7 +689,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
 }
 
 
@@ -717,6 +746,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                 return snaps.diff(str(args["a"]), args.get("b"))
             if name == "cubase_snapshot_restore":
                 return snaps.restore(str(args["name"]), bool(args.get("confirm", False)))
+        if name == "cubase_edit_arrangement":
+            from cubase_ai_bridge.structure import StructureOps
+
+            keys = ("bar", "bars", "from_bar", "to_bar", "to", "insert", "allow_split", "name", "tracks", "verify", "dry_run")
+            return StructureOps(pm).edit(str(args["action"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_edit_midi":
             from cubase_ai_bridge.midiedit import MidiEditOps
 

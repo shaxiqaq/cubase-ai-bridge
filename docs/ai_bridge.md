@@ -45,6 +45,7 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 |---|---|
 | `cubase_write_midi` | 从第 `bar` 小节起往乐器轨或 MIDI 轨写音符：和弦进行（`"Fmaj7 Em7 \| Dm7:2 G7:2 \| %"`，默认每个和弦一小节，`:数字` 是四分音符数，`%` 重复上一个；支持 maj7、m7、7、m9、add9、sus4、m7b5、dim7、13、斜杠和弦等），声部 `voicing` = smooth（自动选转位，手不乱跳）/ root / spread（根音低八度），`style` = block / arp / arp_down / pulse；贝斯 `bass` = `"roots"`、`"root_fifth"`（跟着和弦）或 `"F1:4 E1:2 r:2"`；鼓 `drums` = `{"kick": "x...x...", "snare": "....x...", "hat": "x.x.x.x."}`（每个字符一个十六分音符，x 普通、X 重音、o 轻、g 鬼音、. 休止，GM 鼓号）；`notes` 直接给音符 `[音高, 起点, 时值, 力度]`（四分音符为单位，从起始小节算）。`swing` 50–75（`swing_unit` 16 或 8），`repeat` 重复整块，`play_chords=false` 时和弦只用来生成贝斯。目标轨不存在时 `new_track="instrument"`/`"midi"` 新建（`instrument` 顺便装乐器）。写完读回逐个核对音符（`verify`）。`dry_run=true` 只生成不写入，`file` 另存 .mid。约 15–20 秒 |
 | `cubase_edit_midi` | 改乐器轨 / MIDI 轨上已有的音符：起点落在 `from_bar`–`to_bar`（不给 `to_bar` 就到结尾；`pitch_low`/`pitch_high` 再按音高缩小）的音。`action="modify"` 时可以同时给：`transpose` 移调半音、`quantize` 量化（`"1/16"`、`"1/8T"` 等，`strength` 强度 %，`quantize_ends` 连结尾一起）、`velocity` 设定 / `velocity_scale` 按 % 缩放 / `velocity_add` 加减、`humanize_timing`（± tick，480 = 一拍）/ `humanize_velocity` 人性化（`seed` 固定随机，可复现）、`length`（`"legato"` 连奏或四分音符数）/ `length_scale`；`action="delete"` 删掉；`action="replace"` 删掉后写入 `new={...}`（参数同 `cubase_write_midi`）。只重写含这些音的片段（控制器数据保留，自动化不动），写完整轨读回逐个核对。`dry_run=true` 只列出改前 / 改后。约 20 秒 |
+| `cubase_edit_arrangement` | 编曲结构，一次作用于所有轨：`insert_bars`（`bar` 前插入 `bars` 个空小节，后面右移）、`delete_bars`（删掉 `from_bar`–`to_bar`，后面左移）、`copy_bars`（复制到第 `to` 小节；`insert=true` 默认先腾出位置，`false` 叠在原有内容上）、`move_bars`（移到原来的第 `to` 小节之前）、`add_marker`（`bar` + `name`；给 `to_bar` 就是循环标记）。插入 / 删除时标记跟着移动。复制 / 移动先在范围边界切开所有轨；跨过边界的音会被切成两个，所以会先停下并列出它们，`allow_split=true` 才执行。`tracks=[...]`（乐器 / MIDI 轨）改为只按音符复制 / 移动，什么都不切、不移位。前后各读一遍编曲，逐个核对音符、音频事件和标记；`dry_run=true` 只给计划。约 30 秒 |
 
 **混音快照**（Windows，Cubase 15）
 
@@ -166,9 +167,22 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - 通过桥接录自动化可行：打开通道的"写入自动化"（tag 4013），播放时改音量，就录下了 28 个音量点（为以后的自动化工具做的验证）。
 - `cubase_read_arrangement` 现在也列出 MIDI 轨的片段：只选中这条轨，用 `Transport/Locate Next Event` 走一遍片段边界（约 0.1 秒一个边界），读完还原选中和光标。
 
+## 编曲结构实测（2026-12-01，测试曲02）
+
+- 各命令的作用先逐个试过（每次都撤销复原）：
+  - `Edit/Insert Silence`（左右定位点 = 新小节）：所有轨从左定位点起右移，跨过的片段 / 音频事件在那里切开（音不切），标记也右移。
+  - `Edit/Delete Time`：删掉这几小节，后面左移，标记也跟着；从前面伸进来的音保留。
+  - `Edit/Split Loop`：所有轨在两个定位点切开，**跨过的音会被切成两个**。
+  - `Edit/Select in Loop`：不先切开时，选中和范围重叠的**整个**片段（连范围之前的部分）；切开后正好是范围内。
+  - `Edit/Copy`（光标在段首）+ 光标到目标 + `Edit/Paste Relative to Cursor`：按原来的相对位置贴到各自的轨上。
+  - `Marker/Add and Edit Position Marker` 打开"标记"窗口，新标记的名字是一个真 Edit：`WM_SETTEXT` + 回车就命名了（保存后在工程文件里能找到这个名字），工具随后关掉窗口。
+- 结果（每次约 27–34 秒，大部分是前后两次读取）：加位置标记和循环标记（带名字）、在第 3 小节插入一小节、删掉它、把第 2–3 小节叠加复制到第 13 小节、复制第 3–4 小节到第 6 小节（先腾位置）、把第 2–3 小节移到第 15 小节、只把编辑C 的第 13–14 小节音符复制到第 20 小节、把它第 4 小节的音移到第 22 小节——每次读回都和预期一致，标记的移动也对（例如 5→3、9→11→9）。往音频轨上做"只按音符"复制被拒绝。
+- 扫标记时 `Locate Next Marker` 还会停在最后一个事件的结尾，那个位置不再被当成标记报出。
+
 ## 已知限制
 
 - **混音体检**：分轨靠逐条独奏导出，时间约等于轨数 × 单次导出；独奏时发往 FX 通道的效果声按 Cubase 自己的独奏规则处理。参考曲只读 WAV（MP3 等先转成 WAV）。掩蔽是按整段频谱能量的粗判（不分时间先后），提示“可能打架”的范围，最后要靠耳朵确认。
+- **编曲结构**：插入 / 删除 / 复制 / 移动作用于所有轨（包括音频）；只对部分轨做时只能按音符（乐器 / MIDI 轨）。速度、拍号变化跟不跟着移动没有验证过（API 碰不到速度轨）。复制时标记不跟着复制。标记名能写不能读。
 - **改 MIDI**：被重写的片段变成"从第一个音到最后一个音结尾"，片段名字和颜色不保留；Note Expression 等 MIDI 文件装不下的数据会丢失。同一条轨上本来就重叠的片段无法单独选中，工具会拒绝。一次编辑在 Cubase 里是好几步撤销（删片段、导入、移动、删临时轨）。
 - **写 MIDI**：新音符作为一个新片段加到目标轨，不会替换或删除那里原有的音符（重叠的片段会一起发声）。一次只写一条轨；钢琴、贝斯、鼓分几次调用。音符全部在 MIDI 通道 1。
 - **读工程内容**：

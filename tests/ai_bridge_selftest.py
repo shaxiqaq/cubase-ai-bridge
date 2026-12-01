@@ -30,6 +30,10 @@ from cubase_ai_bridge import protocol  # noqa: E402
 from cubase_ai_bridge.client import BridgeClient, BridgeTimeout  # noqa: E402
 from cubase_ai_bridge.ops import BridgeOps, OpError  # noqa: E402
 from cubase_ai_bridge.tools import handle_bridge_tool  # noqa: E402
+from cubase_ai_bridge.arrangement import ArrangementOps  # noqa: E402
+
+# The simulated Cubase answers at once: no need to wait as long as for the real one.
+ArrangementOps.STEADY_S, ArrangementOps.LOCATE_WAIT_S = 0.05, 0.03
 
 NCH, NOUT, NPAR = 64, 4, 64
 
@@ -1144,6 +1148,124 @@ class FakeComposeDesk(FakeArrangementDesk):
         return buf.getvalue()
 
 
+class FakeStructureDesk(FakeComposeDesk):
+    """Adds the time commands (as Cubase 15 does them, on every track): Insert Silence / Delete Time over the
+    locators (markers move along), Split Loop (parts and notes across the locators cut), Select in Loop, Copy and
+    Paste Relative to Cursor; markers added at the cursor / locators, named in the Markers window's Edit."""
+
+    MARKERS, MARKER_EDIT = 5950, 5953
+
+    def __init__(self, cubase: FakeCubase, project_dir: Path) -> None:
+        super().__init__(cubase, project_dir)
+        self.names: dict[str, str] = {}
+        self.marker_window = False
+        self.naming: str | None = None
+        self.clipboard: tuple[int, list[tuple[str, dict]]] | None = None
+
+    def _ticks(self, key: str) -> int:
+        return self.tm.parse_position(self.cubase.times[key])
+
+    def _shift_markers(self, fn) -> None:
+        self.markers = [self.tm.position(fn(self.tm.parse_position(m))) for m in self.markers
+                        if fn(self.tm.parse_position(m)) is not None]
+        self.cycles = [(self.tm.position(fn(self.tm.parse_position(a))), self.tm.position(fn(self.tm.parse_position(b))))
+                       for a, b in self.cycles if fn(self.tm.parse_position(a)) is not None and fn(self.tm.parse_position(b)) is not None]
+
+    def command(self, name: str) -> None:
+        import copy
+
+        cb, t = self.cubase, self.cubase.times
+        L, R = (self._ticks("cycL"), self._ticks("cycR")) if name.startswith("Edit/") else (0, 0)
+        if name == "Transport/Goto End":
+            ends = [p["end"] for parts in self.parts.values() for p in parts]
+            t["pos"] = self.tm.position(max(ends) if ends else 0)
+        elif name in ("Transport/Insert Marker", "Marker/Add and Edit Position Marker"):
+            self.markers.append(t["pos"])
+            if name.startswith("Marker/"):
+                self.marker_window, self.naming = True, t["pos"]
+        elif name in ("Transport/Insert Cycle Marker", "Marker/Add and Edit Cycle Marker"):
+            self.cycles.append((t["cycL"], t["cycR"]))
+            if name.startswith("Marker/"):
+                self.marker_window, self.naming = True, t["cycL"]
+        elif name == "Edit/Insert Silence":
+            d = R - L
+            for parts in self.parts.values():
+                for part in list(parts):
+                    if part["start"] < L < part["end"]:  # split there; notes stay with the left part
+                        right = {"start": L + d, "end": part["end"] + d, "events": [],
+                                 "notes": [(s + d, l, k, v) for s, l, k, v in part["notes"] if s >= L]}
+                        part["notes"] = [n for n in part["notes"] if n[0] < L]
+                        part["end"] = L
+                        parts.append(right)
+                    elif part["start"] >= L:
+                        part["start"] += d
+                        part["end"] += d
+                        part["notes"] = [(s + d, l, k, v) for s, l, k, v in part["notes"]]
+            self._shift_markers(lambda x: x + d if x >= L else x)
+        elif name == "Edit/Delete Time":
+            d = R - L
+            for parts in self.parts.values():
+                for part in list(parts):
+                    part["notes"] = [(s if s < L else s - d, l, k, v) for s, l, k, v in part["notes"] if not L <= s < R]
+                    part["start"] = part["start"] if part["start"] < L else max(L, part["start"] - d)
+                    part["end"] = part["end"] if part["end"] <= L else max(L, part["end"] - d)
+                    if part["end"] <= part["start"] or not part["notes"]:
+                        parts.remove(part)
+            self._shift_markers(lambda x: x if x < L else (None if x < R else x - d))
+        elif name == "Edit/Split Loop":
+            for parts in self.parts.values():
+                for part in list(parts):
+                    for cut in (L, R):
+                        if part["start"] < cut < part["end"]:
+                            notes = []
+                            for s, l, k, v in part["notes"]:
+                                notes += [(s, cut - s, k, v), (cut, s + l - cut, k, v)] if s < cut < s + l else [(s, l, k, v)]
+                            right = {"start": cut, "end": part["end"], "events": [], "notes": [n for n in notes if n[0] >= cut]}
+                            part["notes"], part["end"] = [n for n in notes if n[0] < cut], cut
+                            parts.append(right)
+                            part = right
+        elif name == "Edit/Select in Loop":
+            self.chosen = [(tr, part) for tr, parts in self.parts.items() for part in parts if part["start"] < R and part["end"] > L]
+        elif name == "Edit/Copy":
+            self.clipboard = (self.tm.parse_position(t["pos"]), [(tr, copy.deepcopy(part)) for tr, part in self.chosen])
+        elif name == "Edit/Paste Relative to Cursor" and self.clipboard:
+            off = self.tm.parse_position(t["pos"]) - self.clipboard[0]
+            for tr, part in self.clipboard[1]:
+                self.parts[tr].append({"start": part["start"] + off, "end": part["end"] + off, "events": [],
+                                       "notes": [(s + off, l, k, v) for s, l, k, v in part["notes"]]})
+        else:
+            super().command(name)
+
+    def top_windows(self) -> list:
+        wins = super().top_windows()
+        if self.marker_window:
+            wins.append((self.MARKERS, "标记 - AIBridge_Test", "Steinberg"))
+        return wins
+
+    def child_edit(self, hwnd: int, ctrl_id: int | None = None):
+        if hwnd == self.MARKERS and self.marker_window and self.naming is not None:
+            return self.MARKER_EDIT
+        return super().child_edit(hwnd, ctrl_id)
+
+    def set_text(self, hwnd: int, text: str) -> str:
+        if hwnd == self.MARKER_EDIT:
+            self._typed = text
+            return text
+        return super().set_text(hwnd, text)
+
+    def press(self, hwnd: int, vk: int) -> None:
+        if hwnd == self.MARKER_EDIT and vk == 0x0D:
+            self.names[self.naming], self.naming = self._typed, None
+        else:
+            super().press(hwnd, vk)
+
+    def close_window(self, hwnd: int) -> None:
+        if hwnd == self.MARKERS:
+            self.marker_window = False
+        else:
+            super().close_window(hwnd)
+
+
 ARRANGEMENT_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <Project version="1.0">
   <Application name="Cubase" version="15.0.30" />
@@ -1984,6 +2106,78 @@ def test_midiedit() -> None:
     print("  edit MIDI (transform, plans, parts rewritten under the cursor, controllers kept, read back) OK")
 
 
+def test_structure() -> None:
+    import tempfile
+
+    from cubase_ai_bridge import arrangement as AR
+    from cubase_ai_bridge import compose as C
+    from cubase_ai_bridge import structure as S
+    from cubase_ai_bridge.project import ProjectError, ProjectOps
+
+    tm = AR.TempoMap([(0, 120)])
+    bar = lambda n: tm.bar_start(n)  # noqa: E731
+    state = {"tracks": {"keys": {"notes": [(bar(2), bar(3), 60), (bar(3), bar(4) + 960, 64), (bar(5), bar(6), 67)], "clips": []},
+                        "audio": {"notes": [], "clips": [(bar(2), bar(4), "loop.wav")]}},
+             "markers": [bar(3), bar(6)], "cycles": [(bar(5), bar(7))]}
+    ins = S.expect_insert(state, bar(3), 1920)
+    assert [n[0] for n in ins["tracks"]["keys"]["notes"]] == [bar(2), bar(4), bar(6)] and ins["markers"] == [bar(4), bar(7)]
+    assert ins["tracks"]["audio"]["clips"] == [(bar(2), bar(3), "loop.wav"), (bar(4), bar(5), "loop.wav")] and ins["cycles"] == [(bar(6), bar(8))]
+    dele = S.expect_delete(state, bar(3), bar(4))
+    assert [n[0] for n in dele["tracks"]["keys"]["notes"]] == [bar(2), bar(4)] and dele["markers"] == [bar(5)], dele
+    assert dele["tracks"]["audio"]["clips"] == [(bar(2), bar(3), "loop.wav")], dele
+    assert S.crossing_notes(state, [bar(4)]) == [("keys", bar(3), bar(4) + 960, 64)]
+    cp = S.expect_copy(state, bar(3), bar(4), bar(9))
+    starts = sorted(n[0] for n in cp["tracks"]["keys"]["notes"])
+    assert starts == [bar(2), bar(3), bar(4), bar(5), bar(9)], starts  # the note across bar 4 is cut there
+    assert S.compare(cp, cp, tm) == [] and "keys: missing note E3 at 9. 1. 1.  0" in S.compare(cp, state, tm)
+
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        project = Path(tmp_name) / "AIBridge_Test"
+        project.mkdir()
+        desk = FakeStructureDesk(fake, project)
+        pm = ProjectOps(BridgeClient(transport_factory=fake), desk=desk)
+        C.ComposeOps(pm).write("Drums", bar=2, chords="C F G Am", verify=False)
+        st = S.StructureOps(pm)
+        fake.times.update(pos="4. 2. 1.  0", cycL="1. 1. 1.  0", cycR="3. 1. 1.  0")
+        r = st.edit("add_marker", bar=3, name="主歌")
+        assert r["ok"] and r["verified"] and desk.names == {"3. 1. 1.  0": "主歌"} and not desk.marker_window, r
+        r = st.edit("add_marker", bar=6, to_bar=7)
+        assert r["verified"] and r["cycle_marker"] == ["6. 1. 1.  0", "8. 1. 1.  0"], r
+        assert (fake.times["pos"], fake.times["cycL"], fake.times["cycR"]) == ("4. 2. 1.  0", "1. 1. 1.  0", "3. 1. 1.  0")
+        r = st.edit("insert_bars", bar=3, bars=2)
+        assert r["verified"] and desk.markers == ["5. 1. 1.  0"] and desk.cycles == [("8. 1. 1.  0", "10. 1. 1.  0")], (r, desk.markers)
+        assert sorted({n[0] // 1920 + 1 for n in desk.notes("Drums")}) == [2, 5, 6, 7], desk.notes("Drums")
+        r = st.edit("delete_bars", from_bar=3, to_bar=4)
+        assert r["verified"] and desk.markers == ["3. 1. 1.  0"] and sorted({n[0] // 1920 + 1 for n in desk.notes("Drums")}) == [2, 3, 4, 5]
+        r = st.edit("copy_bars", from_bar=2, to_bar=3, to=8, insert=False)
+        assert r["verified"] and sorted({n[0] // 1920 + 1 for n in desk.notes("Drums")}) == [2, 3, 4, 5, 8, 9], r
+        r = st.edit("move_bars", from_bar=8, to_bar=9, to=2)
+        assert r["verified"], r
+        assert sorted({n[0] // 1920 + 1 for n in desk.notes("Drums")}) == [2, 3, 4, 5, 6, 7], desk.notes("Drums")
+        count = len(desk.notes("Drums"))
+        r = st.edit("copy_bars", from_bar=2, to_bar=2, to=12, tracks=["Drums"])
+        assert r["verified"] and r["notes"] == {"Drums": 3} and len(desk.notes("Drums")) == count + 3, r
+        dry = st.edit("delete_bars", from_bar=2, to_bar=3, dry_run=True)
+        assert dry["dry_run"] and dry["notes_removed"] == 6 and len(desk.notes("Drums")) == count + 3
+        long = C.ComposeOps(pm)
+        long.write("Drums", bar=20, notes=[["C4", 2, 4, 90]], verify=False)  # bar 20 beat 3 .. bar 21 beat 3
+        for kw, needle in ((dict(action="copy_bars", from_bar=21, to_bar=21, to=30), "cross the range edges"),
+                           (dict(action="move_bars", from_bar=2, to_bar=5, to=3), "inside the bars to move"),
+                           (dict(action="insert_bars", bar=2), "needs bar and bars"),
+                           (dict(action="copy_bars", from_bar=2, to_bar=2, to=12, tracks=["Bass"]), "copies notes only"),
+                           (dict(action="spin"), "action is one of")):
+            try:
+                st.edit(**kw)
+            except ProjectError as e:
+                assert needle in str(e), (needle, str(e))
+            else:
+                raise AssertionError(needle)
+        r = st.edit("copy_bars", from_bar=21, to_bar=21, to=30, allow_split=True, insert=False)
+        assert r["verified"] and r["notes_split"] == 1, r
+    print("  song structure (insert / delete / copy / move bars, named markers, checked) OK")
+
+
 def test_mixcheck() -> None:
     import tempfile
 
@@ -2195,7 +2389,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_mixcheck, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_mixcheck, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0
