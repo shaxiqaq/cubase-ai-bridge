@@ -85,6 +85,7 @@ class FakeCubase:
                         1: [None] * 16, 2: [None] * 16}
         self.master_inserts = [Plugin("Maximizer", "Steinberg", [Param("Output", "gain")])] + [None] * 15
         self.selected = 0
+        self.untitled: set[int] = set()  # like Cubase: channels made by a MIDI import never get a title event
         self.v[("ch", 0, "sel")] = 1
         self.pos = {"is": 0, "io": 0}
         self.bank = {"is": 0, "io": 0}
@@ -181,7 +182,8 @@ class FakeCubase:
             self.emit(self.value_event("ch", prev, "sel", "p"))
             self.v[("ch", i, "sel")] = 1
             self.emit(self.value_event("ch", i, "sel", "p"))
-            self.emit({"t": "title", "g": "sel", "i": 0, "name": self.tracks[i]})
+            if i not in self.untitled:
+                self.emit({"t": "title", "g": "sel", "i": 0, "name": self.tracks[i]})
             self.refresh_view("is", old)
             return
         if g == "tr" and k == "stop":
@@ -207,7 +209,8 @@ class FakeCubase:
         elif op == "dump":
             self.emit(ack)
             for i, name in enumerate(self.tracks):
-                self.emit({"t": "title", "g": "ch", "i": i, "name": name})
+                if i not in self.untitled:
+                    self.emit({"t": "title", "g": "ch", "i": i, "name": name})
                 for k in ("vol", "pan", "mute", "solo", "rec", "mon", "sel"):
                     self.emit(self.value_event("ch", i, k, "d"))
             self.emit({"t": "title", "g": "out", "i": 0, "name": "Stereo Out"})
@@ -493,7 +496,12 @@ class FakeDirect:
                 if p.tag == 4000:
                     p.p = 1.0 if (obj == cid and on) else 0.0
         if on and cid != 9000:
-            self.cubase.selected = (cid - 500) // 100
+            cb = self.cubase
+            i = (cid - 500) // 100
+            if cb.selected != i:
+                cb.v[("ch", cb.selected, "sel")] = 0
+                cb.v[("ch", i, "sel")] = 1
+            cb.selected = i
 
     def route_send(self, cid: int, dest: int) -> None:
         """What 'Add Track To Selected: FX Channel' does to the selected channel: its first free send feeds dest."""
@@ -723,6 +731,10 @@ class FakeDesk:
         elif name == "Edit/Rename First Selected Track":
             self.edit_text = cb.tracks[cb.selected]
         elif name == "Project/Remove Selected Tracks":
+            if cb.direct is not None and cb.selected == len(cb.tracks) - 1:  # like Cubase: the channel object goes too
+                cid = 500 + cb.selected * 100
+                if cid in cb.direct.nodes[199]["children"]:
+                    cb.direct.nodes[199]["children"].remove(cid)
             tracks = [t for n, t in enumerate(cb.tracks) if n != cb.selected]
             self._set_tracks(tracks, 0)
         elif name == "Project/Duplicate Tracks":
@@ -872,6 +884,7 @@ class FakeMediaDesk(FakeDesk):
         i = len(cb.tracks)
         cb.direct._channel(500 + i * 100, "MidiChannel", stem)
         cb.tracks.append(stem)  # like Cubase: no title event for a channel created by a MIDI import
+        cb.untitled.add(i)
         for k in ("vol", "pan", "mute", "solo", "rec", "mon", "sel"):
             cb.v.setdefault(("ch", i, k), 0.7 if k == "vol" else 0.0)
 
@@ -1062,6 +1075,7 @@ class FakeComposeDesk(FakeArrangementDesk):
             i = len(cb.tracks)
             cb.direct._channel(500 + i * 100, "MidiChannel", name)
             cb.tracks.append(name)  # like Cubase: no title event for a channel created by a MIDI import
+            cb.untitled.add(i)
             for k in ("vol", "pan", "mute", "solo", "rec", "mon", "sel"):
                 cb.v.setdefault(("ch", i, k), 0.7 if k == "vol" else 0.0)
             notes, events, now, open_ = [], [], 0, {}
@@ -1667,6 +1681,37 @@ def test_channel_strip() -> None:
     _, ops14 = make()
     _fails(lambda: ops14.strip, "Cubase 15.0.20")
     print("  channel strip (filter / EQ / strip modules / sends / FX + group buses / rename) OK")
+
+
+def test_untitled_channels() -> None:
+    """A track made by a MIDI import never gets a name from Cubase: found, listed, selected and removed anyway."""
+    import tempfile
+
+    from cubase_ai_bridge.media import MediaOps
+    from cubase_ai_bridge.project import ProjectOps
+
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        project = Path(tmp_name) / "AIBridge_Test"
+        project.mkdir()
+        desk = FakeMediaDesk(fake, project)
+        notes = Path(tmp_name) / "Imported.mid"
+        notes.write_bytes(b"MThd")
+        MediaOps(ProjectOps(BridgeClient(transport_factory=fake), desk=desk)).import_midi(str(notes))
+        client = BridgeClient(transport_factory=fake)  # a fresh connection: the bank has no name for it
+        pm = ProjectOps(client, desk=desk)
+        ops = pm._ops()
+        assert not ops.st.title("ch", 3)
+        listed = [t["name"] for t in ops.list_channels()["tracks"]]
+        assert listed == ["Bass", "钢琴 Piano", "Drums", "Imported"], listed
+        client2 = BridgeClient(transport_factory=fake)
+        ops2 = ProjectOps(client2, desk=desk)._ops()
+        assert ops2.resolve("Imported").i == 3  # filled in on the miss
+        r = ops2.select(ops2.resolve("Imported"))
+        assert r["ok"] and fake.selected == 3 and fake.direct.pmap[800][-1].p == 1.0, r
+        r = ProjectOps(client2, desk=desk).remove_track("Imported", confirm=True)
+        assert r["ok"] and "Imported" not in r["tracks"], r
+    print("  channels without a name from Cubase (MIDI import): listed, resolved, selected, removed OK")
 
 
 def test_media() -> None:
@@ -2308,12 +2353,23 @@ def test_samples_and_sounds() -> None:
         assert h["kind"] == "one-shot" and h["key"] is None and h["bpm"] is None, h
         n = SM.analyse(root / "noise.wav")
         assert n["bpm"] is None and n["key"] is None and n["centroid_hz"] > 3000, n
+        assert SM.name_hints("Cymatics - 86 BPM A Min Piano") == {"bpm": 86.0, "key": "A minor"}
+        assert SM.name_hints("170BPM_切片") == {"bpm": 170.0} and SM.name_hints("Kick Garage 2 V1") == {}
+        assert SM.name_hints("Pad - C#") == {}  # no mode written: no key guessed
+        wavfile.write(root / "Loops/flat_beat 100 BPM F#m.wav", fs, np.stack([beat(100, 8)] * 2, axis=1).astype(np.float32))
+        named = SM.analyse(root / "Loops/flat_beat 100 BPM F#m.wav")
+        assert named["bpm"] == 100.0 and named["bpm_source"] == "name" and named["key"] == "F# minor", named
+        tail = 0.002 * np.sin(2 * np.pi * 55 * np.arange(fs * 3) / fs)
+        long_kick = np.concatenate([beat(120, 1)[: fs // 3], tail])
+        wavfile.write(root / "long_kick.wav", fs, np.stack([long_kick] * 2, axis=1).astype(np.float32))
+        lk = SM.analyse(root / "long_kick.wav")
+        assert lk["kind"] == "one-shot" and lk["key"] is None, lk  # a hit with a long, quiet tail
         assert [SM.parse_key(x) for x in ("Am", "A minor", "f#m", "Bb", "Eb major")] == \
             [(9, "minor"), (9, "minor"), (6, "minor"), (10, "major"), (3, "major")]
 
         idx = Path(tmp_name) / "samples.json"
         r = SM.index_folders([str(root)], path=idx)
-        assert r["analysed"] == 6 and r["failed"] == 0 and r["files_in_index"] == 6, r
+        assert r["analysed"] == 8 and r["failed"] == 0 and r["files_in_index"] == 8, r
         assert SM.index_folders([str(root)], path=idx)["analysed"] == 0  # nothing changed: nothing analysed again
         (root / "noise.wav").unlink()
         assert SM.index_folders([str(root)], path=idx)["removed"] == 1
@@ -2321,11 +2377,12 @@ def test_samples_and_sounds() -> None:
         def names(**kw):
             return [Path(x["file"]).name for x in SM.find(path=idx, **kw)["results"]]
 
+        assert names(key="F#m", relative=False) == ["flat_beat 100 BPM F#m.wav"]
         assert names(bpm=84) == ["dusty_85.wav"] and names(bpm=60, bpm_tolerance=1) == ["fast_120.wav"]  # half time
         assert names(bpm=60, bpm_tolerance=1, half_double=False) == []
         assert names(key="C major") == ["c_pad.wav", "am_keys.wav"] and names(key="Am", relative=False) == ["am_keys.wav"]
-        assert names(kind="one-shot") == ["hit.wav"] and names(words="loops dusty") == ["dusty_85.wav"]
-        assert names(max_s=4) == ["hit.wav"]
+        assert names(kind="one-shot") == ["hit.wav", "long_kick.wav"] and names(words="loops dusty") == ["dusty_85.wav"]
+        assert names(max_s=4) == ["hit.wav", "long_kick.wav"]
         try:
             SM.index_folders([str(root / "nope")], path=idx)
         except ValueError as e:
@@ -2494,7 +2551,7 @@ def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_mixcheck, test_samples_and_sounds, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_mixcheck, test_samples_and_sounds, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

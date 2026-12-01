@@ -10,6 +10,8 @@ Analysis (own code, numpy / scipy), on the first 30 s of a file, mono, resampled
 - Key (files of 1 s and longer): chroma from an 8192-point STFT (55 Hz .. 2 kHz, each bin to its pitch class), summed over time and correlated
   with the Krumhansl-Kessler major / minor profiles in all twelve rotations; a weak best match (r < 0.6) gives none,
   and a sound dominated by one pitch class gets a note instead (e.g. an 808's root).
+- File names win where sample packs label them ('86 BPM A Min', '170BPM', 'F#m'): bpm_source / key_source say
+  which one an entry carries. A sound with 85 % of its energy in the first 0.4 s is a hit (one-shot, no key).
 - Brightness: spectral centroid (Hz); low end: share of the energy below 120 Hz; loudness: BS.1770 integrated
   LUFS (cubase_analyze_audio's code) when the file is long enough.
 """
@@ -34,6 +36,7 @@ FLATS = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#", "Cb": "B", 
 MAJOR = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
 MINOR = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
 KEY_MIN_R = 0.6
+ANALYSIS_VERSION = 2  # entries analysed by another version are analysed again
 TEMPO_MIN_CONF = 0.3
 KEY_MIN_S = 1.0
 NOTE_SHARE = 0.4  # one pitch class this dominant: a single note (an 808, a bass hit), not a key
@@ -166,6 +169,38 @@ def key_of(chroma_vec: Any) -> tuple[str | None, float]:
     return best[0], round(best[1], 2)
 
 
+NAME_BPM = re.compile(r"(?i)(?<![\d.])(\d{2,3}(?:\.\d+)?)\s*-?\s*bpm")
+NAME_KEY = re.compile(r"(?<![A-Za-z0-9])([A-G])\s?(#|b|♯|♭)?\s*-?\s*((?i:maj(?:or)?|min(?:or)?)|m)(?![A-Za-z])")
+
+
+def name_hints(name: str) -> dict[str, Any]:
+    """Tempo and key that sample packs write into file names ('86 BPM A Min Piano', '170BPM_...', 'Bb maj')."""
+    out: dict[str, Any] = {}
+    m = NAME_BPM.search(name)
+    if m and 40 <= float(m.group(1)) <= 250:
+        out["bpm"] = float(m.group(1))
+    k = NAME_KEY.search(name)
+    if k:
+        acc = {"♯": "#", "♭": "b"}.get(k.group(2) or "", k.group(2) or "")
+        mode = "minor" if k.group(3).casefold().startswith("mi") or k.group(3) == "m" else "major"
+        try:
+            pc, _ = parse_key(k.group(1) + acc)
+            out["key"] = f"{NAMES[pc]} {mode}"
+        except ValueError:
+            pass
+    return out
+
+
+def percussive(y: Any) -> bool:
+    """Most of the energy in the first 0.4 s: a hit (a kick with a long tail is still a one-shot)."""
+    np = _np()[0]
+    if y.size == 0:
+        return False
+    e = y.astype(np.float64) ** 2
+    total = float(e.sum())
+    return total > 0 and float(e[: int(0.4 * RATE)].sum()) / total >= 0.85
+
+
 def analyse(path: str | Path) -> dict[str, Any]:
     np, signal, _ = _np()
     x, rate = read_audio(path)
@@ -179,13 +214,24 @@ def analyse(path: str | Path) -> dict[str, Any]:
         total = float(psd.sum())
         out["centroid_hz"] = round(float((fr * psd).sum() / total)) if total > 0 else None
         out["low_end_pct"] = round(100 * float(psd[fr < 120].sum()) / total, 1) if total > 0 else None
+    hit = percussive(y)
+    hints = name_hints(Path(path).stem)
     bpm, conf, onsets = tempo(y, duration)
-    out.update(bpm=bpm, bpm_confidence=conf, onsets=onsets)
+    out.update(bpm=bpm, bpm_confidence=conf, onsets=onsets, bpm_source="audio" if bpm else None)
+    if hints.get("bpm") and duration >= 1.5 and not hit:
+        out.update(bpm=hints["bpm"], bpm_source="name")  # the pack's own label beats an estimate
     cv = chroma(y)
-    k, r = key_of(cv) if duration >= KEY_MIN_S else (None, 0.0)  # a hit or a stab is too short to carry a key
-    out.update(key=k, key_r=r, note=note_of(cv))
-    # loop: a steady tempo; one-shot: a hit / stab under 2 s; sustained: longer, without a beat (pads, chords, textures)
-    out["kind"] = "loop" if bpm and duration >= 1.5 and onsets >= 4 else ("one-shot" if duration < 2.0 else "sustained")
+    k, r = key_of(cv) if duration >= KEY_MIN_S and not hit else (None, 0.0)  # hits carry no key
+    out.update(key=k, key_r=r, note=note_of(cv), key_source="audio" if k else None)
+    if hints.get("key") and not hit:
+        out.update(key=hints["key"], key_source="name")
+    # loop: a steady tempo; one-shot: a hit, or anything under 2 s; sustained: longer, without a beat (pads, chords)
+    if hit:
+        out["kind"] = "one-shot"
+    elif out["bpm"] and duration >= 1.5 and (onsets >= 4 or out["bpm_source"] == "name"):
+        out["kind"] = "loop"
+    else:
+        out["kind"] = "one-shot" if duration < 2.0 else "sustained"
     if duration >= 0.4:
         try:
             out["lufs"] = A.loudness(x[: int(rate * MAX_SECONDS)], rate)["integrated_lufs"]
@@ -242,7 +288,8 @@ def index_folders(folders: list[str], max_seconds: float = 120.0, path: Path | N
                     continue
                 seen.add(full)
                 old = files.get(full)
-                if not old or old.get("mtime") != st.st_mtime or old.get("size") != st.st_size:
+                if (not old or old.get("mtime") != st.st_mtime or old.get("size") != st.st_size
+                        or old.get("v") != ANALYSIS_VERSION):
                     todo.append((full, st.st_mtime, st.st_size))
     gone = [f for f in files if any(f.startswith(r + os.sep) or f == r for r in roots) and f not in seen]
     for f in gone:
@@ -252,9 +299,9 @@ def index_folders(folders: list[str], max_seconds: float = 120.0, path: Path | N
         if time.monotonic() - t0 > max_seconds:
             break
         try:
-            files[full] = {"mtime": mtime, "size": size, **analyse(full)}
+            files[full] = {"mtime": mtime, "size": size, "v": ANALYSIS_VERSION, **analyse(full)}
         except Exception as e:  # noqa: BLE001 - unreadable or unusual files are listed, not fatal
-            files[full] = {"mtime": mtime, "size": size, "error": str(e)[:200]}
+            files[full] = {"mtime": mtime, "size": size, "v": ANALYSIS_VERSION, "error": str(e)[:200]}
             failed.append(full)
         done += 1
         if done % 50 == 0:

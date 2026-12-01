@@ -48,7 +48,8 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Lists MixConsole channels with full names (any language) and Cubase's own displays: volume "
             "(e.g. '-6.02 dB'), pan, mute, solo, record enable, monitor, selected; plus output channels "
-            "(main out = output 1). Up to 64 channels. Read-only, zone=green."
+            "(main out = output 1). Up to 64 channels; with all 64 in use, beyond_bank lists the rest (name, type). "
+            "Names Cubase never sends (tracks made by a MIDI import) come from the mixer tree. Read-only, zone=green."
         ),
         inputSchema=_schema({"include_empty": {"type": "boolean", "default": False}}),
     ),
@@ -318,7 +319,8 @@ BRIDGE_TOOLS: list[Tool] = [
     Tool(
         name="cubase_index_samples",
         description=(
-            "Analyses the WAV / AIFF files below the given folders (no Cubase needed): tempo (BPM, snapped for loops cut "
+            "Analyses the WAV / AIFF files below the given folders (no Cubase needed; tempo and key written in file names "
+            "such as '86 BPM A Min' win over the estimate): tempo (BPM, snapped for loops cut "
             "to whole beats), key (or the note of a single-note sound), loop / one-shot / sustained, length, loudness "
             "(LUFS), brightness (spectral centroid), low end. Results are kept in %LOCALAPPDATA%\\CubaseAIBridge\\"
             "samples.json; unchanged files are not analysed again. max_seconds limits one call (call again to go on). "
