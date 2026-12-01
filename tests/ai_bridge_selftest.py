@@ -3137,24 +3137,31 @@ def test_round3() -> None:
     rows = AM.chords_per_window(np.stack([chords_audio] * 2, 1), sr, [0, 2 * sr, 4 * sr])
     assert [r["chord"] for r in rows] == ["Am7", "Dm7"], rows
     assert HA.key_of(AM.weights_of_chords(rows, [1, 1]))["key"] in ("A minor", "C major", "D minor", "F major")
-    # side-chain-style ducking: a dip at every trigger note, a dip that is not back up continues from where it is
-    from cubase_ai_bridge.automation import AutomationOps
+    # side-chain-style ducking: a dip at every hit, a dip that is not back up continues from where it is
+    from cubase_ai_bridge.audiomidi import onsets
+    from cubase_ai_bridge.automation import duck_points
 
-    class _Arr:
-        def track_content(self, ops: Any, name: str, with_parts: bool = True) -> dict[str, Any]:
-            return {"notes": [{"start": t, "end": t + 60, "key": 36} for t in (0, 480, 960, 1440)] +
-                             [{"start": 240, "end": 300, "key": 42}]}
-
-    au = AutomationOps.__new__(AutomationOps)
-    au.arr = _Arr()
     t120 = AR.TempoMap([(0, 120)])
-    pts = au._duck_points(None, {"trigger": "Kick", "from": 0, "to": -12, "release": "1/8", "keys": [36]}, t120, 0, 1920)
+    pts = duck_points([0, 480, 960, 1440], {"from": 0, "to": -12, "release": "1/8"}, t120, 0, 1920)
     ticks = [(t120.parse_position(p), v) for p, v in pts]
     assert (0, -12.0) in ticks and (240, 0.0) in ticks and (480, -12.0) in ticks and ticks[-1][0] == 1919, ticks
     assert (475, 0.0) in ticks, ticks  # 5 ms (4.8 ticks at 120 BPM) before the second hit, back up
-    fast = au._duck_points(None, {"trigger": "Kick", "from": 0, "to": -12, "release": "1/2"}, t120, 0, 1920)
-    mid = [(t120.parse_position(p), v) for p, v in fast]
+    mid = [(t120.parse_position(p), v) for p, v in duck_points([0, 240, 480, 960, 1440], {"from": 0, "to": -12, "release": "1/2"},
+                                                               t120, 0, 1920)]
     assert (235, -9.062) in mid and (955, -6.062) in mid, mid  # the next hit comes mid-recovery
+    # onsets in audio: four kicks (decaying 60 Hz bursts) among hats (noise bursts)
+    rng = np.random.default_rng(1)
+    sig = np.zeros(sr * 2)
+    for k in range(4):
+        i0 = int(k * 0.5 * sr)
+        tt = np.arange(int(0.2 * sr)) / sr
+        sig[i0:i0 + len(tt)] += np.sin(2 * np.pi * 60 * tt) * np.exp(-tt * 20)
+        j0 = i0 + int(0.25 * sr)
+        sig[j0:j0 + 2400] += 0.3 * rng.standard_normal(2400) * np.exp(-np.arange(2400) / 300)
+    kicks = onsets(sig, sr, "low")
+    assert len(kicks) == 4 and all(abs(t - e) < 0.012 for t, e in zip(kicks, (0.0, 0.5, 1.0, 1.5))), kicks
+    assert len(onsets(sig, sr, "high")) >= 4
+
     # drum loops from one-shots: picking by whole words, hits mixed at their sample positions
     from cubase_ai_bridge import drumloop as DL
 

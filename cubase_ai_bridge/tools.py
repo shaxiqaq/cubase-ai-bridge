@@ -60,11 +60,13 @@ _AUTOMATION_CURVE = {
 
 
 _DUCK = {"duck": {"type": "object", "properties": {
-    "trigger": {"type": "string", "description": "Instrument / MIDI track whose notes trigger the dips (the kick)."},
+    "trigger": {"type": "string", "description": "Track whose notes (instrument / MIDI) or hits (audio) trigger the dips."},
     "from": {"type": "number"}, "to": {"type": "number"},
     "attack": {"type": ["string", "number"], "description": "'5ms' (default) or a note value before each hit."},
     "hold": {"type": ["string", "number"]}, "release": {"type": ["string", "number"], "description": "'1/8' default."},
-    "keys": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Only these trigger pitches."}},
+    "keys": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Only these trigger pitches."},
+    "band": {"type": "string", "enum": ["low", "mid", "high", "all"],
+             "description": "Audio trigger tracks: the band whose hits count (low = kick, default)."}},
     "required": ["trigger", "from", "to"], "additionalProperties": False,
     "description": "Side-chain-style ducking without a side-chain: a dip from `from` to `to` at every trigger note."}}
 _CONTROLLERS = {

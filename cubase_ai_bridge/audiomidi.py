@@ -134,6 +134,45 @@ def melody(x: Any, rate: int) -> list[dict[str, Any]]:
     return out
 
 
+BANDS = {"low": (None, 150.0), "mid": (150.0, 4000.0), "high": (5000.0, None), "all": (None, None)}
+
+
+def onsets(x: Any, rate: int, band: str = "low", min_gap_s: float = 0.06) -> list[float]:
+    """Hit times (s) in a mono / multichannel signal: the band's 5 ms energy envelope, its rises above a threshold
+    (mean + 1.5 sd of the rises), at least min_gap_s apart. band: low (kick), mid, high (hats), all."""
+    np = _np()
+    from scipy import signal
+
+    if band not in BANDS:
+        raise ValueError(f"band is one of {', '.join(BANDS)}")
+    mono = x.mean(axis=1) if x.ndim == 2 else x
+    lo, hi = BANDS[band]
+    if lo and hi:
+        sos = signal.butter(4, [lo, hi], btype="bandpass", fs=rate, output="sos")
+    elif hi:
+        sos = signal.butter(4, hi, btype="lowpass", fs=rate, output="sos")
+    elif lo:
+        sos = signal.butter(4, lo, btype="highpass", fs=rate, output="sos")
+    else:
+        sos = None
+    y = signal.sosfilt(sos, mono) if sos is not None else mono
+    hop = max(1, int(rate * 0.005))
+    n = len(y) // hop
+    if n < 3:
+        return []
+    env = np.sqrt(np.mean(y[:n * hop].reshape(n, hop) ** 2, axis=1))
+    # linear energy rises (silence before the start): loud hits stand out, leakage in a quiet band does not
+    rise = np.maximum(0, np.diff(env, prepend=0.0))
+    thr = 0.15 * float(np.max(rise)) if len(rise) else 0.0
+    hits: list[float] = []
+    for k in range(0, n - 1):
+        if rise[k] > thr and rise[k] >= (rise[k - 1] if k else 0) and rise[k] >= rise[k + 1]:
+            t = k * hop / rate
+            if not hits or t - hits[-1] >= min_gap_s:
+                hits.append(t)
+    return hits
+
+
 def weights_of_notes(notes: list[dict[str, Any]]) -> list[float]:
     w = [0.0] * 12
     for n in notes:
@@ -204,6 +243,45 @@ class AudioMidiOps:
         self.edit = AudioEditOps(pm)
         self.arr = self.edit.arr
         self.Error = self.edit.Error
+
+    def hits(self, ops: Any, track: str, start: int, end: int, band: str = "low") -> list[int]:
+        """Onset ticks of an audio track's events within [start, end) (the band's energy rises)."""
+        from cubase_ai_bridge.analysis import read_wav
+
+        exp = self.arr._exports(ops, keep_files=True)
+        try:
+            tempo = exp["tempo"]
+            clips = [c for c in self.edit._clips(exp["dp"]).get(track, []) if c["end"] > start and c["start"] < end]
+            out: list[int] = []
+            with zipfile.ZipFile(exp["files"][0]) as z:
+                names = z.namelist()
+                for c in clips:
+                    member = next((n for n in names if n.startswith("audio/") and Path(n).name == (c.get("files") or [""])[0]), None)
+                    if member is None or not member.casefold().endswith((".wav", ".wave")):
+                        continue
+                    tmp = self.arr._temp(".wav")
+                    tmp.write_bytes(z.read(member))
+                    try:
+                        x, rate, _ = read_wav(tmp)
+                    finally:
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+                    sec0 = tempo.ticks_to_seconds(c["start"])
+                    a = max(0, round(float(c.get("source_offset_s") or 0) * rate))
+                    length = float(c.get("audio_s") or (tempo.ticks_to_seconds(c["end"]) - sec0))
+                    for t in onsets(x[a:a + round(length * rate)], rate, band):
+                        tick = round(tempo.seconds_to_ticks(sec0 + t))
+                        if start <= tick < end:
+                            out.append(tick)
+            return sorted(set(out))
+        finally:
+            for f in exp["files"]:
+                try:
+                    Path(f).unlink()
+                except OSError:
+                    pass
 
     def run(self, track: str, at: Any, mode: str = "melody", per: str = "bar", write_to: str | None = None,
             new_track: str | None = None, instrument: str | None = None, quantize: Any = None) -> dict[str, Any]:
