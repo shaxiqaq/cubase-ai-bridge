@@ -2843,11 +2843,208 @@ def test_automation() -> None:
     print("  automation OK (curves, viewer slots, write + verify + retry, read, errors)")
 
 
+def _cpr_member(name: str) -> bytes:
+    raw = name.encode("ascii") + b"\x00"
+    return struct.pack(">I", len(raw)) + raw
+
+
+def _cpr_int(name: str, value: int) -> bytes:
+    return _cpr_member(name) + b"\x00\x01" + struct.pack(">q", value)
+
+
+def _cpr_bin(name: str, data: bytes) -> bytes:
+    return _cpr_member(name) + b"\x00\x02\x00\x07" + struct.pack(">I", len(data)) + data
+
+
+def _cpr_box(name: str, *children: bytes) -> bytes:
+    return _cpr_member(name) + b"\x00\x02\x00\x06" + struct.pack(">I", len(children)) + b"".join(children)
+
+
+def _cpr_str(name: str, text: str) -> bytes:
+    raw = text.encode("utf-8") + b"\x00"
+    return _cpr_member(name) + b"\x00\x08" + struct.pack(">I", len(raw)) + raw
+
+
+def _vstpreset(class_id: str, chunks: dict[str, bytes]) -> bytes:
+    body = b"".join(chunks.values())
+    head = b"VST3" + struct.pack("<i", 1) + class_id.encode("ascii") + struct.pack("<q", 48 + len(body))
+    entries, off = b"", 48
+    for tag, data in chunks.items():
+        entries += tag.encode("ascii") + struct.pack("<qq", off, len(data))
+        off += len(data)
+    return head + body + b"List" + struct.pack("<i", len(chunks)) + entries
+
+
+def test_round2() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import arrangement as AR
+    from cubase_ai_bridge import audioedit as AE
+    from cubase_ai_bridge import chords as CH
+    from cubase_ai_bridge import mastertrack as MT
+    from cubase_ai_bridge import presets as PR
+    from cubase_ai_bridge.projectfile import CprPatch, ProjectFileError, int_values
+
+    # tempo ramps: linear in ticks, exact seconds (Cubase: 134 -> 100 over 4 bars plays 8.2636 s)
+    tm = AR.TempoMap([(0, 134), (7680, 100, True)])
+    assert tm.bpm_at(3840) == 117.0 and tm.bpm_at(9000) == 100.0
+    assert abs(tm.ticks_to_seconds(7680) - 8.263612629538) < 1e-9, tm.ticks_to_seconds(7680)
+    for t in (0, 999, 3840, 7680, 12000):
+        assert abs(tm.seconds_to_ticks(tm.ticks_to_seconds(t)) - t) < 1e-6
+    assert tm.changes()["tempo"] == [{"position": "5. 1. 1.  0", "bpm": 100.0, "ramp": True}]
+    assert AR.TempoMap([(0, 120), (0, 90)]).bpm == 90  # the later event at a tick wins
+
+    # master track file: parse (active tracks only), write, plan
+    smt = MT.master_xml([(0, 128.0, False), (7680, 90.0, True)], [(1, 4, 4), (7, 6, 8)])
+    m = MT.parse_master(smt)
+    assert m["tempos"] == [(0, 128.0, False), (7680, 90.0, True)] and m["signatures"] == [(1, 4, 4), (7, 6, 8)], m
+    d = MT.describe(m)
+    assert d["time_signature_changes"] == [{"position": "7. 1. 1.  0", "signature": "6/8"}], d
+    cur = {"tempos": [(0, 134.0, False)], "signatures": [(1, 4, 4)]}
+    p = MT.plan(cur, tempo=[{"bar": 1, "bpm": 90}, {"bar": 9, "bpm": 120, "ramp": True},
+                            {"position": "17. 3. 1.  0", "bpm": 70}], signature=[{"bar": 5, "signature": "3/4"}])
+    assert p["tempos"] == [(0, 90.0, False), (13440, 120.0, True), (25920, 70.0, False)], p  # bar 9 after 4 bars of 3/4
+    assert p["signatures"] == [(1, 4, 4), (5, 3, 4)] and p["notes"] == ["bar 1 keeps 4/4"], p
+    assert MT.plan(cur, tempo=100)["tempos"] == [(0, 100.0, False)]
+    merged = MT.plan({"tempos": p["tempos"], "signatures": p["signatures"]}, tempo=[{"bar": 9, "bpm": 125}], mode="merge")
+    assert merged["tempos"][1] == (13440, 125.0, False) and len(merged["tempos"]) == 3
+    assert MT.plan(cur, signature="4/4", tempo=None)["signatures"] == [(1, 4, 4)]
+    assert MT.plan(cur, signature=[{"bar": 3, "signature": "4/4"}])["signatures"] == [(1, 4, 4)]  # no change dropped
+    assert MT.compare({"tempos": p["tempos"], "signatures": p["signatures"]}, {"tempos": p["tempos"], "signatures": p["signatures"]}) == []
+    assert MT.compare({"tempos": [(0, 90.0, False)], "signatures": [(1, 4, 4)]},
+                      {"tempos": [(0, 90.004, False)], "signatures": [(1, 4, 4)]}) == []
+    assert MT.compare({"tempos": [(0, 90.0, False)], "signatures": [(1, 4, 4)]},
+                      {"tempos": [(0, 91.0, False)], "signatures": [(1, 3, 4)]})
+    for bad in (dict(tempo=500), dict(signature="5/3"), dict(tempo=[{"bar": 0, "bpm": 100}]), dict()):
+        try:
+            MT.plan(cur, **bad)
+            raise AssertionError(bad)
+        except MT.TempoError:
+            pass
+
+    # chord names from notes (lowest = bass), duplicates from Chords to MIDI dropped
+    assert [CH.chord_name(k) for k in ([45, 52, 55, 60], [38, 54, 57, 60], [43, 54, 59, 62], [36, 53, 55, 60],
+                                       [52, 60, 64, 67], [48, 52, 55, 59, 62], [47, 50, 53, 57], [48, 52, 58])] == \
+        ["Am7", "D7", "Gmaj7", "Csus4", "C/E", "Cmaj9", "Bm7b5", "C7"]  # the last without its fifth
+    assert CH.same_chord("D7/F#", "D7") and not CH.same_chord("Am7", "C6") and CH.chord_name([]) is None
+    rows = CH.chords_from_notes([{"start": 0, "end": 1920, "key": k} for k in (36, 36, 52, 55, 60, 60)] +
+                                [{"start": 1920, "end": 3840, "key": k} for k in (41, 57, 60, 65)])
+    assert [(r["start"], r["keys"], r["name"]) for r in rows] == [(0, [36, 52, 55, 60], "C"), (1920, [41, 57, 60, 65], "F")], rows
+
+    # audio processing: pitch / tape speed / stretch keep what they promise
+    sr = 48000
+    t = np.arange(sr * 2) / sr
+    x = np.stack([0.5 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1)
+
+    def f0(y: Any) -> float:
+        seg = y[len(y) // 4:len(y) // 4 + 32768, 0] * np.hanning(32768)
+        return float(np.argmax(np.abs(np.fft.rfft(seg)))) * sr / 32768
+
+    y = AE.pitch_shift(x, -3)
+    assert len(y) == len(x) and abs(f0(y) - 440 * 2 ** (-3 / 12)) < 3, f0(y)
+    y = AE.stretch(x, 1.5)
+    assert len(y) == 3 * sr and abs(f0(y) - 440) < 3
+    y = AE.resample(x, 2.0)
+    assert len(y) == 4 * sr and abs(f0(y) - 220) < 3
+    y, done = AE.process(x, sr, [{"speed": 0.8}, {"lowpass_hz": 3000}, {"bitcrush": 8}, {"downsample_hz": 11025},
+                                 {"normalize_db": -1}, {"reverse": True}, {"gain_db": -6}])
+    assert len(y) == round(len(x) / 0.8) and abs(20 * math.log10(np.max(np.abs(y))) + 7) < 0.01, done
+    assert done[0].startswith("speed x0.8") and done[-1] == "gain -6.0 dB", done
+    y, used = AE.chop(x, sr, [0, 24000, 48000, 72000, 96000], "1 1 r3 - 4")
+    assert len(y) == 5 * 24000 and used == ["1", "1", "r3", "-", "4"] and np.max(np.abs(y[72000:96000])) == 0
+    for bad in ([{"pitch": 30}], [{"speed": 9}], [{"lowpass_hz": 30000}], [{"what": 1}], [{"gain_db": 1, "reverse": 1}],
+                [{"chop": {"pattern": "1 9"}}]):
+        try:
+            AE.process(x, sr, bad, lambda grid, n: [0, n // 2, n])
+            raise AssertionError(bad)
+        except AE.AudioEditError:
+            pass
+
+    # project file patching: runtime IDs locate send slots, outputs, own buses and plug-in states
+    slot1 = _cpr_box("Slot", _cpr_int("RuntimeID", 102), _cpr_int("On", 0),
+                     _cpr_box("Output", _cpr_int("Value", 0)), _cpr_box("Panner", _cpr_int("RuntimeID", 103)))
+    slot2 = _cpr_box("Slot", _cpr_int("RuntimeID", 104), _cpr_box("Output", _cpr_int("Value", 7)))
+    plugin = _cpr_box("Plugin", _cpr_box("Plugin UID", _cpr_str("GUID", "ABCDEF0123456789ABCDEF0123456789")),
+                      _cpr_bin("audioComponent", b"STATE"), _cpr_bin("editController", b"CTL"),
+                      _cpr_str("IDString", "ABCDEF0123456789ABCDEF0123456789-0"),
+                      _cpr_box("Quick Control", _cpr_str("IDString", "Quick Controls"), _cpr_int("RuntimeID", 301)),
+                      _cpr_int("RuntimeID", 300))
+    ch1 = _cpr_box("DeviceAttributes", _cpr_int("RuntimeID", 100), plugin, _cpr_box("SendFolder", _cpr_int("RuntimeID", 101), slot1, slot2),
+                   _cpr_box("OwnInputBus", _cpr_str("Name", "Lead"), _cpr_int("Bus UID", 40)),
+                   _cpr_box("OutputBusValue", _cpr_int("Value", 31)))
+    ch2 = _cpr_box("DeviceAttributes", _cpr_int("RuntimeID", 200),
+                   _cpr_box("OwnInputBus", _cpr_str("Name", "Verb"), _cpr_int("Bus UID", 45)),
+                   _cpr_box("OutputBusValue", _cpr_int("Value", 31)))
+    data = b"RIFF\x00\x00\x00\x00NUND" + ch1 + ch1 + ch2  # instrument channels are stored twice
+    patch = CprPatch(data, {100, 200})
+    assert patch.own_bus(200) == 45 and patch.own_bus(100) == 40
+    assert patch.set_send(102, {102, 104}, 45, "Lead send 1") == [0, 0]  # both copies
+    assert patch.set_output(100, 45, "Lead output") == [31, 31]
+    assert patch.set_send(104, {102, 104}, 45, "Lead send 2") == [7, 7]
+    vals = int_values(patch.b, "Value")
+    assert [v for _, v in vals].count(45) == 6 and len(patch.b) == len(data), vals
+    try:
+        patch.set_send(999, {102, 104}, 45, "nothing")
+        raise AssertionError("an unknown slot was patched")
+    except ProjectFileError:
+        pass
+    one = CprPatch(b"RIFF\x00\x00\x00\x00NUND" + ch1 + ch2, {100, 200})
+    st = one.plugin_state(300, "abcdef0123456789abcdef0123456789")
+    assert one.blob(st["audioComponent"]) == b"STATE" and one.blob(st["editController"]) == b"CTL"
+    one.set_blob(st["audioComponent"], b"NEWST", "state")
+    assert one.blob(st["audioComponent"]) == b"NEWST"
+    try:
+        one.set_blob(st["audioComponent"], b"LONGER STATE", "state")
+        raise AssertionError("a longer state was written")
+    except ProjectFileError:
+        pass
+    try:
+        one.plugin_state(300, "00000000000000000000000000000000")
+        raise AssertionError("another plug-in's state matched")
+    except ProjectFileError:
+        pass
+
+    # .vstpreset files
+    vp = _vstpreset("ABCDEF0123456789ABCDEF0123456789", {"Comp": b"STATE", "Cont": b"CTL"})
+    info = PR.read_vstpreset(vp)
+    assert info["class_id"] == "ABCDEF0123456789ABCDEF0123456789" and info["chunks"] == {"Comp": b"STATE", "Cont": b"CTL"}
+    try:
+        PR.read_vstpreset(b"nope" * 20)
+        raise AssertionError("not a preset")
+    except ProjectFileError:
+        pass
+    assert PR.safe_name('a/b:c?') == "a_b_c_"
+
+    # DAWproject: a split audio event (inner clip placed earlier, outer playStart), fades, a MIDI track also in
+    # the DAWproject file (its notes come once, from the MIDI file)
+    xml = """<Project><Transport><Tempo value="120"/><TimeSignature numerator="4" denominator="4"/></Transport>
+    <Structure><Track id="t1" name="Loop" contentType="audio"/><Track id="t2" name="Keys" contentType="notes"/></Structure>
+    <Arrangement><Lanes timeUnit="seconds">
+      <Lanes track="t1"><Clips>
+        <Clip time="4" duration="2" playStart="2" fadeTimeUnit="seconds" fadeInTime="0.25" fadeOutTime="0.5" name="Loop">
+          <Clips><Clip contentTimeUnit="seconds" time="0" duration="8"><Audio duration="8"><File path="audio/loop.wav"/></Audio></Clip></Clips>
+        </Clip></Clips></Lanes>
+      <Lanes track="t2"><Clips><Clip time="0" duration="2" name="Keys"><Notes><Note time="0" duration="0.5" key="60" vel="0.8"/></Notes></Clip></Clips></Lanes>
+    </Lanes></Arrangement></Project>"""
+    dp = AR.DawProject(xml)
+    loop = next(t for t in dp.tracks if t["name"] == "Loop")["clips"][0]
+    assert loop["source_offset_s"] == 2.0 and loop["audio_s"] == 2.0 and loop["fade_in_s"] == 0.25 and loop["fade_out_s"] == 0.5, loop
+    midi = {"tempo": AR.TempoMap([(0, 120)]), "markers": [], "tracks": [
+        {"name": "Keys", "notes": [{"start": 0, "end": 480, "key": 60, "vel": 100, "channel": 0}], "events": []}]}
+    r = AR.summarize(dp, midi, dp.tempo, [("Loop", "audio"), ("Keys", "midi")], notes="all")
+    keys = next(t for t in r["tracks"] if t["name"] == "Keys")
+    assert keys["type"] == "midi" and keys["note_count"] == 1 and len([t for t in r["tracks"] if t["name"] == "Keys"]) == 1, r
+    loop_row = next(t for t in r["tracks"] if t["name"] == "Loop")["clips"][0]
+    assert loop_row["fade_in_s"] == 0.25 and loop_row["source_offset_s"] == 2.0, loop_row
+    print("  round 2 OK (tempo ramps + tempo track, chord names, audio processing, project-file routing / plug-in "
+          "states, presets, split audio events)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

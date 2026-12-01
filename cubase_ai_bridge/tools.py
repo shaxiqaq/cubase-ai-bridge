@@ -265,7 +265,8 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Sets a send of a channel: send = slot 1-8 or (part of) its destination's name; level_db (<= -120 = -inf; "
             "a level switches the send on unless on=false), on, pre_fader. The API cannot change send destinations: "
-            "for a new destination use cubase_create_bus type='fx'. Cubase 15.0.20+. Zone=yellow."
+            "for a new destination use cubase_create_bus type='fx', for an existing channel cubase_set_routing. "
+            "Cubase 15.0.20+. Zone=yellow."
         ),
         inputSchema=_schema({
             "channel": _CHANNEL,
@@ -341,7 +342,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
             "...), with every option and the current one, e.g. UJAM Beatmakers' 'Kit' and 'Style'; set one with "
             "cubase_set_plugin_param(param=..., display=<option>). Plug-ins that keep their presets only in their own "
-            "window (Surge XT, EZkeys, XO, FabFilter ...) report none: the bridge never opens plug-in windows. "
+            "window (Surge XT, EZkeys, XO, FabFilter ...) report none: the bridge never opens plug-in windows "
+            "(.vstpreset files: cubase_list_presets / cubase_load_preset). "
             "Listing steps through the choices once (the value is put back). Cubase 15.0.20+. Zone=green."
         ),
         inputSchema=_schema({"channel": _CHANNEL, "insert": _INSERT}, ["channel"]),
@@ -531,6 +533,164 @@ BRIDGE_TOOLS: list[Tool] = [
             "to_bar": _POSITION,
             "every": {"type": ["string", "number"], "default": "1/4"},
         }, ["track", "parameter", "from_bar"]),
+    ),
+    Tool(
+        name="cubase_clear_automation",
+        description=(
+            "Deletes all automation of one track (every lane: volume, pan, sends, plug-ins ...) with Cubase's project "
+            "logical editor; Cubase's range variants act on the whole track, so to clear a range overwrite it with "
+            "cubase_write_automation. Lists the lanes removed (DAWproject export, before and after). ~15 s. "
+            "Zone=red ([DESTRUCTIVE]: pass confirm=true; Edit/Undo brings it back)."
+        ),
+        inputSchema=_schema({"track": {"type": "string"}, "confirm": {"type": "boolean", "default": False}}, ["track"]),
+    ),
+    Tool(
+        name="cubase_read_tempo_map",
+        description=(
+            "Reads the tempo track (tempo changes, ramps) and time signatures through File > Export Master Track "
+            "(~2 s). Read-only (zone=green)."
+        ),
+        inputSchema=_schema({}),
+    ),
+    Tool(
+        name="cubase_set_tempo_map",
+        description=(
+            "Writes the tempo track and time signatures through File > Import Master Track. tempo: a number (one tempo "
+            "for the whole song) or [{bar or position, bpm, ramp}] where ramp=true glides linearly from the previous "
+            "change to this one; signature: 'n/d' or [{bar, signature}]. mode='replace' (the lists become the tracks; "
+            "bar 1 keeps its value when not given) or 'merge' (added, replacing changes at the same place). Positions "
+            "count bars with the new signatures. Parts, notes and automation keep their bars; audio on linear-time "
+            "tracks keeps its seconds (not stretched). Read back and compared (verify); the old tempo track stays as "
+            "an inactive track version. dry_run=true only plans. ~5 s. Zone=yellow (Edit/Undo reverts)."
+        ),
+        inputSchema=_schema({
+            "tempo": {"type": ["number", "array"], "items": {"type": "object", "properties": {
+                "bar": {"type": "number", "minimum": 1}, "position": {"type": "string"},
+                "bpm": {"type": "number", "minimum": 20, "maximum": 300}, "ramp": {"type": "boolean"}},
+                "required": ["bpm"]}},
+            "signature": {"type": ["string", "array"], "items": {"type": "object", "properties": {
+                "bar": {"type": "integer", "minimum": 1}, "signature": {"type": "string"}}, "required": ["signature"]}},
+            "mode": {"type": "string", "enum": ["replace", "merge"], "default": "replace"},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
+        name="cubase_write_chords",
+        description=(
+            "Writes chord symbols onto Cubase's chord track (created when missing; chord events already in that range "
+            "are replaced) from bar `bar`: chords like 'Fmaj7 Em7 | Dm7:2 G7:2 | C' (one bar each unless :quarters; "
+            "'%' repeats). Done with Chords/Make Chords on a temporary MIDI track (removed afterwards), then read back "
+            "with Chords to MIDI. Cubase names the chord from its notes and keeps no slash bass (C/E comes back as C: "
+            "reported). Tracks set to follow the chord track change with it. dry_run=true only plans. ~20 s. "
+            "Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "chords": {"type": ["string", "array"]},
+            "bar": {"type": "integer", "minimum": 1, "default": 1},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["chords"]),
+    ),
+    Tool(
+        name="cubase_read_chords",
+        description=(
+            "Reads the chord track: each chord event's position, symbol, length and the notes Cubase plays for it "
+            "(Chords to MIDI onto a temporary MIDI track, removed afterwards). from_bar / to_bar narrow it. ~10 s. "
+            "Cubase 15.0.20+. Read-only for the song (zone=green)."
+        ),
+        inputSchema=_schema({"from_bar": {"type": "integer", "minimum": 1}, "to_bar": {"type": "integer", "minimum": 1}}),
+    ),
+    Tool(
+        name="cubase_render",
+        description=(
+            "Renders a track to audio with Render in Place: all its parts / events, or only the one at `bar`, onto a "
+            "new audio track '<name> (R)'; Cubase mutes the source. The render settings are Cubase's Render Setup "
+            "(a custom-drawn window the bridge cannot change; default: channel settings). Lists the new events. "
+            "Takes about the material's length. Cubase 15.0.20+. Zone=yellow (Edit/Undo reverts)."
+        ),
+        inputSchema=_schema({"track": {"type": "string"}, "bar": _POSITION}, ["track"]),
+    ),
+    Tool(
+        name="cubase_edit_audio",
+        description=(
+            "Edits one audio event: the event of `track` under position `at`. action='fade' (fade_in / fade_out "
+            "lengths like '1/8', '1/2', '1 bar'; remove_fades=true; Cubase's own fades, read back), 'split' "
+            "(positions inside the event), 'delete', or 'process': operations applied in order to the event's audio "
+            "and imported in its place (replace=false puts it on a new track) - gain_db, normalize_db (peak), "
+            "reverse, pitch (semitones, length kept), speed (tape: 0.5 = half speed, an octave down), stretch "
+            "(length factor, pitch kept), lowpass_hz, highpass_hz, bitcrush (bits), downsample_hz (sample-and-hold), "
+            "chop {grid: '1/8', pattern: '1 2 3 3 - r4'} (slices by number, '-' silence, r = reversed). The "
+            "processed WAV goes to the project's Audio folder; fades come along. Split and delete check that no other "
+            "track changed (else Edit/Undo). dry_run=true only plans. 15-30 s. Cubase 15.0.20+. Zone=yellow "
+            "([DESTRUCTIVE] for delete / process with replace: Edit/Undo reverts)."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            "at": _POSITION,
+            "action": {"type": "string", "enum": ["fade", "split", "delete", "process"]},
+            "fade_in": {"type": ["string", "number"]},
+            "fade_out": {"type": ["string", "number"]},
+            "remove_fades": {"type": "boolean", "default": False},
+            "positions": {"type": "array", "items": _POSITION},
+            "operations": {"type": "array", "items": {"type": "object"},
+                           "description": "e.g. [{'speed': 0.8}, {'lowpass_hz': 4000}, {'bitcrush': 10}]"},
+            "replace": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track", "at", "action"]),
+    ),
+    Tool(
+        name="cubase_set_routing",
+        description=(
+            "Routes sends or channel outputs to channels that already exist (the API cannot): changes=[{channel, "
+            "send: 1-8, to: FX / group channel, on (default true), level_db} or {channel, output: true, to: group / FX "
+            "/ output channel}]. Saves the project, closes it, sets the routing in the saved project file and opens it "
+            "again (a copy of the file is kept in %LOCALAPPDATA%/CubaseAIBridge/backups and put back if the new routing "
+            "does not show). dry_run=true lists the changes. ~10 s + the project's loading time. Cubase 15.0.20+. "
+            "Zone=yellow ([DESTRUCTIVE]-like: pass confirm=true)."
+        ),
+        inputSchema=_schema({
+            "changes": {"type": "array", "items": {"type": "object", "properties": {
+                "channel": {"type": "string"}, "send": {"type": "integer", "minimum": 1, "maximum": 8},
+                "output": {"type": "boolean"}, "to": {"type": "string"}, "on": {"type": "boolean"},
+                "level_db": {"type": "number", "maximum": 6}}, "required": ["channel", "to"]}},
+            "confirm": {"type": "boolean", "default": False},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["changes"]),
+    ),
+    Tool(
+        name="cubase_list_presets",
+        description=(
+            "Lists the .vstpreset files of the plug-in in a slot (insert number / name, or 'instrument') found in the "
+            "standard VST3 preset folders (Documents, AppData, ProgramData), matched by the file's class ID; words "
+            "filters by name. Plug-ins that keep presets in their own format (or Steinberg's .vstsound content) are not "
+            "listed. Zone=green."
+        ),
+        inputSchema=_schema({"channel": _CHANNEL, "insert": _INSERT, "words": {"type": "string"}}, ["channel", "insert"]),
+    ),
+    Tool(
+        name="cubase_save_preset",
+        description=(
+            "Saves the current state of the plug-in in a slot as a .vstpreset (from a DAWproject export; the project "
+            "is not saved) into Documents/VST3 Presets/<vendor>/<plug-in>, where Cubase's preset browser finds it too "
+            "(or folder). Zone=green for the song (writes a file)."
+        ),
+        inputSchema=_schema({"channel": _CHANNEL, "insert": _INSERT, "name": {"type": "string"},
+                             "folder": {"type": "string"}, "overwrite": {"type": "boolean", "default": False}},
+                            ["channel", "insert", "name"]),
+    ),
+    Tool(
+        name="cubase_load_preset",
+        description=(
+            "Loads a .vstpreset (path, or a name from cubase_list_presets) into the plug-in in a slot. The preset must "
+            "be of that plug-in (class ID) and its state as long as the plug-in's current one (plug-ins with a fixed "
+            "parameter set; others are refused with nothing changed). Saves, closes, patches and reopens the project "
+            "(backup kept and restored on failure) and compares the plug-in's state with the preset. ~10 s + loading "
+            "time. Cubase 15.0.20+. Zone=yellow (pass confirm=true)."
+        ),
+        inputSchema=_schema({"channel": _CHANNEL, "insert": _INSERT, "preset": {"type": "string"},
+                             "confirm": {"type": "boolean", "default": False},
+                             "dry_run": {"type": "boolean", "default": False}}, ["channel", "insert", "preset"]),
     ),
     Tool(
         name="cubase_edit_midi",
@@ -819,7 +979,10 @@ PROJECT_TOOLS = {
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
     "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
-    "cubase_write_automation", "cubase_read_automation",
+    "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
+    "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
+    "cubase_render", "cubase_edit_audio", "cubase_set_routing",
+    "cubase_list_presets", "cubase_save_preset", "cubase_load_preset",
 }
 
 
@@ -889,6 +1052,48 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "length", "length_scale", "new", "verify", "dry_run")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_clear_automation":
+            from cubase_ai_bridge.automation import AutomationOps
+
+            return AutomationOps(pm).clear(str(args["track"]), bool(args.get("confirm", False)))
+        if name in ("cubase_read_tempo_map", "cubase_set_tempo_map"):
+            from cubase_ai_bridge.mastertrack import MasterTrackOps
+
+            if name == "cubase_read_tempo_map":
+                return MasterTrackOps(pm).read()
+            return MasterTrackOps(pm).write(args.get("tempo"), args.get("signature"), str(args.get("mode", "replace")),
+                                            bool(args.get("dry_run", False)), bool(args.get("verify", True)))
+        if name in ("cubase_write_chords", "cubase_read_chords"):
+            from cubase_ai_bridge.chords import ChordTrackOps
+
+            if name == "cubase_read_chords":
+                return ChordTrackOps(pm).read(args.get("from_bar"), args.get("to_bar"))
+            return ChordTrackOps(pm).write(args["chords"], int(args.get("bar", 1)), bool(args.get("verify", True)),
+                                           bool(args.get("dry_run", False)))
+        if name in ("cubase_render", "cubase_edit_audio"):
+            from cubase_ai_bridge.audioedit import AudioEditOps
+
+            if name == "cubase_render":
+                return AudioEditOps(pm).render(str(args["track"]), args.get("bar"))
+            keys = ("fade_in", "fade_out", "remove_fades", "positions", "operations", "replace", "dry_run")
+            return AudioEditOps(pm).edit(str(args["track"]), args["at"], str(args["action"]),
+                                         **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_set_routing":
+            from cubase_ai_bridge.projectfile import RoutingOps
+
+            return RoutingOps(pm).route(list(args["changes"]), bool(args.get("confirm", False)),
+                                        bool(args.get("dry_run", False)))
+        if name in ("cubase_list_presets", "cubase_save_preset", "cubase_load_preset"):
+            from cubase_ai_bridge.presets import PresetOps
+
+            presets = PresetOps(pm)
+            if name == "cubase_list_presets":
+                return presets.list_presets(args["channel"], args["insert"], args.get("words"))
+            if name == "cubase_save_preset":
+                return presets.save(args["channel"], args["insert"], str(args["name"]), args.get("folder"),
+                                    bool(args.get("overwrite", False)))
+            return presets.load(args["channel"], args["insert"], str(args["preset"]), bool(args.get("confirm", False)),
+                                bool(args.get("dry_run", False)))
         if name in ("cubase_write_automation", "cubase_read_automation"):
             from cubase_ai_bridge.automation import AutomationOps
 

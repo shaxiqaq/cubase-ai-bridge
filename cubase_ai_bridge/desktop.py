@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import win32api
 import win32con
 import win32gui
 import win32process
@@ -127,6 +128,35 @@ def project_windows() -> list[str]:
             if word in title:
                 names.append(title.split(word, 1)[1].strip())
     return names
+
+
+def front_project_window() -> bool:
+    """Key commands go to Cubase's front window: when another main window (MixConsole, an editor) lies above the
+    one project window, bring the project window to the front. Dialogs on top are left alone. True when changed."""
+    wins = top_windows()
+    projects = [h for h, t, _ in wins if any(w in t for w in PROJECT_WINDOW_WORDS)]
+    if len(projects) != 1 or not wins or wins[0][0] == projects[0]:
+        return False
+    if not any(m in wins[0][1] for m in MAIN_WINDOW_MARKERS):
+        return False  # a dialog or palette is on top: it is answered elsewhere
+    target = projects[0]
+    try:
+        win32gui.SetForegroundWindow(target)
+    except win32gui.error:
+        fg = user32.GetForegroundWindow()
+        ours = win32api.GetCurrentThreadId()
+        theirs = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+        if theirs and theirs != ours:
+            user32.AttachThreadInput(ours, theirs, True)
+        try:
+            win32gui.SetForegroundWindow(target)
+        except win32gui.error:
+            return False
+        finally:
+            if theirs and theirs != ours:
+                user32.AttachThreadInput(ours, theirs, False)
+    wait_for(lambda: top_windows()[:1] and top_windows()[0][0] == target, 1.0, 0.05)
+    return True
 
 
 def _children(hwnd: int) -> list[int]:

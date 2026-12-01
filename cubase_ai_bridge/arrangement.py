@@ -56,23 +56,39 @@ def note_name(key: int) -> str:
 
 # ------------------------------------------------------------------ tempo --
 
-class TempoMap:
-    """Tempo and time-signature map in ticks (PPQ 480): seconds <-> ticks, ticks <-> bars+beats."""
+def _ramp_seconds(dt: float, b0: float, b1: float, span: float) -> float:
+    """Seconds for dt ticks into a ramp that goes linearly (in ticks) from b0 to b1 BPM over span ticks."""
+    k = (b1 - b0) / span if span else 0.0
+    if abs(k) < 1e-12:
+        return dt / PPQ * 60.0 / b0
+    return 60.0 / (PPQ * k) * math.log((b0 + k * dt) / b0)
 
-    def __init__(self, tempos: list[tuple[float, float]] | None = None,
+
+class TempoMap:
+    """Tempo and time-signature map in ticks (PPQ 480): seconds <-> ticks, ticks <-> bars+beats.
+
+    tempos: (tick, bpm) jumps, or (tick, bpm, ramp) where ramp=True means the tempo goes linearly from the previous
+    event to this one (Cubase's tempo track 'ramp' type); the math is exact, not stepped."""
+
+    def __init__(self, tempos: list[tuple[float, ...]] | None = None,
                  signatures: list[tuple[float, int, int]] | None = None) -> None:
-        tempos = sorted((max(0.0, t), float(bpm)) for t, bpm in (tempos or []) if bpm > 0)
-        if not tempos or tempos[0][0] > 0:
-            tempos.insert(0, (0.0, tempos[0][1] if tempos else 120.0))
+        by_tick: dict[float, tuple[float, bool]] = {}
+        for t in tempos or []:
+            if t[1] > 0:  # a later event at the same tick wins
+                by_tick[max(0.0, float(t[0]))] = (float(t[1]), bool(t[2]) if len(t) > 2 else False)
+        rows = sorted((tick, bpm, ramp) for tick, (bpm, ramp) in by_tick.items())
+        if not rows or rows[0][0] > 0:
+            rows.insert(0, (0.0, rows[0][1] if rows else 120.0, False))
         self.tempos: list[tuple[float, float, float]] = []  # (tick, seconds at tick, bpm)
-        sec = 0.0
-        for n, (tick, bpm) in enumerate(tempos):
+        self.ramps: list[bool] = []  # ramps[i]: the tempo ramps from event i-1 into event i
+        for n, (tick, bpm, ramp) in enumerate(rows):
+            sec, ramp = 0.0, ramp and n > 0
             if n:
                 ptick, psec, pbpm = self.tempos[-1]
-                sec = psec + (tick - ptick) / PPQ * 60.0 / pbpm
-                if tick == ptick:
-                    self.tempos.pop()
+                span = tick - ptick
+                sec = psec + (_ramp_seconds(span, pbpm, bpm, span) if ramp else span / PPQ * 60.0 / pbpm)
             self.tempos.append((tick, sec, bpm))
+            self.ramps.append(ramp)
         self._ticks = [t for t, _, _ in self.tempos]
         self._secs = [s for _, s, _ in self.tempos]
         sigs = sorted((max(0.0, t), int(n), int(d)) for t, n, d in (signatures or []) if n > 0 and d > 0)
@@ -100,14 +116,33 @@ class TempoMap:
     def signature(self) -> str:
         return f"{self.bars[0][2]}/{self.bars[0][3]}"
 
+    def _ramp_to(self, i: int) -> tuple[float, float] | None:
+        """(span ticks, end bpm) when the tempo ramps from event i to event i+1."""
+        if i + 1 < len(self.tempos) and self.ramps[i + 1]:
+            return self.tempos[i + 1][0] - self.tempos[i][0], self.tempos[i + 1][2]
+        return None
+
+    def bpm_at(self, t: float) -> float:
+        i = max(0, bisect_right(self._ticks, t) - 1)
+        tick, _, bpm = self.tempos[i]
+        ramp = self._ramp_to(i)
+        return bpm + (ramp[1] - bpm) * (t - tick) / ramp[0] if ramp else bpm
+
     def seconds_to_ticks(self, s: float) -> float:
         i = max(0, bisect_right(self._secs, s) - 1)
         tick, sec, bpm = self.tempos[i]
+        ramp = self._ramp_to(i)
+        if ramp and abs(ramp[1] - bpm) > 1e-9:
+            k = (ramp[1] - bpm) / ramp[0]
+            return tick + (bpm * math.exp((s - sec) * PPQ * k / 60.0) - bpm) / k
         return tick + (s - sec) * bpm / 60.0 * PPQ
 
     def ticks_to_seconds(self, t: float) -> float:
         i = max(0, bisect_right(self._ticks, t) - 1)
         tick, sec, bpm = self.tempos[i]
+        ramp = self._ramp_to(i)
+        if ramp:
+            return sec + _ramp_seconds(t - tick, bpm, ramp[1], ramp[0])
         return sec + (t - tick) / PPQ * 60.0 / bpm
 
     def to_ticks(self, value: float, unit: str) -> float:
@@ -150,7 +185,8 @@ class TempoMap:
 
     def changes(self) -> dict[str, list[dict[str, Any]]]:
         return {
-            "tempo": [{"position": self.position(t), "bpm": round(b, 3)} for t, _, b in self.tempos[1:]],
+            "tempo": [{"position": self.position(t), "bpm": round(b, 3), **({"ramp": True} if r else {})}
+                      for (t, _, b), r in zip(self.tempos[1:], self.ramps[1:])],
             "time_signature": [{"position": self.position(t), "signature": f"{n}/{d}"} for t, _, n, d in self.bars[1:]],
         }
 
@@ -268,6 +304,15 @@ class DawProject:
         out: dict[str, Any] = {"start": start, "end": end, "name": clip.get("name") or "", "files": [], "notes": 0}
         if clip.get("enable") == "false":
             out["muted"] = True
+        funit = clip.get("fadeTimeUnit") or unit
+        for attr, key, edge in (("fadeInTime", "fade_in_s", start), ("fadeOutTime", "fade_out_s", end)):
+            v = _f(clip, attr, None)
+            if v and edge is not None:
+                if funit == "seconds":
+                    out[key] = round(v, 3)
+                else:  # beats from the clip edge
+                    other = edge + v * PPQ if key == "fade_in_s" else edge - v * PPQ
+                    out[key] = round(abs(tm.ticks_to_seconds(edge) - tm.ticks_to_seconds(other)), 3)
 
         def places(c: float) -> list[float]:
             """Absolute positions (content unit) where content time c plays inside this clip."""
@@ -305,17 +350,33 @@ class DawProject:
                                                "channel": int(n.get("channel", 0))})
                         out["notes"] += 1
             elif child.tag in ("Audio", "Warps", "Video"):
+                if child.tag == "Warps":
+                    out["stretched"] = True
                 for f in child.iter("File"):
                     out["files"].append(Path(f.get("path", "")).name)
                 if child.tag == "Audio" and play:
                     out["source_offset_s"] = round(play if cunit == "seconds" else tm.ticks_to_seconds(play * PPQ), 3)
+                if child.tag == "Audio" and unit == "seconds" and dur is not None:
+                    out["audio_s"] = round(dur, 6)  # the clip's length in seconds of its audio
             elif child.tag == "Clips":
                 for inner in child.findall("Clip"):
                     sub = self._clip(inner, track, corigin, cunit, top=False)
                     out["files"] += sub["files"]
                     out["notes"] += sub["notes"]
-                    if "source_offset_s" in sub:
-                        out.setdefault("source_offset_s", sub["source_offset_s"])
+                    for k in ("source_offset_s", "stretched", "audio_s"):
+                        if k in sub:
+                            out.setdefault(k, sub[k])
+                    if cunit == "seconds" and inner.find("Audio") is not None:
+                        # the inner clip places the file at its time (minus its playStart); this clip shows its
+                        # content from playStart for its own length: the file region actually heard
+                        t_in, p_in, d_in = _f(inner, "time"), _f(inner, "playStart"), _f(inner, "duration", None)
+                        out["source_offset_s"] = round(p_in + play - t_in, 6)
+                        shown = dur if unit == "seconds" and dur is not None else visible
+                        if d_in is not None:
+                            rest = d_in - (play - t_in)
+                            shown = rest if shown is None else min(shown, rest)
+                        if shown is not None:
+                            out["audio_s"] = round(shown, 6)
             elif child.tag == "Lanes":
                 before = len(track["notes"])
                 self._lanes(child, track, corigin, cunit)
@@ -420,6 +481,10 @@ def summarize(dp: DawProject | None, midi: dict[str, Any] | None, tempo: TempoMa
             continue  # an instrument track: its clips came from the DAWproject file
         if not mt["notes"]:
             continue
+        listed = next((t for t in found if t["name"] == mt["name"]), None)
+        if listed is not None:  # a MIDI track the DAWproject file has too: its clips, the MIDI file's exact notes
+            listed.update(type="midi", notes=mt["notes"])
+            continue
         clips = None
         if midi_parts and mt["name"] in midi_parts:
             clips = [{"start": a, "end": b, "name": "", "files": [],
@@ -457,7 +522,7 @@ def summarize(dp: DawProject | None, midi: dict[str, Any] | None, tempo: TempoMa
                     row["file"] = c["files"][0] if len(c["files"]) == 1 else c["files"]
                 if c["notes"]:
                     row["notes"] = c["notes"]
-                for k in ("muted", "source_offset_s"):
+                for k in ("muted", "source_offset_s", "fade_in_s", "fade_out_s", "stretched"):
                     if k in c:
                         row[k] = c[k]
                 entry["clips"].append(row)
@@ -719,10 +784,38 @@ class ArrangementOps:
             out["other_marker_positions"] = sorted(remaining, key=key)  # IDs above 9
         return out
 
+    def master_tempo(self, ops: Any) -> TempoMap | None:
+        """Exact tempo map (ramps included) and signatures from File > Export Master Track (~1 s); None when that
+        export does not work."""
+        from cubase_ai_bridge.mastertrack import parse_master, tempo_map_of
+
+        path = self._temp(".smt")
+
+        def valid(p: Path) -> bool:
+            try:
+                ET.parse(p)
+                return True
+            except (OSError, ET.ParseError):
+                return False
+
+        try:
+            self._save_as(ops, "File/Export Master Track", path, "exporting the tempo track", valid, timeout=20.0)
+            return tempo_map_of(parse_master(path.read_bytes()))
+        except Exception:  # noqa: BLE001 - fall back to the MIDI / DAWproject tempo
+            return None
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
     def tempo_map(self, ops: Any) -> tuple[TempoMap, str]:
-        """The project's tempo and time-signature map: from a MIDI export (~3 s), or from a DAWproject export when
-        the project has no MIDI data to export."""
+        """The project's tempo and time-signature map: from the tempo track export (~1 s), else a MIDI export
+        (~3 s), or a DAWproject export when the project has no MIDI data to export."""
         self._sweep_temp()
+        master = self.master_tempo(ops)
+        if master is not None:
+            return master, "tempo track export"
         mid = self._temp(".mid")
         try:
             if self._save_as(ops, "File/Export MIDI File", mid, "exporting the MIDI file", self._valid_midi,
@@ -768,7 +861,11 @@ class ArrangementOps:
                         p.unlink()
                     except OSError:
                         pass
-        dp = DawProject(xml, midi["tempo"] if midi else None)
+        t2 = time.monotonic()
+        master = self.master_tempo(ops)  # exact ramps; the MIDI file steps them, the DAWproject file leaves them out
+        if master is not None:
+            timings["tempo_track_s"] = round(time.monotonic() - t2, 1)
+        dp = DawProject(xml, master or (midi["tempo"] if midi else None))
         return {"dp": dp, "midi": midi, "tempo": dp.tempo, "timings": timings, "audio_bytes": audio_bytes,
                 "dialogs": answered or [], "files": [str(dawp), str(mid)]}
 

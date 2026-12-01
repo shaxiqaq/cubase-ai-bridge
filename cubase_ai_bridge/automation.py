@@ -59,6 +59,9 @@ PREROLL_S = 1.2      # playback starts this long before the range: Cubase stalls
 SETTLE_S = 0.12      # Cubase has followed the automation this long after a locate
 RELEASE_S = 0.8      # a streamed control counts as touched (holds its last value) this long after its last value
 TOLERANCE = 0.02     # verify: deviation allowed in the parameter's 0..1 range
+CURVED_TOLERANCE = 0.035  # curved ramps / sine and triangle LFOs: Cubase thins the points and draws chords
+                          # between the rest, which sit up to ~3 % of the range off a bent curve (ease_in sweep
+                          # written with no automation there before: 0.0234)
 WINDOW_S = 0.04      # verify: timing deviation allowed
 MAX_SECONDS = 300.0  # longest range one call plays
 STALL_S = 1.5        # playback counts as stopped when the position stands still this long
@@ -703,7 +706,9 @@ class AutomationOps:
         out = {}
         for lane in lanes:
             errs = errors[id(lane)]
-            tol = 0.5 if lane.discrete else TOLERANCE
+            info = lane.curve.info if lane.curve is not None else {}
+            curved = info.get("shape", "linear") != "linear" or info.get("wave") in ("sine", "triangle")
+            tol = 0.5 if lane.discrete else CURVED_TOLERANCE if curved else TOLERANCE
             bad = [r for r, e in zip(rows[id(lane)], errs) if e > tol]
             out[lane.label] = {"ok": not bad, "max_error": round(max(errs), 4), "samples": len(errs),
                                "mismatches": bad[:12], "table": [["position", "want", "got"]] + rows[id(lane)]}
@@ -869,6 +874,45 @@ class AutomationOps:
         return {"ok": True, "track": ref.name, "parameter": ln.label, "unit": ln.unit, "every": str(every),
                 "constant": len({str(v) for v in values}) == 1, "values": [["position", "value", "display"]] + rows,
                 "read_was_on": read_was, "took_s": round(time.monotonic() - t0, 1)}
+
+    def clear(self, track: str, confirm: bool = False) -> dict[str, Any]:
+        """Delete all automation of one track (every parameter): the project logical editor preset 'Delete All
+        Automation Data of Selected Tracks' with only that track selected. Its range variants (inside cycle, before /
+        after the cursor) were tried in Cubase 15 and act on the whole track or not at all, so ranges are not offered
+        (overwrite a range with cubase_write_automation instead). Checked through the DAWproject export."""
+        from cubase_ai_bridge.compose import ComposeOps
+
+        if not confirm:
+            raise self.Error("this deletes every automation lane of the track; pass confirm=true if the user asked for it")
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        if ops.direct is None:
+            raise self.Error("clearing automation needs Cubase 15.0.20+ (the track is selected through its object)")
+        t0 = time.monotonic()
+        co = ComposeOps(self.pm)
+        mixer = co._mixer(ops)
+        ch = co._find(mixer, track)
+        if ch is None or ch["type"] == "output":
+            raise self.Error(f"no track {track!r}" if ch is None else "the main output has no track to clear")
+
+        def lanes() -> dict[str, int]:
+            exp = self.arr._exports(ops)
+            t = next((t for t in exp["dp"].tracks if t["name"] == ch["name"]), None)
+            return dict(t["automation"]) if t else {}
+
+        before = lanes()
+        ops.run_command("Edit/Select None")
+        co._select(ops, ch, mixer)
+        ops.run_command("Process Project Logical Editor/Delete All Automation Data of Selected Tracks", confirm=True)
+        time.sleep(0.6)
+        d = self.pm._dialog()
+        if d is not None:
+            raise self.pm._pending(d, "deleting automation")
+        after = lanes()
+        return {"ok": not after, "verified": not after, "track": ch["name"], "removed": before,
+                **({"left": after} if after else {}),
+                "note": "the DAWproject export lists volume / pan / mute / send / plug-in lanes; Edit/Undo brings them back",
+                "took_s": round(time.monotonic() - t0, 1)}
 
 
 def _version(text: Any) -> tuple[int, ...]:

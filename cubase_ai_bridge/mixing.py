@@ -305,7 +305,8 @@ class ChannelStrip:
 
     @staticmethod
     def _cannot_route() -> str:
-        return ("Cubase's MIDI Remote API cannot change send destinations: pick it once in the MixConsole, or create a "
+        return ("Cubase's MIDI Remote API cannot change send destinations: route it with cubase_set_routing (saves and "
+                "reopens the project), pick it once in the MixConsole, or create a "
                 "new FX channel together with its send (cubase_create_bus type='fx')")
 
     def _level(self, obj: int, db: float) -> dict[str, Any]:

@@ -110,6 +110,9 @@ class ProjectOps:
                 "(cubase_open_project with close_others, or cubase_close_project).",
                 {"open_projects": open_projects},
             )
+        front = getattr(self.desk, "front_project_window", None)
+        if front is not None and open_projects:
+            front()  # a MixConsole / editor on top would get the key commands instead
 
     def _dialog(self) -> Any:
         """First dialog that asks something. Button-less windows ("正在加载 MixConsole" ...) are progress windows."""
