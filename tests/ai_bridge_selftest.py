@@ -3040,11 +3040,73 @@ def test_round2() -> None:
           "states, presets, split audio events)")
 
 
+def test_round3() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import arrangement as AR
+    from cubase_ai_bridge import audioedit as AE
+    from cubase_ai_bridge import controllers as CT
+    from cubase_ai_bridge.compose import ComposeError
+    from cubase_ai_bridge.midiedit import transform
+
+    # controller lanes and pedalling (bar positions, 480 ticks per quarter)
+    tm = AR.TempoMap([(0, 90)])
+    ev, info = CT.build_events([{"cc": "mod", "ramp": {"from": 0, "to": 127}, "from_bar": 1, "to_bar": 2},
+                                {"pitchbend": True, "points": [[1, 0], [1.5, 2], [2, 0]]}],
+                               "chords", tm, 0, 7680, [0, 1920, 3840, 5760])
+    pedal = [(t, m.value) for t, m in ev if m.type == "control_change" and m.control == 64]
+    assert pedal == [(1, 127), (1920, 0), (1940, 127), (3840, 0), (3860, 127), (5760, 0), (5780, 127), (7679, 0)], pedal
+    mod = [(t, m.value) for t, m in ev if m.type == "control_change" and m.control == 1]
+    assert mod[0] == (0, 0) and mod[-1] == (3839, 127) and all(b[1] >= a[1] for a, b in zip(mod, mod[1:])), mod[-3:]
+    bend = [m.pitch for _, m in ev if m.type == "pitchwheel"]
+    assert max(bend) == 8191 and bend[0] == 0 and bend[-1] == 0, (max(bend), bend[0], bend[-1])
+    assert [i["lane"] for i in info][0] == "CC1" and info[-1]["pedal_changes"] == 3
+    bars = [(t, m.value) for t, m in CT.sustain_events("bar", AR.TempoMap([(0, 120)], [(0, 4, 4), (3840, 3, 4)]), 0, 6720)]
+    assert [t for t, v in bars if v == 0] == [1920, 3840, 5280, 6719], bars
+    assert CT.lane_key(ev[0][1])[0] in ("cc", "pitchbend")
+    assert CT.missing_events(ev, ev) == [] and len(CT.missing_events(ev, ev[1:])) == 1
+    for bad in ([{"cc": "nope", "ramp": {"from": 0, "to": 1}}], [{"ramp": {"from": 0, "to": 1}}], [{"cc": 1}]):
+        try:
+            CT.build_events(bad, None, tm, 0, 1920)
+            raise AssertionError(bad)
+        except ComposeError:
+            pass
+    try:
+        CT.build_events(None, "chords", tm, 0, 1920, [])
+        raise AssertionError("chord pedalling without chords")
+    except ComposeError:
+        pass
+
+    # swing quantize: every second grid step moves late
+    n = [{"start": s, "end": s + 100, "key": 60, "vel": 90, "channel": 0} for s in (0, 115, 250, 365, 480)]
+    assert [x["start"] for x in transform(n, quantize="1/16")] == [0, 120, 240, 360, 480]
+    assert [x["start"] for x in transform(n, quantize="1/16", swing=66)] == [0, 158, 240, 398, 480]
+
+    # fitting, tape stop / start
+    sr = 48000
+    x = np.ones((sr, 2)) * 0.5
+    timing = {"bars_s": lambda b: 2.0 * b, "length_s": lambda v: 0.5, "bpm": 120.0}
+    y, done = AE.process(x, sr, [{"fit_bars": {"bars": 1, "mode": "speed"}}], None, timing)
+    assert len(y) == 2 * sr and "tape speed x0.500" in done[0], done
+    y, done = AE.process(x, sr, [{"fit_bpm": 90}], None, timing)
+    assert len(y) == round(sr * 0.75) and "90 -> 120 BPM" in done[0], done
+    y = AE.tape(np.arange(1000, dtype=float)[:, None].repeat(2, 1), 400, stop=True)
+    assert len(y) == 1000 and y[599, 0] == 599 and abs(y[-1, 0] - 799) < 1.5, y[-1]  # half the tail is played
+    y = AE.tape(np.arange(1000, dtype=float)[:, None].repeat(2, 1), 400, stop=False)
+    assert len(y) == 1000 and y[0, 0] == 0 and abs(y[399, 0] - 199) < 1.5, y[399]
+    try:
+        AE.process(x, sr, [{"fit_bars": 1}])
+        raise AssertionError("fit_bars without tempo")
+    except AE.AudioEditError:
+        pass
+    print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

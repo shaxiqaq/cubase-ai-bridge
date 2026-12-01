@@ -640,7 +640,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "and imported in its place (replace=false puts it on a new track) - gain_db, normalize_db (peak), "
             "reverse, pitch (semitones, length kept), speed (tape: 0.5 = half speed, an octave down), stretch "
             "(length factor, pitch kept), lowpass_hz, highpass_hz, bitcrush (bits), downsample_hz (sample-and-hold), "
-            "chop {grid: '1/8', pattern: '1 2 3 3 - r4'} (slices by number, '-' silence, r = reversed). The "
+            "chop {grid: '1/8', pattern: '1 2 3 3 - r4'} (slices by number, '-' silence, r = reversed), fit_bars "
+            "(n or {bars, mode: 'stretch' | 'speed'}), fit_bpm (the audio's tempo, or {from, mode}: to the project "
+            "tempo), tape_stop / tape_start (a length like '1/2'). The "
             "processed WAV goes to the project's Audio folder; fades come along. Split and delete check that no other "
             "track changed (else Edit/Undo). dry_run=true only plans. 15-30 s. Cubase 15.0.20+. Zone=yellow "
             "([DESTRUCTIVE] for delete / process with replace: Edit/Undo reverts)."
@@ -656,6 +658,23 @@ BRIDGE_TOOLS: list[Tool] = [
             "operations": {"type": "array", "items": {"type": "object"},
                            "description": "e.g. [{'speed': 0.8}, {'lowpass_hz': 4000}, {'bitcrush': 10}]"},
             "replace": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track", "at", "action"]),
+    ),
+    Tool(
+        name="cubase_edit_event",
+        description=(
+            "One part or event on any track (the one under position `at`): action='mute' / 'unmute' (Cubase's event "
+            "mute), 'duplicate' (count copies right after it, like Edit/Duplicate: a loop repeated), 'move' (to "
+            "position `to`). Read back from the exports; other tracks are compared before and after (Edit/Undo if they "
+            "changed). dry_run=true only plans. ~20 s. Cubase 15.0.20+. Zone=yellow (Edit/Undo reverts)."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            "at": _POSITION,
+            "action": {"type": "string", "enum": ["mute", "unmute", "duplicate", "move"]},
+            "to": _POSITION,
+            "count": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1},
             "dry_run": {"type": "boolean", "default": False},
         }, ["track", "at", "action"]),
     ),
@@ -1007,7 +1026,7 @@ PROJECT_TOOLS = {
     "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
-    "cubase_render", "cubase_edit_audio", "cubase_set_routing",
+    "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset",
 }
 
@@ -1096,11 +1115,14 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                 return ChordTrackOps(pm).read(args.get("from_bar"), args.get("to_bar"))
             return ChordTrackOps(pm).write(args["chords"], int(args.get("bar", 1)), bool(args.get("verify", True)),
                                            bool(args.get("dry_run", False)))
-        if name in ("cubase_render", "cubase_edit_audio"):
+        if name in ("cubase_render", "cubase_edit_audio", "cubase_edit_event"):
             from cubase_ai_bridge.audioedit import AudioEditOps
 
             if name == "cubase_render":
                 return AudioEditOps(pm).render(str(args["track"]), args.get("bar"))
+            if name == "cubase_edit_event":
+                return AudioEditOps(pm).event(str(args["track"]), args["at"], str(args["action"]), args.get("to"),
+                                              int(args.get("count", 1)), bool(args.get("dry_run", False)))
             keys = ("fade_in", "fade_out", "remove_fades", "positions", "operations", "replace", "dry_run")
             return AudioEditOps(pm).edit(str(args["track"]), args["at"], str(args["action"]),
                                          **{k: args[k] for k in keys if args.get(k) is not None})

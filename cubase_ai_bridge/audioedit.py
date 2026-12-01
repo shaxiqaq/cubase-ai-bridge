@@ -33,8 +33,9 @@ if TYPE_CHECKING:
     from cubase_ai_bridge.project import ProjectOps
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
-               "bitcrush", "downsample_hz", "chop")
+               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start")
 ACTIONS = ("fade", "split", "delete", "process")
+EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
 DECLICK_S = 0.002
 MAX_PROCESS_S = 600.0
@@ -179,10 +180,50 @@ def chop(x: Any, rate: int, bounds: list[int], pattern: Any) -> tuple[Any, list[
     return np.concatenate(parts, axis=0), used
 
 
-def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: Any = None) -> tuple[Any, list[str]]:
-    """Apply operations in order; each is one {name: value} (see PROCESS_OPS). slice_bounds(grid) gives the chop
-    slice edges in samples for a grid like '1/8' (needs the tempo, so the caller provides it)."""
+def tape(x: Any, n: int, stop: bool) -> Any:
+    """A tape stop over the last n samples (the speed falls linearly to 0, pitch with it; silence after), or a tape
+    start over the first n (from 0 up to normal speed: the audio is pushed later by n / 2)."""
     np, _ = _libs()
+    n = max(2, min(n, len(x)))
+    i = np.arange(n, dtype=float)
+    if stop:
+        head = x[:len(x) - n]
+        pos = (len(x) - n) + i - i * i / (2 * n)   # integral of the falling speed
+    else:
+        head = None
+        pos = i * i / (2 * n)                      # integral of the rising speed
+    lo = np.clip(np.floor(pos).astype(int), 0, len(x) - 1)
+    hi = np.clip(lo + 1, 0, len(x) - 1)
+    frac = (pos - np.floor(pos))[:, None]
+    seg = x[lo] * (1 - frac) + x[hi] * frac
+    if stop:
+        return np.concatenate([head, seg], axis=0)
+    rest = x[int(pos[-1]) + 1:]
+    out = np.concatenate([seg, rest], axis=0)
+    return out[:len(x)] if len(out) >= len(x) else np.concatenate([out, np.zeros((len(x) - len(out), x.shape[1]))])
+
+
+def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: Any = None,
+            timing: dict[str, Any] | None = None) -> tuple[Any, list[str]]:
+    """Apply operations in order; each is one {name: value} (see PROCESS_OPS). slice_bounds(grid) gives the chop
+    slice edges in samples for a grid like '1/8'; timing has bars_s(n) (seconds of n bars from the event start),
+    length_s(value) (seconds of a note value there) and bpm (the project tempo there) - the caller knows the tempo."""
+    np, _ = _libs()
+    timing = timing or {}
+
+    def need(key: str, what: str) -> Any:
+        if key not in timing:
+            raise AudioEditError(f"{what} needs the project tempo")
+        return timing[key]
+
+    def refit(y: Any, factor: float, mode: str, label: str) -> tuple[Any, str]:
+        if not 0.25 <= factor <= 4:
+            raise AudioEditError(f"{label}: the length would change x{factor:.3f} (0.25..4 allowed)")
+        if mode == "speed":
+            return resample(y, factor), f"{label}: tape speed x{1 / factor:.3f} ({12 * math.log2(1 / factor):+.2f} st)"
+        if mode != "stretch":
+            raise AudioEditError("mode is 'stretch' (pitch kept) or 'speed' (tape: pitch follows)")
+        return stretch(y, factor), f"{label}: stretched x{factor:.3f} (pitch kept)"
     done = []
     y = x
     for op in operations:
@@ -240,6 +281,26 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             bounds = slice_bounds(value.get("grid", "1/8"), len(y))
             y, used = chop(y, rate, bounds, value["pattern"])
             done.append(f"chopped into {len(bounds) - 1} x {value.get('grid', '1/8')}: {' '.join(used)}")
+        elif name == "fit_bars":
+            spec = value if isinstance(value, dict) else {"bars": value}
+            bars = float(spec.get("bars", 0))
+            if bars <= 0:
+                raise AudioEditError("fit_bars is a number of bars, or {bars, mode: 'stretch' | 'speed'}")
+            target = need("bars_s", "fit_bars")(bars)
+            y, text = refit(y, target * rate / len(y), str(spec.get("mode", "stretch")), f"fitted to {bars:g} bar(s)")
+            done.append(text)
+        elif name == "fit_bpm":
+            spec = value if isinstance(value, dict) else {"from": value}
+            src = float(spec.get("from", 0))
+            if not 20 <= src <= 300:
+                raise AudioEditError("fit_bpm is the audio's own tempo (20..300), or {from, mode}")
+            bpm = need("bpm", "fit_bpm")
+            y, text = refit(y, src / bpm, str(spec.get("mode", "stretch")), f"{src:g} -> {bpm:g} BPM")
+            done.append(text)
+        elif name in ("tape_stop", "tape_start"):
+            secs = need("length_s", name)(value if value not in (None, True) else "1/2")
+            y = tape(y, round(secs * rate), name == "tape_stop")
+            done.append(f"{name.replace('_', ' ')} over {secs:.2f} s")
     peak = float(np.max(np.abs(y))) if len(y) else 0.0
     if peak > 1.0:
         done.append(f"peak {20 * math.log10(peak):+.1f} dBFS (written as float: no clipping in the file)")
@@ -329,6 +390,105 @@ class AudioEditOps:
     def _placed(self, ops: Any, track: str, file: str, start: int) -> dict[str, Any] | None:
         clips = self._clips(self.arr._exports(ops)["dp"]).get(track, [])
         return next((c for c in clips if abs(round(c["start"]) - start) <= 2 and file in (c.get("files") or [])), None)
+
+    # -------------------------------------------------------------- parts --
+
+    def _parts(self, ops: Any, exp: dict[str, Any], ch: dict[str, Any]) -> list[dict[str, Any]]:
+        """The track's parts / events: DAWproject clips, or (MIDI tracks) the event boundaries around its notes."""
+        clips = self._clips(exp["dp"]).get(ch["name"])
+        if clips:
+            return clips
+        if ch["type"] == "midi" and exp.get("midi"):
+            mt = next((t for t in exp["midi"]["tracks"] if t["name"] == ch["name"]), None)
+            starts = [n["start"] for n in mt["notes"]] if mt else []
+            if starts:
+                return [{"start": a, "end": b, "files": []} for a, b in self.arr.part_spans(ops, ch["id"], exp["tempo"], starts)]
+        return []
+
+    def event(self, track: str, at: Any, action: str, to: Any = None, count: int = 1, dry_run: bool = False) -> dict[str, Any]:
+        """Mute / unmute, duplicate (count copies right after it, like Edit/Duplicate) or move (to a position) the part
+        or event of `track` under `at` - on any track type."""
+        if action not in EVENT_ACTIONS:
+            raise self.Error(f"action is one of {', '.join(EVENT_ACTIONS)}")
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        if ops.direct is None:
+            raise self.Error("editing parts needs Cubase 15.0.20+ (mixer tree)")
+        t0 = time.monotonic()
+        ch, mixer = self._channel(ops, track)
+        cursor = ops.transport().get("position")
+        exp = self.arr._exports(ops)
+        tempo = exp["tempo"]
+        at_tick = self._position(tempo, at)
+        parts = self._parts(ops, exp, ch)
+        hits = [p for p in parts if p["start"] <= at_tick < p["end"]]
+        if len(hits) != 1:
+            raise self.Error(f"{'several parts overlap' if hits else 'no part'} on {ch['name']!r} at {tempo.position(at_tick)}",
+                             [[tempo.position(p["start"]), tempo.position(p["end"])] for p in parts][:30])
+        s, e = round(hits[0]["start"]), round(hits[0]["end"])
+        info: dict[str, Any] = {"track": ch["name"], "action": action, "part": [tempo.position(s), tempo.position(e)]}
+        want: list[tuple[int, int]] = []
+        if action == "duplicate":
+            if not 1 <= int(count) <= 64:
+                raise self.Error("count is 1..64")
+            want = [(s + k * (e - s), e + k * (e - s)) for k in range(1, int(count) + 1)]
+            info["copies"] = [[tempo.position(a), tempo.position(b)] for a, b in want]
+        elif action == "move":
+            if to is None:
+                raise self.Error("move needs to (a bar like 9 or a position)")
+            dest = self._position(tempo, to)
+            want = [(dest, dest + e - s)]
+            info["to"] = [tempo.position(dest), tempo.position(dest + e - s)]
+        if dry_run:
+            return {**info, "dry_run": "nothing was changed"}
+        before = self._fingerprint(exp, ch["name"])
+        in_dawproject = bool(self._clips(exp["dp"]).get(ch["name"]))
+        try:
+            self._select_event(ops, ch, mixer, tempo, (s + e) // 2)
+            if action in ("mute", "unmute"):
+                self._run(ops, "Edit/Mute Events" if action == "mute" else "Edit/Unmute Events", action)
+            elif action == "duplicate":
+                for _ in want:
+                    self._run(ops, "Edit/Duplicate", "duplicating")  # the copy is selected: the next one follows it
+            else:
+                ops.set_transport(position=tempo.position(want[0][0]))
+                self._run(ops, "Edit/Move to Cursor", "moving")
+        finally:
+            if cursor:
+                ops.set_transport(position=cursor)
+        after_exp = self.arr._exports(ops)
+        after = self._fingerprint(after_exp, ch["name"])
+        moved = sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
+        if moved:
+            ops.run_command("Edit/Undo")
+            raise self.Error(f"other tracks changed too ({', '.join(moved)}): the edit was undone (Edit/Undo)")
+        now = self._parts(ops, after_exp, ch)
+        sig = self._sig(now)
+        if action in ("duplicate", "move"):
+            ok = all(any(abs(a - x) <= 1 and abs(b - y) <= 1 for x, y in sig) for a, b in want)
+            if action == "move" and not (s < want[0][1] and want[0][0] < e):
+                ok = ok and not any(abs(x - s) <= 1 and abs(y - e) <= 1 for x, y in sig)  # gone from where it was
+        else:
+            target = next((p for p in now if abs(round(p["start"]) - s) <= 1), None)
+            if in_dawproject:  # the DAWproject export keeps muted clips (enable=false)
+                ok = target is not None and bool(target.get("muted")) == (action == "mute")
+            else:  # a muted part of a MIDI track drops out of the MIDI export
+                ok = (target is None) == (action == "mute")
+        info["parts_now"] = [[tempo.position(a), tempo.position(b)] for a, b in sig][:40]
+        info.update(verified=ok, ok=ok, took_s=round(time.monotonic() - t0, 1))
+        return info
+
+    @staticmethod
+    def _sig(parts: list[dict[str, Any]]) -> list[tuple[int, int]]:
+        return sorted((round(p["start"]), round(p["end"])) for p in parts)
+
+    def _fingerprint(self, exp: dict[str, Any], skip: str) -> dict[str, Any]:
+        """Every other track's clips (DAWproject) and MIDI notes: what an edit of one part must leave alone."""
+        out: dict[str, Any] = {n: self._sig(c) for n, c in self._clips(exp["dp"]).items() if n != skip}
+        for t in (exp.get("midi") or {}).get("tracks", []):
+            if t["name"] != skip:
+                out[f"{t['name']} (notes)"] = sorted((round(n["start"]), n["key"]) for n in t["notes"])
+        return out
 
     # ------------------------------------------------------------- render --
 
@@ -582,8 +742,15 @@ class AudioEditOps:
             out.append(n)
             return out
 
+        entry = tempo._bar_entry(s)
+        bar_ticks = entry[2] * 4 * 480 / entry[3]
+        timing = {
+            "bars_s": lambda n: tempo.ticks_to_seconds(s + round(n * bar_ticks)) - sec0,
+            "length_s": lambda v: tempo.ticks_to_seconds(s + self._length(tempo, v, s)) - sec0,
+            "bpm": round(tempo.bpm_at(s), 3),
+        }
         try:
-            y, done = process(seg, rate, operations, slice_bounds)
+            y, done = process(seg, rate, operations, slice_bounds, timing)
         except AudioEditError as err:
             raise self.Error(str(err)) from None
         new_s = len(y) / rate
