@@ -3290,7 +3290,45 @@ def test_round4() -> None:
     assert fake.values[1] == 0.75 and HOST_TAGS + 1 not in fake.writes and 2 not in fake.writes and 4 not in fake.writes
     assert res["parameters"] == 3 and res["differ"] == 1 and res["first_differences"][0]["tag"] == 3, res
     assert fake.writes.count(3) == 2  # written, read back, written again
-    print("  round 4 OK (gain staging level over active passages, effect chain names and parameter writes)")
+
+    # choice options are written at k/(n-1): Cubase's EQ type shows floor(v*7) but plays round(v*7)
+    from cubase_ai_bridge.direct import DirectOps
+
+    eq_types = [("Parametric I", 0.0), ("Low Shelf I", 0.1484), ("High Pass I", 0.2891), ("High Pass II", 0.4297),
+                ("Parametric II", 0.5781), ("Low Shelf II", 0.7188), ("Low Shelf III", 0.8594), ("Low Shelf IV", 1.0)]
+    ranges = [(d, lo, hi) for (d, lo), hi in zip(eq_types, [p for _, p in eq_types[1:]] + [1.0])]
+    for k, (d, lo, hi) in enumerate(ranges):
+        v = DirectOps._step_value(ranges, lo, hi)[0]
+        assert abs(v - k / 7) < 1e-9 and round(v * 7) == k, (d, v)
+        assert int(v * 7 + 1e-9) == k  # and the display shows the same option
+    sparse = [("a", 0.0, 0.3), ("b", 0.3, 0.4), ("c", 0.4, 1.0)]  # 1/2 lies in 'c': the scan missed options
+    assert DirectOps._step_value(sparse, 0.3, 0.4) == [0.3]
+
+    # reference EQ match: a known tilt is found again and fitted with Cubase's band types
+    from cubase_ai_bridge import eqmatch as EM
+
+    tilt = [{"kind": "low_shelf", "freq_hz": 160.0, "gain_db": -4.0, "q": 0.7},
+            {"kind": "peak", "freq_hz": 2500.0, "gain_db": 3.0, "q": 1.4}]
+    diff = EM.total_db(tilt)
+    target, w = EM.target_curve(diff, 1.0, 6.0)
+    assert abs(sum(t * x for t, x in zip(target, w))) < 1e-6  # centred: a level offset is not tonal
+    plan = EM.assign_slots(EM.fit(target, w, 4, 6.0))
+    after = [d + c for d, c in zip(diff, EM.total_db(plan))]
+    assert EM.tonal_error(diff) > 1.5 and EM.tonal_error(after) < 0.4, (EM.tonal_error(diff), EM.tonal_error(after), plan)
+    low = next(b for b in plan if b["band"] == 1)
+    assert low["kind"] == "low_shelf" and low["gain_db"] > 2, plan  # the cut bass is lifted on band 1
+    assert [b["band"] for b in plan] == sorted({b["band"] for b in plan}) and all(1 <= b["band"] <= 4 for b in plan)
+    assert all(EM.type_name(b["kind"]) in ("Low Shelf II", "High Shelf I", "Parametric I", "Parametric II") for b in plan)
+    assert all(b["q"] >= 1.0 for b in plan if b["kind"] == "peak")  # Parametric II does nothing below Q 1
+    assert EM.fit([0.0] * len(target), w) == []  # nothing to correct, no band
+    half, _ = EM.target_curve(diff, 0.5, 6.0)
+    assert all(abs(h - t / 2) < 1e-9 for h, t in zip(half, target))
+    clipped, _ = EM.target_curve([None if i % 2 else 20.0 * (i < 10) for i in range(len(diff))], 1.0, 3.0)
+    assert max(abs(c) for c in clipped) <= 3.0
+    peak = EM.band_db("peak", 1000.0, 6.0, 1.0)
+    assert 4.5 < peak[EM.CENTERS.index(1000)] < 6.0 and abs(peak[0]) < 0.1  # band-averaged: under the peak gain
+    print("  round 4 OK (gain staging level over active passages, effect chain names and parameter writes, choice "
+          "values at k/(n-1), reference EQ fit)")
 
 def main() -> int:
     print("ai_bridge selftest")
