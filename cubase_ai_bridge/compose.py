@@ -217,9 +217,10 @@ def parse_line(text: Any) -> list[tuple[int | None, float, int | None]]:
 def build(chords: Any = None, bass: Any = None, drums: dict[str, str] | None = None, notes: list[Any] | None = None,
           bar_q: float = 4.0, style: str = "block", rate: float = 0.5, voicing: str = "smooth", octave: int = 3,
           bass_octave: int = 1, steps: int = 16, swing: float = 50.0, swing_unit: int = 16, repeat: int = 1,
-          velocity: int | None = None, play_chords: bool = True) -> dict[str, Any]:
+          velocity: int | None = None, play_chords: bool = True, length_q: float | None = None) -> dict[str, Any]:
     """The notes to write, relative to the start bar: {'notes': [(start_q, length_q, key, velocity)], 'length_q',
-    'parts'}. Drum patterns and chords loop to the length of the longest part; repeat repeats the whole block."""
+    'parts'}. Drum patterns and chords loop to the length of the longest part; repeat repeats the whole block
+    (length_q: the block's length, e.g. the bars taken from a MIDI file; otherwise whole bars)."""
     if style not in STYLES:
         raise ComposeError(f"style is one of {', '.join(STYLES)}")
     if not 50 <= swing <= 75:
@@ -321,7 +322,7 @@ def build(chords: Any = None, bass: Any = None, drums: dict[str, str] | None = N
     if not events:
         raise ComposeError("nothing to write: give chords, bass, drums or notes")
     block = max(s + l for s, l, _, _ in events)
-    block = math.ceil(block / bar_q - 1e-9) * bar_q
+    block = max(block, length_q) if length_q else math.ceil(block / bar_q - 1e-9) * bar_q
     out = []
     for r in range(repeat):
         out += [(s + r * block, l, k, v) for s, l, k, v in events]
@@ -480,19 +481,37 @@ class ComposeOps:
               octave: int = 3, bass_octave: int = 1, steps: int = 16, swing: float = 50.0, swing_unit: int = 16,
               repeat: int = 1, velocity: int | None = None, play_chords: bool = True, new_track: str | None = None, instrument: str | None = None,
               verify: bool = True, dry_run: bool = False, file: str | None = None,
-              controllers: list[dict[str, Any]] | None = None, sustain: Any = None) -> dict[str, Any]:
+              controllers: list[dict[str, Any]] | None = None, sustain: Any = None, midi_file: str | None = None,
+              midi_track: Any = None, midi_bars: Any = None) -> dict[str, Any]:
         if bar < 1:
             raise self.Error("bar starts at 1")
+        taken, file_events, length_q = None, [], None
+        if midi_file:
+            from cubase_ai_bridge.midifile import MidiFileError, load
+
+            try:
+                got = load(midi_file, midi_track, midi_bars)
+            except MidiFileError as e:
+                raise self.Error(str(e), e.details) from None
+            if not got["notes"]:
+                raise self.Error("that part of the file has controller events but no notes", got["taken"])
+            notes = list(notes or []) + got["notes"]
+            taken, file_events, length_q = got["taken"], got["events"], got["length_q"]
+        elif midi_track is not None or midi_bars is not None:
+            raise self.Error("midi_track and midi_bars go with midi_file")
         kw = dict(chords=chords, bass=bass, drums=drums, notes=notes, style=style, rate=rate, voicing=voicing,
                   octave=octave, bass_octave=bass_octave, steps=steps, swing=swing, swing_unit=swing_unit, repeat=repeat,
-                  velocity=velocity, play_chords=play_chords)
+                  velocity=velocity, play_chords=play_chords, length_q=length_q)
         if dry_run:
             try:
                 plan = build(bar_q=4.0, **kw)
             except ComposeError as e:
                 raise self.Error(str(e)) from None
             tempo = TempoMap([(0, 120)])
-            return self._report(plan, tempo, bar, track, file, dry_run=True)
+            out = self._report(plan, tempo, bar, track, file, dry_run=True)
+            if taken:
+                out["from_midi_file"] = taken
+            return out
         if new_track is not None and new_track not in ("instrument", "midi"):
             raise self.Error("new_track is 'instrument' or 'midi'")
         self.pm.guard_single_project()
@@ -531,6 +550,10 @@ class ComposeOps:
             raise self.Error(str(e)) from None
         rows = [(start + round(q * PPQ), start + round((q + l) * PPQ), k, v, 0) for q, l, k, v in plan["notes"]]
         events, lanes = self._controller_events(controllers, sustain, chords, repeat, plan, tempo, start, bar_q)
+        if file_events:  # the file's controllers, repeated with its notes
+            block = plan["length_q"] / max(1, repeat)
+            events = sorted(events + [(start + round((q + r * block) * PPQ), m) for r in range(max(1, repeat))
+                                      for q, m in file_events], key=lambda e: e[0])
         data = midi_file_tracks([{"name": "ai_write", "notes": rows, "events": events}], tempo.bpm,
                                 (bar_entry[2], bar_entry[3]))
         self.place(ops, target, data, 1, steps_done)
@@ -541,6 +564,8 @@ class ComposeOps:
         result["tempo_map"] = tempo_source
         if lanes:
             result["controllers"] = lanes
+        if taken:
+            result["from_midi_file"] = taken
         if verify:
             result["verified"] = self._verify(plan, tempo, start, target["name"], bar, result)
             if events:

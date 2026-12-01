@@ -3327,8 +3327,63 @@ def test_round4() -> None:
     assert max(abs(c) for c in clipped) <= 3.0
     peak = EM.band_db("peak", 1000.0, 6.0, 1.0)
     assert 4.5 < peak[EM.CENTERS.index(1000)] < 6.0 and abs(peak[0]) < 0.1  # band-averaged: under the peak gain
+
+    # MIDI files: a range of one track in, looped exactly; a range of a file cut out with tempo / signature / CC carried
+    import io
+    import tempfile
+
+    import mido
+
+    from cubase_ai_bridge.arrangement import read_midi_file
+    from cubase_ai_bridge.compose import build
+    from cubase_ai_bridge.midifile import MidiFileError, crop, load
+
+    mf = mido.MidiFile(type=1, ticks_per_beat=96)
+    mf.tracks.append(mido.MidiTrack([mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(90)),
+                                     mido.MetaMessage("time_signature", numerator=3, denominator=4)]))
+
+    def midi_track(name, notes, ccs=()):
+        ev = [(0, 0, mido.MetaMessage("track_name", name=name))]
+        for t, k, ln, v in notes:
+            ev += [(t, 1, mido.Message("note_on", note=k, velocity=v, channel=2)),
+                   (t + ln, 0, mido.Message("note_off", note=k, velocity=0, channel=2))]
+        ev += [(t, 1, mido.Message("control_change", control=c, value=v, channel=2)) for t, c, v in ccs]
+        tr, last = mido.MidiTrack(), 0
+        for t, _, m in sorted(ev, key=lambda e: (e[0], e[1])):
+            tr.append(m.copy(time=t - last))
+            last = t
+        return tr
+
+    bar = 3 * 96
+    mf.tracks.append(midi_track("Piano", [(0, 60, 96, 100), (bar, 64, 96, 90), (2 * bar + 48, 67, 300, 80)],
+                                [(10, 64, 127), (bar - 5, 1, 40), (2 * bar + 10, 1, 90)]))
+    mf.tracks.append(midi_track("Bass", [(0, 36, 192, 110), (bar, 38, 192, 100)]))
+    path = Path(tempfile.mkdtemp()) / "in.mid"
+    mf.save(str(path))
+    whole = load(path)
+    assert whole["taken"]["tracks"] == ["Piano", "Bass"] and len(whole["notes"]) == 5 and whole["length_q"] is None
+    assert whole["taken"]["signature"] == "3/4" and whole["taken"]["file_tempo_bpm"] == 90.0
+    part = load(path, "pia", [2, 3])
+    assert part["notes"] == [[64, 0.0, 1.0, 90], [67, 3.5, 2.5, 80]], part["notes"]  # the last note ends at the range end
+    assert [(q, m.control, m.value, m.channel) for q, m in part["events"]] == [(0.0, 64, 127, 0), (0.0, 1, 40, 0), (3.104167, 1, 90, 0)]
+    assert part["length_q"] == 6.0
+    assert load(path, 2)["notes"] == [[36, 0.0, 2.0, 110], [38, 3.0, 2.0, 100]]
+    for bad in (("Drums", None), (3, None), (None, [5, 4])):
+        try:
+            load(path, *bad)
+            raise AssertionError(bad)
+        except MidiFileError:
+            pass
+    looped = build(notes=part["notes"], length_q=part["length_q"], repeat=2, bar_q=4.0)
+    assert [n[0] for n in looped["notes"]] == [0.0, 3.5, 6.0, 9.5] and looped["length_q"] == 12.0
+    buf = io.BytesIO()
+    crop(mf, {0, 1}, bar, 3 * bar).save(file=buf)
+    cut = read_midi_file(buf.getvalue())
+    assert [(n["start"], n["end"], n["key"]) for n in cut["tracks"][0]["notes"]] == [(0.0, 480.0, 64), (1680.0, 2880.0, 67)]
+    assert [(t, m.value) for t, m in cut["tracks"][0]["events"]] == [(0.0, 127), (0.0, 40), (1490.0, 90)]
+    assert round(cut["tempo"].bpm_at(0)) == 90 and cut["tempo"].bars[0][2:] == (3, 4) and len(cut["tracks"]) == 1
     print("  round 4 OK (gain staging level over active passages, effect chain names and parameter writes, choice "
-          "values at k/(n-1), reference EQ fit)")
+          "values at k/(n-1), reference EQ fit, MIDI file ranges in and out)")
 
 def main() -> int:
     print("ai_bridge selftest")

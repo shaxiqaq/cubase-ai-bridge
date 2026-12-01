@@ -346,6 +346,23 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"path": {"type": "string"}, "name": {"type": "string"}}, ["path"]),
     ),
     Tool(
+        name="cubase_export_midi",
+        description=(
+            "Exports MIDI to a .mid file: Cubase's own MIDI export (the notes as they play, controllers, the tempo "
+            "track - ramps as steps - and signatures), cut to `tracks` (names; default every MIDI / instrument track) "
+            "and bars start..end (moved to start at 0; controller, tempo and signature values set before start carry "
+            "over), then read back note by note. To bring a .mid in: cubase_write_midi midi_file=... (at any bar of a "
+            "track) or cubase_import_midi (new tracks). ~3 s. Zone=green."
+        ),
+        inputSchema=_schema({
+            "path": {"type": "string", "description": "Where to write the .mid file."},
+            "tracks": {"type": ["string", "array"], "items": {"type": "string"}},
+            "start": {"type": "integer", "minimum": 1, "description": "First bar (default 1)."},
+            "end": {"type": "integer", "minimum": 1, "description": "Last bar, included (default: the end)."},
+            "overwrite": {"type": "boolean", "default": False},
+        }, ["path"]),
+    ),
+    Tool(
         name="cubase_export_mixdown",
         description=(
             "Exports the main mix (File > Export Audio Mixdown + Audio Export > Perform Audio Export) with the "
@@ -589,7 +606,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "accent, o soft, g ghost, . rest; GM drum keys); plain notes ([pitch, start, length, velocity] in quarters "
             "from the start bar). Drums and chords loop to the longest part, repeat repeats the block, swing 50-75 "
             "shifts off-beat 16ths (swing_unit=8: 8ths). controllers=[...] adds CC / pitch bend / aftertouch curves "
-            "and sustain='chords' | 'bar' | 'half' | '1/2' | 'hold' pedals (CC64) into the part. The notes are added "
+            "and sustain='chords' | 'bar' | 'half' | '1/2' | 'hold' pedals (CC64) into the part. midi_file=<.mid> "
+            "writes a file's notes and controllers (midi_track: one of its tracks; midi_bars: some of its bars, looped "
+            "exactly by repeat). The notes are added "
             "as a new part (existing ones stay). new_track='instrument' / "
             "'midi' creates the track (+ instrument to load). Reads the track back and checks every note and "
             "controller event (verify). "
@@ -620,6 +639,12 @@ BRIDGE_TOOLS: list[Tool] = [
             "file": {"type": "string", "description": "Also save the generated .mid here."},
             "controllers": _CONTROLLERS,
             "sustain": _SUSTAIN,
+            "midi_file": {"type": "string", "description": "A .mid file whose notes (and CC / pitch bend / program events) "
+                          "are written at bar - musical positions, the file's tempo does not matter."},
+            "midi_track": {"type": ["string", "integer"], "description": "Which track of midi_file (name or 1-based number among "
+                           "the tracks with notes); default all of them."},
+            "midi_bars": {"type": ["integer", "array"], "items": {"type": "integer"},
+                          "description": "[first, last] bars of midi_file (its own signature); repeat then loops exactly that range."},
         }, ["track"]),
     ),
     Tool(
@@ -1242,7 +1267,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1448,8 +1473,13 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("bar", "chords", "bass", "drums", "notes", "style", "rate", "voicing", "octave", "bass_octave",
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
-                    "verify", "dry_run", "file", "controllers", "sustain")
+                    "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_export_midi":
+            from cubase_ai_bridge.midifile import MidiFileOps
+
+            return MidiFileOps(pm).export(str(args["path"]), args.get("tracks"), args.get("start"), args.get("end"),
+                                          bool(args.get("overwrite", False)))
         if name == "cubase_read_arrangement":
             from cubase_ai_bridge.arrangement import ArrangementOps
 
