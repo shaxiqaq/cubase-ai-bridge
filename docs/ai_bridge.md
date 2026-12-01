@@ -3,7 +3,7 @@
 > 本文件随仓库维护。
 
 AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，也不模拟键盘鼠标。
-代码在独立仓库 `cubase-ai-bridge`，入口 `run_server.py`（stdio MCP 服务）。桥接脚本当前版本 1.4.1
+代码在独立仓库 `cubase-ai-bridge`，入口 `run_server.py`（stdio MCP 服务）。桥接脚本当前版本 1.5.0
 （1.3.0 是改名前装在 `kistudio` 文件夹里的旧脚本，协议相同）。
 
 - **Cubase 15.0.20 及以上**（本机 15.0.30）：全部功能，包括加载、删除插件和乐器（MIDI Remote API 1.3 的 Direct Access 和插件管理器）。
@@ -46,6 +46,8 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_write_midi` | 从第 `bar` 小节起往乐器轨或 MIDI 轨写音符：和弦进行（`"Fmaj7 Em7 \| Dm7:2 G7:2 \| %"`，默认每个和弦一小节，`:数字` 是四分音符数，`%` 重复上一个；支持 maj7、m7、7、m9、add9、sus4、m7b5、dim7、13、斜杠和弦等），声部 `voicing` = smooth（自动选转位，手不乱跳）/ root / spread（根音低八度），`style` = block / arp / arp_down / pulse；贝斯 `bass` = `"roots"`、`"root_fifth"`（跟着和弦）或 `"F1:4 E1:2 r:2"`；鼓 `drums` = `{"kick": "x...x...", "snare": "....x...", "hat": "x.x.x.x."}`（每个字符一个十六分音符，x 普通、X 重音、o 轻、g 鬼音、. 休止，GM 鼓号）；`notes` 直接给音符 `[音高, 起点, 时值, 力度]`（四分音符为单位，从起始小节算）。`swing` 50–75（`swing_unit` 16 或 8），`repeat` 重复整块，`play_chords=false` 时和弦只用来生成贝斯。目标轨不存在时 `new_track="instrument"`/`"midi"` 新建（`instrument` 顺便装乐器）。写完读回逐个核对音符（`verify`）。`dry_run=true` 只生成不写入，`file` 另存 .mid。约 15–20 秒 |
 | `cubase_edit_midi` | 改乐器轨 / MIDI 轨上已有的音符：起点落在 `from_bar`–`to_bar`（不给 `to_bar` 就到结尾；`pitch_low`/`pitch_high` 再按音高缩小）的音。`action="modify"` 时可以同时给：`transpose` 移调半音、`quantize` 量化（`"1/16"`、`"1/8T"` 等，`strength` 强度 %，`quantize_ends` 连结尾一起）、`velocity` 设定 / `velocity_scale` 按 % 缩放 / `velocity_add` 加减、`humanize_timing`（± tick，480 = 一拍）/ `humanize_velocity` 人性化（`seed` 固定随机，可复现）、`length`（`"legato"` 连奏或四分音符数）/ `length_scale`；`action="delete"` 删掉；`action="replace"` 删掉后写入 `new={...}`（参数同 `cubase_write_midi`）。只重写含这些音的片段（控制器数据保留，自动化不动），写完整轨读回逐个核对。`dry_run=true` 只列出改前 / 改后。约 20 秒 |
 | `cubase_edit_arrangement` | 编曲结构，一次作用于所有轨：`insert_bars`（`bar` 前插入 `bars` 个空小节，后面右移）、`delete_bars`（删掉 `from_bar`–`to_bar`，后面左移）、`copy_bars`（复制到第 `to` 小节；`insert=true` 默认先腾出位置，`false` 叠在原有内容上）、`move_bars`（移到原来的第 `to` 小节之前）、`add_marker`（`bar` + `name`；给 `to_bar` 就是循环标记）。插入 / 删除时标记跟着移动。复制 / 移动先在范围边界切开所有轨；跨过边界的音会被切成两个，所以会先停下并列出它们，`allow_split=true` 才执行。`tracks=[...]`（乐器 / MIDI 轨）改为只按音符复制 / 移动，什么都不切、不移位。前后各读一遍编曲，逐个核对音符、音频事件和标记；`dry_run=true` 只给计划。约 30 秒 |
+| `cubase_write_automation` | 往一条轨写自动化：实时播放 `from_bar`–`to_bar`（`to_bar` 整小节；只给 `points` 时用点的首尾当范围），打开这条轨的"写入自动化"，像推推子一样把曲线送进去（Direct Access 写的值不会被录）。`parameter`：`volume`（dB，`"-inf"` 静音）、`pan`（-100 左 … 100 右）、`mute`（0/1）、`send_level`（dB）/ `send_on` + `send` 1–8、`low_cut` / `high_cut`（Hz，滤波器没开会先打开）、`eq_gain`（dB）/ `eq_freq`（Hz）/ `eq_q` + `band` 1–4、`quick_control`（0..1）+ `index` 1–8（乐器参数靠分配给它的快速控制）、`plugin`（`insert` + `param`；0..1，`display=true` 用插件自己显示的数字）。曲线：`points` `[[位置, 值], ...]`（`interpolation="hold"` 为阶梯）、`ramp` `{from, to, shape}`（linear / ease_in / ease_out / s_curve）、`lfo` `{min, max, period "1/4", wave, phase}`（sine / triangle / square / saw_up / saw_down）、`steps` `{values, every "1/8"}`；直线按参数自己的 0..1 范围走，和 Cubase 两点之间画的线一样。`lanes=[...]` 一遍写同一条轨的几个参数。写完在每条曲线上取点读回核对（`verify`，不对就再写一遍）；`quiet=true`（默认）播放时静音主输出；`dry_run=true` 只给计划。耗时 = 范围长度 + 约 8 秒 |
+| `cubase_read_automation` | 读一条轨某个参数的自动化数值：`from_bar`–`to_bar` 每 `every`（默认 `"1/4"`，也可以 `"1 bar"`；最多 128 个位置）把光标移过去，读 Cubase 跟着自动化给出的值（读取自动化暂时打开）。参数字段和写自动化相同。每个位置约 0.15 秒 + 约 4 秒，光标放回原处 |
 
 **混音快照**（Windows，Cubase 15）
 
@@ -197,7 +199,26 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - 实测：导入一个 MIDI 文件后用新的连接列通道（显示 `nameless_probe`，类型 midi）、按这个名字改名成"AI 无名轨"、再按新名字删除，都成功。
 - 采样分析第 2 版：文件名里写的速度和调性（Cymatics 等采样包的"86 BPM A Min"、"170BPM"）优先于估计值（`bpm_source` / `key_source` 标明来源）；能量 85 % 以上集中在前 0.4 秒的算单发、不给调性（两秒多长尾的底鼓原来被当成持续音还带了调性）。第 3 版再加两条：只敲一下、之后只衰减不再起音的声音（909 底鼓的长尾、锣、镲）和名字或文件夹里有鼓件词（kick、snare、hat、cymbal、tom、perc……底鼓、军鼓、踩镲）的采样都算打击乐：不给调性，没有节拍就是单发。条目带版本号，分析方法变了会重新分析。
 
+## 自动化实测（2026-12-01，测试曲02）
+
+- 先试的几件事：
+  - 播放中、打开"写入自动化"（通道 tag 4013）时，用 Direct Access 写的值**不会**被录；经脚本的宿主值绑定写的值会（和推推子一样）。所以脚本 1.5 给选中轨加了前置滤波、通道 EQ、8 个发送和 8 个快速控制的绑定；音量 / 声像 / 静音走原来的通道组，插件参数走选中轨的插入槽查看器。
+  - 播放时位置大约每 16 毫秒更新一次（`snap`），每个值按"读到的位置 + 20 毫秒"取曲线，点落在应在位置的 10–20 毫秒内；Cubase 自己会精简点。
+  - 停下后移动光标，Cubase 会按自动化给出参数值，所以能逐点读回核对。但刚写完的约 0.5 秒里，被推过的控件还算"按着"，保持最后一个值，不跟自动化——读回前要等它松开。
+  - Cubase 停止时会重置它的 MIDI 输出：恰好那一刻发出的消息（多半是停止命令的回执）会丢，6 次丢 4 次。停止现在不等回执，按播放状态确认（必要时从脚本缓存重新拉一次走带状态）。
+  - 每个 `set` 会回来三条消息（回执、值、显示），两条曲线同时写时每秒几百条，Cubase 会丢自己发出的消息；所以脚本 1.5 加了 `put`（不回执、不回报，直到 `loud`）。
+  - 开始播放后约 0.2 秒脚本会卡住半秒左右，所以预卷 1.2 秒，这段卡顿落在范围之前。
+  - 插入槽查看器显示的是插件的遥控页面，名字和参数名不一样（StudioEQ 的 `FreqLFL` 在查看器里叫 `1 Freq`，还出现两次）；所以先用 Direct Access 把参数临时改成一个特征值，看查看器哪个槽跟着变，就是它，再改回原值。
+- 结果（134 BPM，每次约 9–12 秒，其中播放约 5 秒）：Lead 音量 -20 → 0 dB 渐变（读回差 0.03 dB 以内）；Pad 声像 sine LFO（±80，二分音符一周）+ 高切 18 kHz → 600 Hz → 18 kHz 一遍写完；EQ 第 2 段增益折线、频率 triangle LFO、静音八分音符步进；发送 1 电平从 -∞ 起的折线；StudioEQ 低频段频率按显示值 100 → 2000 Hz（ease_in）；每条读回都在容差内。未分配的快速控制会直接报出来；Edit/Undo 撤销写入。
+- 范围之前的自动化不动；范围之后接着原来的点走——后面没有点时保持最后写入的值（和在 Cubase 里画线一样）。
+
 ## 已知限制
+
+- **自动化**：
+  - 实时播放写入：范围多长就要播多久（一次最多 300 秒），默认静音主输出（`quiet=false` 可以听着写）。按 Cubase 默认的 Touch 模式设计（Auto-Latch、Cross-Over 也一样）；Trim 模式写的是修剪量，读回会对不上并提示。
+  - 起点和拐角可能差 10–40 毫秒；Cubase 会精简点，极快的变化（比 1/32 音符还快的 LFO）会被抹平。
+  - 乐器参数只能通过分配好的快速控制写（插入槽查看器只看插入效果器）；一次只写一个插件参数；插件参数必须在插件的遥控页面上（Cubase 只录经控件推动的值）。
+  - 删除自动化没有做（Process Project Logical Editor 的"在循环内删除"实际删整条轨）：要清掉一段就写一条平线，或者 Edit/Undo。
 
 - **混音体检**：分轨靠逐条独奏导出，时间约等于轨数 × 单次导出；独奏时发往 FX 通道的效果声按 Cubase 自己的独奏规则处理。参考曲只读 WAV（MP3 等先转成 WAV）。掩蔽是按整段频谱能量的粗判（不分时间先后），提示“可能打架”的范围，最后要靠耳朵确认。
 - **选音色**：只能选插件以参数形式提供的音色；插件自己窗口里的预设、磁盘上的 .vstpreset、Cubase 的预设浏览器都碰不到。列出选项时会把选项过一遍（插件可能短暂加载每一个），之后恢复原值。
@@ -208,7 +229,7 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - **读工程内容**：
   - Cubase 的 DAWproject 导出不含普通 MIDI 轨和标记；MIDI 轨的音符改从 MIDI 导出读；MIDI 轨的片段边界靠 `Locate Next Event` 走出来（同一条轨上重叠的片段会配错对）。
   - 标记的名字读不到（Cubase 自绘界面）。在 `文件 > 导出 > MIDI 文件` 的导出选项里勾上"导出标记"后，MIDI 文件里就带名字，工具会直接用。只扫编号 1–9 的标记和循环标记，更后面的只给位置（`other_marker_positions`）。
-  - 和弦轨、自动化曲线的具体数值不读（自动化只报参数名和点数）。
+  - 和弦轨不读；自动化这里只报参数名和点数，具体数值用 `cubase_read_automation` 读。
   - DAWproject 导出会把工程用到的音频复制进临时包：大工程（LastRegrets 约 1 GB 音频）会慢一些，临时占用同样大的磁盘空间，读完即删。
 
 

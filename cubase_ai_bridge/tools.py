@@ -27,6 +27,36 @@ _INSERT = {
     "type": ["string", "integer"],
     "description": "Insert slot number 1-16, the plug-in name (exact or unique part), or 'instrument' for an instrument track's instrument.",
 }
+_POSITION = {"type": ["number", "string"], "description": "Bar number (2.5 = halfway through bar 2) or 'bar. beat. 16th. tick'."}
+_VALUE = {"type": ["number", "string", "boolean"]}
+_AUTOMATION_TARGET = {
+    "parameter": {"type": "string", "enum": ["volume", "pan", "mute", "send_level", "send_on", "low_cut", "high_cut",
+                                             "eq_gain", "eq_freq", "eq_q", "quick_control", "plugin"]},
+    "send": {"type": "integer", "minimum": 1, "maximum": 8, "description": "For send_level / send_on."},
+    "band": {"type": "integer", "minimum": 1, "maximum": 4, "description": "For eq_gain / eq_freq / eq_q."},
+    "index": {"type": "integer", "minimum": 1, "maximum": 8, "description": "For quick_control."},
+    "insert": {"type": ["string", "integer"], "description": "For plugin: insert slot 1-16 or the plug-in name."},
+    "param": {"type": ["string", "integer"], "description": "For plugin: parameter name or 1-based index."},
+    "display": {"type": "boolean", "default": False,
+                "description": "For plugin: values are the plug-in's displayed numbers (e.g. Hz) instead of 0..1."},
+}
+_AUTOMATION_CURVE = {
+    "points": {"type": "array", "items": {"type": "array", "items": {"type": ["number", "string", "boolean"]},
+                                          "minItems": 2, "maxItems": 2},
+               "description": "[[position, value], ...]: straight lines between (interpolation='hold': steps)."},
+    "ramp": {"type": "object", "properties": {"from": _VALUE, "to": _VALUE,
+                                              "shape": {"type": "string", "enum": ["linear", "ease_in", "ease_out", "s_curve"]}},
+             "required": ["from", "to"], "additionalProperties": False},
+    "lfo": {"type": "object", "properties": {
+        "min": _VALUE, "max": _VALUE,
+        "period": {"type": ["string", "number"], "description": "'1/4', '1/8T', '1/2.', '2 bars'."},
+        "wave": {"type": "string", "enum": ["sine", "triangle", "square", "saw_up", "saw_down"]},
+        "phase": {"type": "number", "minimum": 0, "maximum": 1}}, "required": ["min", "max"], "additionalProperties": False},
+    "steps": {"type": "object", "properties": {"values": {"type": "array", "items": _VALUE},
+                                               "every": {"type": ["string", "number"], "description": "'1/16', '1/8' ..."}},
+              "required": ["values"], "additionalProperties": False},
+    "interpolation": {"type": "string", "enum": ["linear", "hold"], "default": "linear"},
+}
 
 
 def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -455,6 +485,54 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["action"]),
     ),
     Tool(
+        name="cubase_write_automation",
+        description=(
+            "Writes automation on a track by playing from_bar..to_bar (to_bar whole; points alone give the range) "
+            "in real time with write on and streaming the curve like a moved control (direct-access values record "
+            "nothing). parameter: volume (dB, '-inf'), pan (-100 L..100 R), mute (0/1), send_level (dB) / send_on "
+            "with send 1-8, low_cut / high_cut (Hz; the filter is switched on), eq_gain (dB) / eq_freq (Hz) / eq_q "
+            "with band 1-4, quick_control (0..1) with index 1-8 (instrument parameters assigned to it), plugin "
+            "(insert + param; 0..1, display=true for its own numbers). Curve: points [[pos, value]...], ramp "
+            "{from, to, shape}, lfo {min, max, period '1/4', wave, phase} or steps {values, every '1/8'}; straight "
+            "lines run in the parameter's 0..1 range like Cubase's own. lanes=[{parameter, curve...}] writes several "
+            "parameters of the track in one pass. Assumes Cubase's Touch mode (default); the automation outside the "
+            "range stays. Each lane is read back where Cubase follows it (verify; one retry). quiet=true mutes the "
+            "main output while playing. dry_run=true only plans. Takes the range's length + ~8 s. Cubase 15.0.20+, "
+            "script 1.5. Zone=yellow (overwrites automation in the range; Edit/Undo reverts a pass)."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            **_AUTOMATION_TARGET,
+            **_AUTOMATION_CURVE,
+            "lanes": {"type": "array", "items": {"type": "object", "properties": {**_AUTOMATION_TARGET, **_AUTOMATION_CURVE},
+                                                 "required": ["parameter"], "additionalProperties": False},
+                      "description": "Several parameters of the track in one pass (instead of the single-lane fields)."},
+            "from_bar": _POSITION,
+            "to_bar": _POSITION,
+            "quiet": {"type": "boolean", "default": True},
+            "verify": {"type": "boolean", "default": True},
+            "retry": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track"]),
+    ),
+    Tool(
+        name="cubase_read_automation",
+        description=(
+            "Reads the automated values of one track parameter over from_bar..to_bar (to_bar whole, default "
+            "from_bar's bar) every '1/4' (note value or '1 bar'; at most 128 positions): the cursor is moved there "
+            "and the value Cubase follows is read (read automation is switched on meanwhile). Same parameter fields "
+            "as cubase_write_automation. ~0.15 s per position + ~4 s. Cubase 15.0.20+, script 1.5. Read-only "
+            "(zone=green); the cursor is put back."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            **_AUTOMATION_TARGET,
+            "from_bar": _POSITION,
+            "to_bar": _POSITION,
+            "every": {"type": ["string", "number"], "default": "1/4"},
+        }, ["track", "parameter", "from_bar"]),
+    ),
+    Tool(
         name="cubase_edit_midi",
         description=(
             "Edits the notes already on an instrument or MIDI track whose start lies in from_bar..to_bar (to_bar "
@@ -741,6 +819,7 @@ PROJECT_TOOLS = {
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
     "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_write_automation", "cubase_read_automation",
 }
 
 
@@ -810,6 +889,18 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "length", "length_scale", "new", "verify", "dry_run")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
+        if name in ("cubase_write_automation", "cubase_read_automation"):
+            from cubase_ai_bridge.automation import AutomationOps
+
+            target = ("parameter", "send", "band", "index", "insert", "param", "display")
+            curve = ("points", "ramp", "lfo", "steps", "interpolation")
+            lane = {k: args[k] for k in target + curve if args.get(k) is not None}
+            if name == "cubase_read_automation":
+                return AutomationOps(pm).read(str(args["track"]), args["from_bar"], args.get("to_bar"),
+                                              args.get("every", "1/4"), **lane)
+            keys = ("lanes", "from_bar", "to_bar", "quiet", "verify", "retry", "dry_run")
+            return AutomationOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None},
+                                           **lane)
         if name == "cubase_mix_check":
             from cubase_ai_bridge.mixcheck import MixCheckOps
 

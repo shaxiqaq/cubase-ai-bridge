@@ -12,7 +12,7 @@
 
 var midiremote_api = require('midiremote_api_v1')
 
-var BRIDGE_VERSION = '1.4.1'
+var BRIDGE_VERSION = '1.5.0'
 var NCH = 64        // mixer channels per bank
 var NOUT = 4        // output channels (index 0 = main out)
 var NPAR = 64       // plugin parameters per parameter-bank page
@@ -1694,7 +1694,7 @@ function slotEvent(slot, cause) {
 function slotChanged(activeDevice, slot, cause) {
     var ev = slotEvent(slot, cause)
     remember('v:' + slot.g + ':' + slot.i + ':' + slot.k, ev)
-    if (!QUIET[slot.k]) {
+    if (!QUIET[slot.k] && !slot.hush) {
         emit(ev)
         flush(activeDevice)
     }
@@ -1703,7 +1703,7 @@ function slotChanged(activeDevice, slot, cause) {
 function makeSlot(g, i, k, hostValue) {
     var cv = surface.makeCustomValueVariable('v_' + g + '_' + i + '_' + k)
     page.makeValueBinding(cv, hostValue).setValueTakeOverModeJump()
-    var slot = { cv: cv, g: g, i: i, k: k, p: null, d: null, u: null, ot: null, vt: null }
+    var slot = { cv: cv, g: g, i: i, k: k, p: null, d: null, u: null, ot: null, vt: null, hush: false }
     slots[g + ':' + i + ':' + k] = slot
     cv.mOnProcessValueChange = function (activeDevice, value) {
         slot.p = value
@@ -1805,6 +1805,34 @@ makeSlot('sel', 0, 'solo', sel.mValue.mSolo)
 makeSlot('sel', 0, 'rec', sel.mValue.mRecordEnable)
 makeSlot('sel', 0, 'mon', sel.mValue.mMonitorEnable)
 watchTitle('sel', 0, sel)
+// The selected track's pre-filter, channel EQ, sends and quick controls as host values: values set through
+// these behave like a control surface's, so with the channel's automation write on, Cubase records them
+// (setting the same parameters through direct access does not write automation).
+var pf = sel.mPreFilter
+makeSlot('pf', 0, 'byp', pf.mBypass)
+makeSlot('pf', 0, 'gain', pf.mGain)
+makeSlot('pf', 0, 'phase', pf.mPhaseSwitch)
+makeSlot('pf', 0, 'lc_on', pf.mLowCutOn)
+makeSlot('pf', 0, 'lc_f', pf.mLowCutFreq)
+makeSlot('pf', 0, 'lc_s', pf.mLowCutSlope)
+makeSlot('pf', 0, 'hc_on', pf.mHighCutOn)
+makeSlot('pf', 0, 'hc_f', pf.mHighCutFreq)
+makeSlot('pf', 0, 'hc_s', pf.mHighCutSlope)
+var eqBands = [sel.mChannelEQ.mBand1, sel.mChannelEQ.mBand2, sel.mChannelEQ.mBand3, sel.mChannelEQ.mBand4]
+for (var b = 0; b < 4; b++) {
+    makeSlot('eq', b, 'on', eqBands[b].mOn)
+    makeSlot('eq', b, 'g', eqBands[b].mGain)
+    makeSlot('eq', b, 'f', eqBands[b].mFreq)
+    makeSlot('eq', b, 'q', eqBands[b].mQ)
+    makeSlot('eq', b, 't', eqBands[b].mFilterType)
+}
+for (var sn = 0; sn < 8; sn++) {
+    var send = sel.mSends.getByIndex(sn)
+    makeSlot('sn', sn, 'on', send.mOn)
+    makeSlot('sn', sn, 'lvl', send.mLevel)
+    makeSlot('sn', sn, 'pre', send.mPrePost)
+}
+for (var qc = 0; qc < 8; qc++) { makeSlot('qc', qc, 'v', sel.mQuickControls.getByIndex(qc)) }
 makeAction('track_next', host.mTrackSelection.mAction.mNextTrack)
 makeAction('track_prev', host.mTrackSelection.mAction.mPrevTrack)
 
@@ -2242,6 +2270,27 @@ function handle(activeDevice, req) {
         var slot = slots[req.g + ':' + req.i + ':' + req.k]
         if (!slot) { throw new Error('unknown value ' + req.g + ':' + req.i + ':' + req.k) }
         slot.cv.setProcessValue(activeDevice, clamp01(req.v))
+        ack(req.id, true)
+        return
+    }
+    // Streaming values (automation writing): no ack and no feedback for the value until 'loud'. Cubase loses
+    // outgoing messages when several hundred a second pile up (a set's ack plus its two feedback events).
+    if (op === 'put') {
+        var ps = slots[req.g + ':' + req.i + ':' + req.k]
+        if (!ps) { throw new Error('unknown value ' + req.g + ':' + req.i + ':' + req.k) }
+        ps.hush = true
+        ps.cv.setProcessValue(activeDevice, clamp01(req.v))
+        return
+    }
+    if (op === 'loud') {
+        var keys = req.keys || []
+        for (var lk = 0; lk < keys.length; lk++) {
+            var ls = slots[keys[lk]]
+            if (ls && ls.hush) {
+                ls.hush = false
+                emit(slotEvent(ls, 'p'))
+            }
+        }
         ack(req.id, true)
         return
     }

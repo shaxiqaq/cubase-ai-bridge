@@ -694,9 +694,15 @@ class BridgeOps:
             ok = self.c.wait_for(lambda: bool(_on(self.st.value("tr", 0, "play"))), 1.0)
             results["action"] = {"ok": ok, "action": action}
         elif action == "stop":
-            self._set_raw("tr", 0, "stop", 1.0)
-            self._set_raw("tr", 0, "stop", 0.0)
-            ok = self.c.wait_for(lambda: _on(self.st.value("tr", 0, "play")) is False, 1.0)
+            # Cubase resets its MIDI outputs when it stops: what the script sends at that moment (often the ack,
+            # sometimes the feedback) can be lost. So no ack is awaited; a lost feedback is fetched by a dump.
+            self.c.send("set", g="tr", i=0, k="stop", v=1.0)
+            self.c.send("set", g="tr", i=0, k="stop", v=0.0)
+            stopped = lambda: _on(self.st.value("tr", 0, "play")) is False  # noqa: E731
+            ok = self.c.wait_for(stopped, 1.0)
+            if not ok:
+                self.c.dump(["tr"])
+                ok = stopped()
             results["action"] = {"ok": ok, "action": action}
         elif action == "record":
             if not confirm_record:
