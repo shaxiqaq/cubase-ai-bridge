@@ -306,7 +306,8 @@ class MediaOps:
         ops.run_command("Audio Export/Perform Audio Export")
         answered = None
         files: list[Path] = []
-        last_size, idle_since = -1, time.monotonic()
+        last_size, idle_since, steady_since = -1, time.monotonic(), time.monotonic()
+        started = time.monotonic()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(0.3)
@@ -326,9 +327,10 @@ class MediaOps:
             files = self._fresh_audio(folders, t0)
             if files:
                 size = files[-1].stat().st_size
-                if size == last_size:
-                    break  # written and no longer growing
-                last_size = size
+                if size != last_size:
+                    last_size, steady_since = size, time.monotonic()
+                elif time.monotonic() - steady_since >= 1.0 and self.desk.file_released(files[-1]):
+                    break  # no longer growing and Cubase has closed it (a real-time export writes in bursts)
             elif self._export_window() is None and time.monotonic() - idle_since > 5.0:
                 break  # nothing rendering, nothing written: reported below
         else:
@@ -349,7 +351,7 @@ class MediaOps:
                     dest, n = dest_dir / f"{stem}_{n}{dest.suffix}", n + 1
             out = Path(shutil.move(str(out), str(dest)))
         result = {"ok": True, "file": str(out), "bytes": out.stat().st_size, "project": project,
-                  "range": [tr["cycle_left"], tr["cycle_right"]]}
+                  "range": [tr["cycle_left"], tr["cycle_right"]], "took_s": round(time.monotonic() - started, 1)}
         if answered:
             result["existing_file"] = answered
         return result
