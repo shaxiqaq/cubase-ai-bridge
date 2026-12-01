@@ -437,6 +437,23 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"deep": {"type": "boolean", "default": False}}),
     ),
     Tool(
+        name="cubase_fx_chain",
+        description=(
+            "Effect chains without Cubase's preset browser: action='save' (the channel's insert plug-ins with every "
+            "parameter value -> a named template; strip=true adds the pre-filter and strip modules, instrument=true "
+            "the instrument and its patch), 'apply' (the template's plug-ins loaded into free slots in order and their "
+            "parameters written, then read back; replace=true clears the inserts first), 'copy' (from_channel -> "
+            "channel directly), 'list'. Templates in %LOCALAPPDATA%/CubaseAIBridge/chains. Sound kept outside the "
+            "parameters (samples, loaded files) does not travel. Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "action": {"type": "string", "enum": ["save", "apply", "copy", "list"]},
+            "channel": _CHANNEL, "name": {"type": "string"}, "from_channel": _CHANNEL,
+            "strip": {"type": "boolean", "default": False}, "instrument": {"type": "boolean", "default": False},
+            "replace": {"type": "boolean", "default": False}, "overwrite": {"type": "boolean", "default": False},
+        }, ["action"]),
+    ),
+    Tool(
         name="cubase_list_sounds",
         description=(
             "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
@@ -1188,6 +1205,7 @@ PROJECT_TOOLS = {
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
+    "cubase_fx_chain",
 }
 
 
@@ -1327,6 +1345,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             return HarmonyOps(pm).analyze(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
                                           str(args.get("per", "bar")), args.get("exclude"))
+        if name == "cubase_fx_chain":
+            from cubase_ai_bridge.chains import ChainOps
+
+            keys = ("channel", "name", "from_channel", "strip", "instrument", "replace", "overwrite")
+            return ChainOps(pm).run(str(args["action"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_project_check":
             from cubase_ai_bridge.health import HealthOps
 

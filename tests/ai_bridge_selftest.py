@@ -3216,6 +3216,12 @@ def test_round3() -> None:
     except ComposeError:
         pass
 
+    # effect chains: which parameters travel
+    from cubase_ai_bridge.chains import writable
+
+    assert writable("Threshold") and writable("FreqLFL") and writable("Output Volume")
+    assert not any(writable(t) for t in ("Gain Reduction", "InVu 3", "Output Vu 1", "Gain Red Max", "Input Max", "Gain Red Reset"))
+
     # project check findings
     from cubase_ai_bridge.health import findings_for
 
