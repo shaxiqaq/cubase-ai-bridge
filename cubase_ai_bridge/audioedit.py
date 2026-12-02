@@ -33,7 +33,9 @@ if TYPE_CHECKING:
     from cubase_ai_bridge.project import ProjectOps
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
-               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune")
+               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
+               "denoise", "declick", "gate", "harmony", "double")
+NEW_TRACK_OPS = ("harmony", "double")  # a part to go beside the original: a new track unless replace=true
 ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
@@ -474,6 +476,54 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             c0, c1 = info["mean_cents_off"]
             done.append(f"tuned to {spec['scale']} at {strength:g} %: {info['shifted']} of {info['notes']} notes shifted, "
                         f"mean distance to the scale {c0} -> {c1} cents")
+        elif name in ("denoise", "declick", "gate", "harmony", "double"):
+            from cubase_ai_bridge import audiofx as FX
+
+            spec = value if isinstance(value, dict) else {}
+            try:
+                if name == "denoise":
+                    if not isinstance(value, dict) and value not in (True, None):
+                        spec = {"amount_db": value}
+                    y, info = FX.denoise(y, rate, float(spec.get("amount_db", 12)), float(spec.get("sensitivity", 1.5)))
+                    done.append(f"denoised: the noise {info['noise_down_db']} dB down in the quietest "
+                                f"{info['learned_from_s']} s it was learned from, the loudest parts {info['loud_change_db']:+} dB")
+                elif name == "declick":
+                    if not isinstance(value, dict) and value not in (True, None):
+                        spec = {"sensitivity": value}
+                    y, info = FX.remove_clicks(y, rate, float(spec.get("sensitivity", 1.5)))
+                    done.append(f"declicked: {info['clicks_found']} click(s) bridged, {info['clicks_left']} found afterwards"
+                                + (f" (at {', '.join(f'{t:g}' for t in info['at_s'])} s)" if info["at_s"] else ""))
+                elif name == "gate":
+                    if not isinstance(value, dict) and value not in (True, None):
+                        spec = {"threshold_db": value}
+                    y, info = FX.gate(y, rate, spec.get("threshold_db"), float(spec.get("floor_db", -80)),
+                                      float(spec.get("attack_ms", 2)), float(spec.get("hold_ms", 60)),
+                                      float(spec.get("release_ms", 120)))
+                    done.append(f"gated below {info['threshold_db']} dB: {info['gated_parts']} quiet part(s), "
+                                f"{info['gated_pct']} % of the time, down to {float(spec.get('floor_db', -80)):g} dB")
+                elif name == "harmony":
+                    if not isinstance(value, dict):
+                        spec = {"interval": value if value not in (True, None) else 3}
+                    scale = spec.get("scale")
+                    if not scale:
+                        from cubase_ai_bridge.musical import key as audio_key
+
+                        found = audio_key(y, rate, timing.get("bpm"))
+                        if not found or not found.get("key"):
+                            raise AudioEditError("harmony: no clear key in this audio: give {interval, scale: 'A minor'}")
+                        scale = found["key"]
+                    y, info = FX.harmony(y, rate, str(scale), int(spec.get("interval", 3)),
+                                         float(spec.get("keep_between", 0.0)))
+                    done.append(f"harmony a {info['interval']} in {scale}: {info['shifted']} of {info['notes']} notes, "
+                                f"{info['on_target']} heard on the target pitch afterwards")
+                else:
+                    if not isinstance(value, dict) and value not in (True, None):
+                        spec = {"delay_ms": value}
+                    y, info = FX.double(y, rate, float(spec.get("delay_ms", 20)), float(spec.get("depth_ms", 2)))
+                    done.append(f"double: delay wandering {info['delay_ms'][0]}..{info['delay_ms'][1]} ms, "
+                                f"detuned up to {info['detune_cents']} cents (pan it opposite the original)")
+            except FX.AudioFxError as e:
+                raise AudioEditError(str(e)) from None
         elif name in ("tape_stop", "tape_start"):
             secs = need("length_s", name)(value if value not in (None, True) else "1/2")
             y = tape(y, round(secs * rate), name == "tape_stop")
@@ -759,9 +809,11 @@ class AudioEditOps:
 
     def edit(self, track: str, at: Any, action: str, fade_in: Any = None, fade_out: Any = None,
              remove_fades: bool = False, positions: list[Any] | None = None, operations: list[dict[str, Any]] | None = None,
-             replace: bool = True, dry_run: bool = False) -> dict[str, Any]:
+             replace: bool | None = None, dry_run: bool = False) -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
+        if replace is None:  # a harmony or a double goes beside the original
+            replace = not any(isinstance(op, dict) and set(op) & set(NEW_TRACK_OPS) for op in operations or [])
         self.pm.guard_single_project()
         ops = self.pm._ops()
         if ops.direct is None:

@@ -345,7 +345,11 @@ class EqMatchOps:
                 return {**result, "ok": True, "note": "the tonal balance is already close: no band worth setting"}
             history = []
             for k in range(max(1, int(passes))):
-                self._write(strip, name, plan, len(eq["bands"]))
+                if self._write(strip, name, plan, len(eq["bands"])):
+                    # the strip section had to be switched on: heard only after the project loads again
+                    result["reloaded"] = pm.reload("the channel's strip section was switched on")
+                    ops = pm._ops()
+                    strip = ops.strip
                 after = self._export(ops, name, not is_out, start, end, f"eqmatch_{stamp}_{k + 1}", folder)
                 new = differences(after, ref)
                 history.append({"pass": k + 1, "tonal_error_db": _r(tonal_error(new)),
@@ -382,11 +386,15 @@ class EqMatchOps:
         return result
 
     @staticmethod
-    def _write(strip: Any, name: str, plan: list[dict[str, Any]], n_bands: int) -> None:
+    def _write(strip: Any, name: str, plan: list[dict[str, Any]], n_bands: int) -> bool:
+        """Write the bands; True when the channel's strip section had to be switched on (a reload is needed)."""
         used = {b["band"] for b in plan}
+        activated = False
         for b in plan:
-            strip.set_eq(name, b["band"], on=True, type=type_name(b["kind"]), gain_db=b["gain_db"],
-                         freq_hz=b["freq_hz"], q=b["q"])
+            r = strip.set_eq(name, b["band"], on=True, type=type_name(b["kind"]), gain_db=b["gain_db"],
+                             freq_hz=b["freq_hz"], q=b["q"])
+            activated |= bool(r.get("reload_needed"))
         for k in range(1, n_bands + 1):
             if k not in used:
                 strip.set_eq(name, k, on=False)
+        return activated

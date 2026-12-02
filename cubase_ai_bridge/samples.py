@@ -367,14 +367,100 @@ def _key_match(have: str | None, want: tuple[int, str], relative: bool) -> int:
     return 1 if relative and (pc, mode) == rel else 0
 
 
+# ------------------------------------------------------------- similarity --
+
+FP_VERSION = 1
+FP_BANDS = 20  # 50 Hz .. 10 kHz, log-spaced
+FP_TIMES = (0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.55, 0.7, 0.85, 1.0, 1.5)
+FP_CANDIDATES = 300
+
+
+def fingerprint(path: str | Path) -> dict[str, Any]:
+    """Timbre of a file: band levels (dB under its strongest band, 50 Hz .. 10 kHz, the first 10 s) and the level
+    envelope (dB under its peak at 5 ms .. 1.5 s after the first moment within 20 dB of it)."""
+    np, signal, _ = _np()
+    x, rate = read_audio(path)
+    y = _mono22(x[: int(rate * 10)], rate)
+    if y.size < 512:
+        raise ValueError("shorter than 25 ms")
+    fr, psd = signal.welch(y, fs=RATE, nperseg=min(4096, max(256, 2 ** int(math.log2(y.size)))))
+    edges = 50 * (10000 / 50) ** (np.arange(FP_BANDS + 1) / FP_BANDS)
+    bands = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        sel = (fr >= a) & (fr < b)
+        bands.append(float(psd[sel].sum()) if sel.any() else float(np.interp((a + b) / 2, fr, psd)))
+    top = max(bands) or 1e-20
+    spec = [round(max(-60.0, 10 * math.log10(max(v, 1e-20) / top)), 1) for v in bands]
+    hop = int(RATE * 0.005)
+    frames = np.lib.stride_tricks.sliding_window_view(np.concatenate([y, np.zeros(hop * 2)]) ** 2, hop * 2)[::hop]
+    env = 10 * np.log10(frames.mean(axis=1) + 1e-20)
+    peak = float(env.max())
+    start = int(np.argmax(env >= peak - 20))
+    times = start + np.round(np.array(FP_TIMES) / 0.005).astype(int)
+    shape = [round(max(-60.0, float(env[t]) - peak), 1) if t < len(env) else -60.0 for t in times]
+    return {"v": FP_VERSION, "spec": spec, "env": shape}
+
+
+def fp_distance(a: dict[str, Any], b: dict[str, Any]) -> float:
+    """Mean dB difference of the band levels plus half that of the envelopes (both clipped at -60 dB)."""
+    spec = sum(abs(x - y) for x, y in zip(a["spec"], b["spec"])) / len(a["spec"])
+    env = sum(abs(x - y) for x, y in zip(a["env"], b["env"])) / len(a["env"])
+    return spec + 0.5 * env
+
+
+def _similar(like: str, files: dict[str, Any], data: dict[str, Any], limit: int, path: Path | None) -> dict[str, Any]:
+    target_path = Path(like).expanduser()
+    if not target_path.is_file():
+        raise ValueError(f"like: no such file {target_path}")
+    target = fingerprint(target_path)
+    info = files.get(str(target_path.resolve())) or analyse(target_path)
+    # cheap prefilter on what the index already holds: duration, brightness, low end
+    def near(v: dict[str, Any]) -> float:
+        d = abs(math.log((v.get("duration_s") or 0.01) / max(info["duration_s"], 0.01)))
+        if v.get("centroid_hz") and info.get("centroid_hz"):
+            d += abs(math.log(v["centroid_hz"] / info["centroid_hz"])) * 2
+        if v.get("low_end_pct") is not None and info.get("low_end_pct") is not None:
+            d += abs(v["low_end_pct"] - info["low_end_pct"]) / 25
+        return d
+
+    pool = sorted((f for f in files if Path(f) != target_path.resolve()), key=lambda f: near(files[f]))[:FP_CANDIDATES]
+    changed = False
+    scored = []
+    for f in pool:
+        fp = files[f].get("fp")
+        if not fp or fp.get("v") != FP_VERSION:
+            try:
+                fp = fingerprint(f)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            data["files"][f]["fp"] = fp
+            changed = True
+        scored.append((fp_distance(target, fp), f))
+    if changed:
+        save_index(data, path)
+    scored.sort()
+    rows = [{"file": f, "distance_db": round(d, 1), "similarity": round(math.exp(-d / 6.0), 2),
+             **{k: files[f].get(k) for k in ("kind", "bpm", "key", "note", "duration_s", "centroid_hz", "low_end_pct")}}
+            for d, f in scored[:limit]]
+    return {"results": rows, "like": str(target_path), "compared": len(scored), "files_in_index": len(files),
+            "how": "band levels 50 Hz .. 10 kHz and the attack / decay envelope against the given file; the "
+                   f"{FP_CANDIDATES} closest by length, brightness and low end are compared"}
+
+
 def find(bpm: float | None = None, bpm_tolerance: float = 4.0, half_double: bool = True, key: str | None = None,
          relative: bool = True, kind: str | None = None, min_s: float | None = None, max_s: float | None = None,
          brightness: str | None = None, words: str | None = None, folder: str | None = None, limit: int = 20,
-         path: Path | None = None) -> dict[str, Any]:
+         path: Path | None = None, like: str | None = None) -> dict[str, Any]:
     data = load_index(path)
     files = {f: v for f, v in data.get("files", {}).items() if "error" not in v}
     if not files:
         return {"results": [], "note": "the index is empty: run cubase_index_samples on your sample folders first"}
+    if like:  # the other filters narrow the files compared
+        narrowed = find(bpm, bpm_tolerance, half_double, key, relative, kind, min_s, max_s, brightness, words, folder,
+                        limit=len(files), path=path)["results"] if any(
+            v is not None for v in (bpm, key, kind, min_s, max_s, brightness, words, folder)) else None
+        pool = files if narrowed is None else {r["file"]: files[r["file"]] for r in narrowed}
+        return _similar(like, pool, data, limit, path)
     want_key = parse_key(key) if key else None
     centroids = sorted(v["centroid_hz"] for v in files.values() if v.get("centroid_hz"))
 

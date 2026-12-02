@@ -259,7 +259,11 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Sets one band (1-4) of a channel's built-in EQ: gain_db, freq_hz, q, type (as Cubase names it, e.g. "
             "'Parametric II', 'Low Shelf II', 'High Shelf II'; an unknown type lists the available ones), on. Shaping "
-            "a band switches it on unless on=false. Returns before/after as displayed. Cubase 15.0.20+. Zone=yellow."
+            "a band switches it on unless on=false. Returns before/after as displayed. A channel whose strip section "
+            "(where the EQ sits) is still inactive gets it switched on, but Cubase only hears it after the project "
+            "loads again: the result says reload_needed (also on later changes until then) - pass reload=true on the "
+            "last change (saves, closes and reopens the project once; a copy of the file is kept). Cubase 15.0.20+. "
+            "Zone=yellow."
         ),
         inputSchema=_schema({
             "channel": _CHANNEL,
@@ -269,6 +273,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "gain_db": {"type": "number", "minimum": -24, "maximum": 24},
             "freq_hz": {"type": "number", "minimum": 20, "maximum": 20000},
             "q": {"type": "number", "minimum": 0.1, "maximum": 12},
+            "reload": {"type": "boolean", "default": False},
         }, ["channel", "band"]),
     ),
     Tool(
@@ -277,7 +282,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "Controls a module loaded in a channel's strip: module = 'gate', 'compressor', 'eq', 'tools', "
             "'saturation', 'limiter' (or 门/压缩/均衡/饱和/限制), part of the module name, or strip slot 1-6; on, "
             "bypass, params = {parameter name: number in display units | text | true/false}. The API cannot load strip "
-            "modules: for an empty slot use an insert plug-in (cubase_load_plugin). Cubase 15.0.20+. Zone=yellow."
+            "modules: for an empty slot use an insert plug-in (cubase_load_plugin). An inactive strip section is "
+            "switched on, heard after the project loads again (reload=true, as cubase_set_channel_eq). Cubase "
+            "15.0.20+. Zone=yellow."
         ),
         inputSchema=_schema({
             "channel": _CHANNEL,
@@ -285,6 +292,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "on": {"type": "boolean"},
             "bypass": {"type": "boolean"},
             "params": {"type": "object", "additionalProperties": {"type": ["number", "string", "boolean"]}},
+            "reload": {"type": "boolean", "default": False},
         }, ["channel", "module"]),
     ),
     Tool(
@@ -533,6 +541,51 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["reference"]),
     ),
     Tool(
+        name="cubase_unmask",
+        description=(
+            "Makes room where tracks mask each other: each track (default: all audio / instrument / group tracks) "
+            "is exported solo over start..end and measured in 1/3-octave bands; in each masking pair (both carry the "
+            "same bands within 6 dB) one track yields - the later one in `priority` (most important first), else a "
+            "vocal / lead never yields to another part, else the one the range matters less to - and gets a cut over "
+            "the range on a free channel-EQ band (2-4.5 dB by width, at most max_cut_db; touching cuts merged, two "
+            "per track; bands in use are left alone). pan=true also pans masking pairs apart (+-spread) when both sit "
+            "in the middle and neither is a centre part (kick, bass, snare, vocal, lead, or mostly below 160 Hz). The "
+            "cut tracks are exported again: the measured drop per range against the EQ model's prediction, and the "
+            "masking left. dry_run=true measures and plans only. One export per track (+ one per cut track). "
+            "Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "start": _POSITION, "end": _POSITION,
+            "priority": {"type": "array", "items": {"type": "string"}, "description": "Most important first."},
+            "max_cut_db": {"type": "number", "minimum": 1, "maximum": 9, "default": 4},
+            "pan": {"type": "boolean", "default": False},
+            "spread": {"type": "number", "minimum": 10, "maximum": 80, "default": 30},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
+        name="cubase_tame_resonances",
+        description=(
+            "Finds and cuts fixed resonances of tracks (a harsh 3 kHz ring in a vocal, a whistle in a guitar): each "
+            "track exported solo over start..end; peaks of its spectral envelope - the floor between the notes' "
+            "partials, which a resonance lifts and a partial does not - at least min_excess_db over the 1.5 octaves "
+            "around them, 0.08+ octave wide, 500 Hz .. 10 kHz, in at least 3/4 of the loud stretches. Up to max_bands "
+            "per track, each cut 1.5 x its excess (at most max_cut_db) with a Parametric II band of matching Q on a "
+            "free EQ band; exported again and the excess measured at each frequency (verified when 2+ dB lower). "
+            "Clean synth tones (no floor) and the low mids (crowded by fundamentals) are not judged. dry_run=true "
+            "only finds. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "start": _POSITION, "end": _POSITION,
+            "min_excess_db": {"type": "number", "minimum": 3, "maximum": 15, "default": 5},
+            "max_cut_db": {"type": "number", "minimum": 1, "maximum": 12, "default": 6},
+            "max_bands": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["tracks"]),
+    ),
+    Tool(
         name="cubase_balance",
         description=(
             "Sets faders so each track, soloed, measures its target loudness: targets={track: LUFS} (e.g. {\"Kick\": "
@@ -582,8 +635,10 @@ BRIDGE_TOOLS: list[Tool] = [
             "Searches the sample index (cubase_index_samples): bpm (± bpm_tolerance, half / double time count unless "
             "half_double=false), key ('A minor', 'Am', 'F#'; the relative major / minor counts unless relative=false), "
             "kind (loop / one-shot / sustained), min_s / max_s length, brightness (dark / bright, against the rest of "
-            "the index), words (all must appear in the path), folder. Best matches first; import one with "
-            "cubase_import_audio. Read-only, zone=green."
+            "the index), words (all must appear in the path), folder. like=<a WAV / AIFF path>: the files that sound "
+            "most like it instead (band levels 50 Hz .. 10 kHz and the attack / decay shape; the other filters narrow "
+            "the files compared; a file's timbre is measured on first use and kept in the index). Best matches "
+            "first; import one with cubase_import_audio. Read-only, zone=green."
         ),
         inputSchema=_schema({
             "bpm": {"type": "number"},
@@ -597,6 +652,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "brightness": {"type": "string", "enum": ["dark", "bright"]},
             "words": {"type": "string"},
             "folder": {"type": "string"},
+            "like": {"type": "string", "description": "A sound to match (WAV / AIFF path), e.g. an exported kick."},
             "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
         }),
     ),
@@ -1013,7 +1069,15 @@ BRIDGE_TOOLS: list[Tool] = [
             "the mean distance to the grid before / after reported), to_key ('A minor': the audio's key is detected "
             "and shifted onto it, -6..+5 semitones, across modes through the relative major), tune ('A minor' or "
             "{scale, strength %}: pitch correction of one voice - each note moved toward the nearest scale pitch, "
-            "the mean distance in cents before / after reported). The "
+            "the mean distance in cents before / after reported), denoise (true, amount_db, or {amount_db 3-40, "
+            "sensitivity}: spectral gating with a noise profile learned from the quietest tenth - needs a pause), "
+            "declick (true or {sensitivity}: short spikes bridged, onsets left alone; counted before / after), gate "
+            "(true, threshold_db, or {threshold_db, floor_db, attack_ms, hold_ms, release_ms}: the quiet parts between "
+            "phrases turned down; the threshold found between noise floor and material by default), harmony (an "
+            "interval: 3 = a third up, -3 = a third down, 2..8; or {interval, scale: 'A minor' (default: detected), "
+            "keep_between 0-1}: every note of one voice shifted onto the scale tone that far away, checked by "
+            "detecting the result's notes), double (true or {delay_ms, depth_ms}: an artificial double through a "
+            "wandering delay, a few cents of detune). harmony and double go to a new track unless replace=true. The "
             "processed WAV goes to the project's Audio folder; fades come along. Split and delete check that no other "
             "track changed (else Edit/Undo). dry_run=true only plans. 15-30 s. Cubase 15.0.20+. Zone=yellow "
             "([DESTRUCTIVE] for delete / process with replace: Edit/Undo reverts)."
@@ -1028,7 +1092,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "positions": {"type": "array", "items": _POSITION},
             "operations": {"type": "array", "items": {"type": "object"},
                            "description": "e.g. [{'speed': 0.8}, {'lowpass_hz': 4000}, {'bitcrush': 10}]"},
-            "replace": {"type": "boolean", "default": True},
+            "replace": {"type": "boolean", "description": "Default true (in place), false for harmony / double "
+                        "(a new track beside the original)."},
             "dry_run": {"type": "boolean", "default": False},
         }, ["track", "at", "action"]),
     ),
@@ -1142,7 +1207,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "pattern, octaves}, double (semitone copies, e.g. [12] adds the octave above), thin {keep: 'beats' | "
             "'offbeats' | 'every' + n, min_velocity} (fewer notes, e.g. a sparser verse), fit_chords ('Am F | C G' from "
             "from_bar, 'chord_track', or {chords, on: 'beats' (default: the notes on the beat) | 'all'}: notes moved to "
-            "the nearest tone of the chord sounding), strum (ticks) / "
+            "the nearest tone of the chord sounding), fold_range ([low, high] like ['E0', 'G3'] (C3 = 60) / MIDI numbers, or an "
+            "instrument or voice: 'bass', 'cello', 'violin', 'flute', 'trumpet', 'guitar', 'soprano', 'tenor' ...: "
+            "notes outside moved by octaves into it, last), strum (ticks) / "
             "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
             "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
             "cubase_write_midi (chords, bass, drums, notes ...). controllers / sustain (as in cubase_write_midi) "
@@ -1192,6 +1259,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "strum_direction": {"type": "string", "enum": ["up", "down", "alternate"], "default": "up"},
             "double": {"type": "array", "items": {"type": "integer", "minimum": -36, "maximum": 36}},
             "fit_chords": {"type": ["string", "object"]},
+            "fold_range": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}},
             "thin": {"type": "object", "properties": {"keep": {"type": "string", "enum": ["beats", "offbeats", "every"]},
                                                       "n": {"type": "integer", "minimum": 2},
                                                       "min_velocity": {"type": "integer", "minimum": 1, "maximum": 127}}},
@@ -1490,7 +1558,8 @@ PROJECT_TOOLS = {
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
-    "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance",
+    "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
+    "cubase_tame_resonances",
 }
 
 
@@ -1559,7 +1628,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
                     "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing",
                     "groove_from", "groove_bars", "groove_velocity", "scale", "harmonize", "velocity_ramp", "arpeggiate",
-                    "strum", "strum_direction", "double", "thin", "fit_chords")
+                    "strum", "strum_direction", "double", "thin", "fit_chords", "fold_range")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_clear_automation":
@@ -1636,6 +1705,16 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name in ("cubase_unmask", "cubase_tame_resonances"):
+            from cubase_ai_bridge.eqcarve import EqCarveOps
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            carve = EqCarveOps(MixCheckOps(pm))
+            if name == "cubase_unmask":
+                keys = ("tracks", "start", "end", "priority", "max_cut_db", "pan", "spread", "dry_run")
+                return carve.unmask(**{k: args[k] for k in keys if args.get(k) is not None})
+            keys = ("start", "end", "min_excess_db", "max_cut_db", "max_bands", "dry_run")
+            return carve.resonances(args["tracks"], **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_balance":
             from cubase_ai_bridge.balance import BalanceOps
 
@@ -1829,7 +1908,7 @@ def _run(name: str, args: dict[str, Any]) -> Any:
             if name == "cubase_index_samples":
                 return samples.index_folders([str(f) for f in args["folders"]], float(args.get("max_seconds", 120)))
             keys = ("bpm", "bpm_tolerance", "half_double", "key", "relative", "kind", "min_s", "max_s", "brightness",
-                    "words", "folder", "limit")
+                    "words", "folder", "limit", "like")
             return samples.find(**{k: args[k] for k in keys if args.get(k) is not None})
         except (OSError, ValueError, RuntimeError) as e:
             raise OpError(str(e)) from None
@@ -1869,11 +1948,22 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         if name == "cubase_set_channel_filter":
             return ops.strip.set_filter(args["channel"], **{k: args.get(k) for k in (
                 "low_cut", "low_cut_hz", "low_cut_slope", "high_cut", "high_cut_hz", "high_cut_slope", "pre_gain_db")})
-        if name == "cubase_set_channel_eq":
-            return ops.strip.set_eq(args["channel"], int(args["band"]), args.get("on"), args.get("type"),
-                                    args.get("gain_db"), args.get("freq_hz"), args.get("q"))
-        if name == "cubase_set_strip_module":
-            return ops.strip.set_module(args["channel"], args["module"], args.get("on"), args.get("bypass"), args.get("params"))
+        if name in ("cubase_set_channel_eq", "cubase_set_strip_module"):
+            if name == "cubase_set_channel_eq":
+                out = ops.strip.set_eq(args["channel"], int(args["band"]), args.get("on"), args.get("type"),
+                                       args.get("gain_db"), args.get("freq_hz"), args.get("q"))
+            else:
+                out = ops.strip.set_module(args["channel"], args["module"], args.get("on"), args.get("bypass"),
+                                           args.get("params"))
+            from cubase_ai_bridge.mixing import pending_reload
+
+            if args.get("reload") and (out.get("reload_needed") or pending_reload()):
+                from cubase_ai_bridge.project import ProjectOps
+
+                out["reload"] = ProjectOps(ops.c).reload("strip section switched on")
+                out["reload_needed"] = False
+                out["note"] = "the strip section was switched on and the project reloaded: the change is heard now"
+            return out
         if name == "cubase_set_send":
             return ops.strip.set_send(args["channel"], args["send"], args.get("on"), args.get("level_db"), args.get("pre_fader"))
         if name == "cubase_direct_access":
