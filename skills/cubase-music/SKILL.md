@@ -66,7 +66,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking; masking it
    finds: `cubase_unmask` (EQ cuts on the track that yields, `pan=true` to spread pairs); before delivering:
    `cubase_mono_check stems=true` (phones, mono speakers). A harsh ring in a vocal or
-   guitar: `cubase_tame_resonances`. Dynamics: `cubase_compress target_gr_db=.. style=..` (measured, not guessed).
+   guitar: `cubase_tame_resonances`. Rumble and mud under the kick and bass: `cubase_clean_lows` (a low cut under
+   each track's lowest note). Before judging an insert by switching it: `cubase_gain_match` (louder sounds better). Dynamics: `cubase_compress target_gr_db=.. style=..` (measured, not guessed).
    Several mics on one source (kick in / out, DI + amp): `cubase_align_phase` before any EQ. A weak recorded kick
    or snare: `cubase_drum_replace` (reinforce, or replace by lowering the original). Done: the check's findings are addressed or reported.
 7. **Automation.** Once the arrangement stands: `cubase_write_automation` (several lanes of a track in one pass),
@@ -77,12 +78,13 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deess`, `breaths`. Several takes of one part:
    `cubase_comp_takes` (best take per phrase onto a comp track). A vocal to thicken: `harmony` (a third up / down in the
    key) and `double`, each onto a new track. Tone: `width`, `mono_bass`, `transient`, `saturate`, `reverse_reverb`
-   (a swell into a phrase), `pitch {semitones, formant: true}` for voices. A recording played without a click:
+   (a swell into a phrase), `pitch {semitones, formant: true}` for voices, `formant` alone for a voice's size. A recording played without a click:
    `cubase_follow_tempo` first, then the MIDI around it lines up. A sample tuned off 440: `concert_pitch`.
    Done: verified.
 9. **Deliver.** Everything at once: `cubase_deliver` (master, mix, stems, MIDI, summary). Single pieces:
    `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`; loops
-   for a sample pack or another producer: `cubase_export_loop`. Save
+   for a sample pack or another producer: `cubase_export_loop`. Before it leaves: `cubase_master_qc` (format,
+   true peak, clicks, dropouts, mono, what each platform turns it down by) - fails fixed. Save
    with `cubase_save_project` when the user wants it kept.
 
 ## What the descriptions do not say

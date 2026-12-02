@@ -90,7 +90,7 @@ CLICK_MAX_S = 0.002
 def find_clicks(x: Any, rate: int, sensitivity: float = 1.5) -> list[tuple[int, int]]:
     """Sample ranges [a, b) of clicks: the second difference more than 10 / sensitivity times the median level of
     the ~40 ms around it and of the 1-10 ms on either side (a drum hit stays rough after its first sample, a click
-    stands alone), at most 2 ms long."""
+    stands alone), at most 2 ms long, and not an edge the waveform repeats a period on (a saw wave's)."""
     np, _ = _libs()
     from scipy.ndimage import median_filter
 
@@ -129,6 +129,39 @@ def find_clicks(x: Any, rate: int, sensitivity: float = 1.5) -> list[tuple[int, 
         if peak <= local * 10.0 / sensitivity:
             continue
         out.append((int(a), int(b)))
+    return _drop_periodic(x, out, rate)
+
+
+def _drop_periodic(x: Any, clicks: list[tuple[int, int]], rate: int) -> list[tuple[int, int]]:
+    """Without the waveform's own edges: a saw or pulse wave jumps once a period, and the slope (first difference)
+    of the ~1 ms around such an edge matches (correlation 0.9+) the slope 1-25 ms earlier or later; a click adds a
+    spike nothing near repeats. The slope, not the wave: a loud smooth tone under a click would match itself."""
+    np, _ = _libs()
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    n = len(x)
+    pad, near, far = max(8, round(0.0005 * rate)), max(2, round(0.001 * rate)), round(0.025 * rate)
+    out = []
+    for a, b in clicks:
+        lo, hi = max(1, a - pad), min(n, b + pad)
+        ch = 0
+        if x.ndim == 2 and x.shape[1] > 1:
+            ch = int(np.argmax(np.abs(np.diff(x[lo - 1:hi], axis=0)).max(axis=0)))
+        v = x[:, ch] if x.ndim == 2 else x
+        s0, s1 = max(1, lo - far), min(n, hi + far)
+        slope = np.diff(v[s0 - 1:s1])
+        seg = slope[lo - s0:hi - s0]
+        seg = seg - seg.mean()
+        norm = float(np.sqrt((seg * seg).sum()))
+        if norm <= 0 or len(slope) < len(seg) + 2 * near:
+            out.append((a, b))
+            continue
+        win = sliding_window_view(slope, len(seg))
+        win = win - win.mean(axis=1, keepdims=True)
+        corr = (win @ seg) / (np.sqrt((win * win).sum(axis=1)) * norm + 1e-30)
+        lags = np.abs(np.arange(len(corr)) - (lo - s0))
+        if float(corr[lags >= near].max(initial=0.0)) < 0.9:
+            out.append((a, b))
     return out
 
 

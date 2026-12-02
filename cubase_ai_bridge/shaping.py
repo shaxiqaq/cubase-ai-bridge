@@ -257,3 +257,33 @@ def detect_tuning(x: Any, rate: int, lo: float = 80.0, hi: float = 2000.0) -> di
     return {"offset_cents": round(off, 1), "a4_hz": round(440 * 2 ** (off / 1200), 2),
             "agreement": round(float(abs(m)), 2), "peaks": int(len(idx))}
 
+
+# ---------------------------------------------------------- formant shift --
+
+def formant_shift(x: Any, rate: int, semitones: float) -> tuple[Any, dict[str, Any]]:
+    """The formants (the voice's colour: bigger / smaller, darker / brighter) moved by `semitones`, the pitch kept:
+    frame by frame the spectrum is divided by its cepstral envelope and multiplied by that envelope stretched along
+    the frequency axis."""
+    np, signal = _libs()
+    if not -12 <= semitones <= 12 or semitones == 0:
+        raise ShapingError("formant is -12..12 semitones (not 0): + smaller / brighter, - bigger / darker")
+    r = 2 ** (semitones / 12)
+    n = 2048
+    lifter = max(8, int(rate * 0.0015))
+    out = []
+    for c in range(x.shape[1]):
+        _, _, z = signal.stft(x[:, c], fs=rate, nperseg=n, noverlap=n * 3 // 4)
+        mag = np.abs(z)
+        env = _cepstral_env(np, mag, lifter)
+        bins = np.arange(env.shape[0], dtype=float)
+        warped = np.stack([np.interp(bins / r, bins, env[:, k]) for k in range(env.shape[1])], axis=1)
+        zz = z * np.exp(np.clip(warped - env, -4.6, 4.6))
+        y = signal.istft(zz, fs=rate, nperseg=n, noverlap=n * 3 // 4)[1][: len(x)]
+        if len(y) < len(x):
+            y = np.concatenate([y, np.zeros(len(x) - len(y))])
+        out.append(y)
+    z = np.stack(out, axis=1)
+    rin, rout = float(np.sqrt(np.mean(x ** 2))), float(np.sqrt(np.mean(z ** 2)))
+    if rout > 0:
+        z = z * (rin / rout)
+    return z, {"semitones": semitones, "ratio": round(r, 3)}
