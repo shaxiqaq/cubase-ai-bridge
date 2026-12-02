@@ -34,8 +34,9 @@ if TYPE_CHECKING:
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
                "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
-               "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms")
-NEW_TRACK_OPS = ("harmony", "double")  # a part to go beside the original: a new track unless replace=true
+               "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms",
+               "width", "mono_bass", "transient", "saturate", "reverse_reverb")
+NEW_TRACK_OPS = ("harmony", "double", "reverse_reverb")  # a part to go beside the original: a new track unless replace=true
 ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
@@ -357,7 +358,7 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
     slice edges in samples for a grid like '1/8'; timing has bars_s(n) (seconds of n bars from the event start),
     length_s(value) (seconds of a note value there) and bpm (the project tempo there) - the caller knows the tempo."""
     np, _ = _libs()
-    timing = timing or {}
+    timing = {} if timing is None else timing  # the caller's dict: an operation may leave lead_s in it
 
     def need(key: str, what: str) -> Any:
         if key not in timing:
@@ -393,10 +394,21 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                 y = y[::-1].copy()
                 done.append("reversed")
         elif name == "pitch":
-            if not -24 <= float(value) <= 24:
+            spec = value if isinstance(value, dict) else {"semitones": value}
+            st = float(spec.get("semitones", 0))
+            if not -24 <= st <= 24:
                 raise AudioEditError("pitch is -24..24 semitones")
-            y = pitch_shift(y, float(value))
-            done.append(f"pitch {float(value):+g} st (length kept)")
+            if spec.get("formant"):
+                from cubase_ai_bridge.shaping import ShapingError, pitch_formant
+
+                try:
+                    y, _ = pitch_formant(y, rate, st)
+                except ShapingError as e:
+                    raise AudioEditError(str(e)) from None
+                done.append(f"pitch {st:+g} st, formants kept (length kept)")
+            else:
+                y = pitch_shift(y, st)
+                done.append(f"pitch {st:+g} st (length kept)")
         elif name == "speed":
             s = float(value)
             if not 0.25 <= s <= 4:
@@ -482,19 +494,19 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             spec = value if isinstance(value, dict) else {}
             try:
                 if name == "denoise":
-                    if not isinstance(value, dict) and value not in (True, None):
+                    if not isinstance(value, dict) and (value is not True and value is not None):
                         spec = {"amount_db": value}
                     y, info = FX.denoise(y, rate, float(spec.get("amount_db", 12)), float(spec.get("sensitivity", 1.5)))
                     done.append(f"denoised: the noise {info['noise_down_db']} dB down in the quietest "
                                 f"{info['learned_from_s']} s it was learned from, the loudest parts {info['loud_change_db']:+} dB")
                 elif name == "declick":
-                    if not isinstance(value, dict) and value not in (True, None):
+                    if not isinstance(value, dict) and (value is not True and value is not None):
                         spec = {"sensitivity": value}
                     y, info = FX.remove_clicks(y, rate, float(spec.get("sensitivity", 1.5)))
                     done.append(f"declicked: {info['clicks_found']} click(s) bridged, {info['clicks_left']} found afterwards"
                                 + (f" (at {', '.join(f'{t:g}' for t in info['at_s'])} s)" if info["at_s"] else ""))
                 elif name == "gate":
-                    if not isinstance(value, dict) and value not in (True, None):
+                    if not isinstance(value, dict) and (value is not True and value is not None):
                         spec = {"threshold_db": value}
                     y, info = FX.gate(y, rate, spec.get("threshold_db"), float(spec.get("floor_db", -80)),
                                       float(spec.get("attack_ms", 2)), float(spec.get("hold_ms", 60)),
@@ -503,7 +515,7 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                                 f"{info['gated_pct']} % of the time, down to {float(spec.get('floor_db', -80)):g} dB")
                 elif name == "harmony":
                     if not isinstance(value, dict):
-                        spec = {"interval": value if value not in (True, None) else 3}
+                        spec = {"interval": value if (value is not True and value is not None) else 3}
                     scale = spec.get("scale")
                     if not scale:
                         from cubase_ai_bridge.musical import key as audio_key
@@ -513,11 +525,11 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                             raise AudioEditError("harmony: no clear key in this audio: give {interval, scale: 'A minor'}")
                         scale = found["key"]
                     y, info = FX.harmony(y, rate, str(scale), int(spec.get("interval", 3)),
-                                         float(spec.get("keep_between", 0.0)))
+                                         float(spec.get("keep_between", 0.0)), bool(spec.get("formant", True)))
                     done.append(f"harmony a {info['interval']} in {scale}: {info['shifted']} of {info['notes']} notes, "
                                 f"{info['on_target']} heard on the target pitch afterwards")
                 else:
-                    if not isinstance(value, dict) and value not in (True, None):
+                    if not isinstance(value, dict) and (value is not True and value is not None):
                         spec = {"delay_ms": value}
                     y, info = FX.double(y, rate, float(spec.get("delay_ms", 20)), float(spec.get("depth_ms", 2)))
                     done.append(f"double: delay wandering {info['delay_ms'][0]}..{info['delay_ms'][1]} ms, "
@@ -530,7 +542,7 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             spec = value if isinstance(value, dict) else {}
             try:
                 if name == "deess":
-                    if not isinstance(value, dict) and value not in (True, None):
+                    if not isinstance(value, dict) and (value is not True and value is not None):
                         spec = {"freq": value}
                     y, info = VO.deess(y, rate, float(spec.get("freq", 5500)), float(spec.get("threshold_db", -12)),
                                        float(spec.get("reduction_db", 8)))
@@ -538,7 +550,7 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                     done.append(f"de-essed above {float(spec.get('freq', 5500)):g} Hz: {info['events']} sibilant(s) "
                                 f"turned down (at most {info['max_cut_db']} dB), the band's loudest 1 % {b0} -> {b1} dB")
                 else:
-                    if not isinstance(value, dict) and value not in (True, None):
+                    if not isinstance(value, dict) and (value is not True and value is not None):
                         spec = {"reduction_db": value}
                     y, info = VO.reduce_breaths(y, rate, float(spec.get("reduction_db", 10)))
                     done.append(f"breaths: {info['breaths']} turned down by {float(spec.get('reduction_db', 10)):g} dB "
@@ -554,6 +566,38 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             n = round(ms / 1000 * rate)
             y = shifted(y, n)
             done.append(f"moved {abs(n)} samples {'later' if n > 0 else 'earlier'} ({ms:+.3f} ms, the length kept)")
+        elif name in ("width", "mono_bass", "transient", "saturate", "reverse_reverb"):
+            from cubase_ai_bridge import shaping as SH
+
+            try:
+                if name == "width":
+                    y, info = SH.width(y, float(value))
+                    a, b = info["side_to_mid_db"]
+                    done.append(f"width x{float(value):g}: side vs mid {a} -> {b} dB"
+                                + (" (the source is mono: nothing to widen)" if info["mono_source"] else ""))
+                elif name == "mono_bass":
+                    hz = 120.0 if (value is True or value is None) else float(value)
+                    y, info = SH.mono_bass(y, rate, hz)
+                    a, b = info["side_below_db"]
+                    done.append(f"low end mono below {hz:g} Hz: its side level {a} -> {b} dB")
+                elif name == "transient":
+                    spec = value if isinstance(value, dict) else {}
+                    y, info = SH.transient(y, rate, float(spec.get("attack_db", 0)), float(spec.get("sustain_db", 0)))
+                    (a0, a1), (s0, s1) = info["attacks_db"], info["sustain_db"]
+                    done.append(f"transients: attacks {a0} -> {a1} dB, sustain {s0} -> {s1} dB")
+                elif name == "saturate":
+                    spec = value if isinstance(value, dict) else {"drive_db": 6 if (value is True or value is None) else value}
+                    kind = str(spec.get("type", "tape"))
+                    y, info = SH.saturate(y, rate, float(spec.get("drive_db", 6)), kind)
+                    done.append(f"saturated ({kind}, drive {float(spec.get('drive_db', 6)):g} dB): "
+                                f"{info['distortion_pct']} % of the energy is new, the level kept")
+                else:
+                    secs = 1.5 if (value is True or value is None) else float(value)
+                    y, info = SH.reverse_reverb(y, rate, secs)
+                    timing["lead_s"] = info["lead_s"]
+                    done.append(f"reverse reverb: a {secs:g} s swell into the sound, starting {info['lead_s']} s earlier")
+            except SH.ShapingError as e:
+                raise AudioEditError(str(e)) from None
         elif name in ("tape_stop", "tape_start"):
             secs = need("length_s", name)(value if value not in (None, True) else "1/2")
             y = tape(y, round(secs * rate), name == "tape_stop")
@@ -743,10 +787,13 @@ class AudioEditOps:
             raise self.Error(f"other tracks changed too ({', '.join(moved)}): the edit was undone (Edit/Undo)")
         now = self._parts(ops, after_exp, ch)
         sig = self._sig(now)
-        if action in ("duplicate", "move"):
+        if action == "move":
+            # the start: an audio event keeps its length in seconds, so under another tempo its end tick moves
+            ok = any(abs(want[0][0] - x) <= TICK_SLACK for x, _ in sig)
+            if not (s < want[0][1] and want[0][0] < e):
+                ok = ok and not any(abs(x - s) <= 1 for x, _ in sig)  # gone from where it was
+        elif action == "duplicate":
             ok = all(any(abs(a - x) <= 1 and abs(b - y) <= 1 for x, y in sig) for a, b in want)
-            if action == "move" and not (s < want[0][1] and want[0][0] < e):
-                ok = ok and not any(abs(x - s) <= 1 and abs(y - e) <= 1 for x, y in sig)  # gone from where it was
         else:
             target = next((p for p in now if abs(round(p["start"]) - s) <= 1), None)
             if in_dawproject:  # the DAWproject export keeps muted clips (enable=false)
@@ -1038,10 +1085,18 @@ class AudioEditOps:
         except AudioEditError as err:
             raise self.Error(str(err)) from None
         new_s = len(y) / rate
+        at = s  # where the new audio starts: earlier when an effect leads into the event (a reverse reverb)
+        lead = float(timing.get("lead_s") or 0.0)
+        if lead:
+            if sec0 - lead < 0:
+                raise self.Error(f"the result starts {lead:.2f} s before the event - before the project start: "
+                                 "move the event later first")
+            sec0 -= lead
+            at = round(tempo.seconds_to_ticks(sec0))
         end_tick = round(tempo.seconds_to_ticks(sec0 + new_s))
         result: dict[str, Any] = {**info, "action": "process", "applied": done,
                                   "length_s": [round(len(seg) / rate, 3), round(new_s, 3)],
-                                  "new_event": [tempo.position(s), tempo.position(end_tick)], "replace": replace}
+                                  "new_event": [tempo.position(at), tempo.position(end_tick)], "replace": replace}
         if ev.get("fade_in_s") or ev.get("fade_out_s"):
             result["fades"] = "the event's fades are applied again to the new event"
         if dry_run:
@@ -1069,10 +1124,10 @@ class AudioEditOps:
                 if len(fresh) != 1:
                     raise self.Error("the new audio track for the processed file did not appear", {"file": str(path)})
                 target = fresh[0]  # by object: its name may not have taken
-            imported = self.media.import_audio(str(path), channel=target["name"], position=tempo.position(s))
+            imported = self.media.import_audio(str(path), channel=target["name"], position=tempo.position(at))
             # import_audio's own check (the next event boundary moved) misses an event that ends where the next
             # one starts: look for the file's event in the export instead
-            placed = self._placed(ops, target["name"], path.name, s)
+            placed = self._placed(ops, target["name"], path.name, at)
             if placed is None:
                 if replace:
                     ops.run_command("Edit/Undo")  # nothing was imported: this takes the deletion back
@@ -1081,7 +1136,7 @@ class AudioEditOps:
             fade_in, fade_out = ev.get("fade_in_s"), ev.get("fade_out_s")
             if fade_in or fade_out:
                 mixer2 = self.compose._mixer(ops)
-                self._select_event(ops, target, mixer2, tempo, (s + end_tick) // 2)
+                self._select_event(ops, target, mixer2, tempo, (at + end_tick) // 2)
                 if fade_in:
                     ops.set_transport(position=tempo.position(round(tempo.seconds_to_ticks(sec0 + fade_in))))
                     self._run(ops, "Audio/Fade In to Cursor", "fading")
@@ -1091,7 +1146,7 @@ class AudioEditOps:
         finally:
             if cursor:
                 ops.set_transport(position=cursor)
-        hit = self._placed(ops, target["name"], path.name, s)
+        hit = self._placed(ops, target["name"], path.name, at)
         got_s = (hit.get("audio_s") or tempo.ticks_to_seconds(hit["end"]) - sec0) if hit is not None else None
         result["verified"] = got_s is not None and abs(got_s - new_s) < 0.02
         if hit is None:

@@ -628,6 +628,27 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["reference", "tracks"]),
     ),
     Tool(
+        name="cubase_follow_tempo",
+        description=(
+            "Makes the project follow a recording played without a click: the beats of the track's audio event (the "
+            "first, or the one at `at`) are tracked (bpm: about its tempo when the estimate is off; folded into "
+            "70-140), the downbeat chosen by the kick (or downbeat = which beat of the first bar, 0-based), and the "
+            "tempo track written so every bar line (resolution='beat': every beat) falls on the recording's; the "
+            "event is moved so its first downbeat lands on a bar line (bars before it at the first tempo). Read back: "
+            "each beat's distance to the grid (mean / max ms). MIDI added afterwards lines up with the playing. "
+            "The tempo track is replaced (Edit/Undo). dry_run=true analyses only. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": _CHANNEL,
+            "at": _POSITION,
+            "bpm": {"type": "number", "minimum": 30, "maximum": 300},
+            "beats_per_bar": {"type": "integer", "minimum": 1, "maximum": 16},
+            "downbeat": {"type": "integer", "minimum": 0, "maximum": 15},
+            "resolution": {"type": "string", "enum": ["bar", "beat"], "default": "bar"},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track"]),
+    ),
+    Tool(
         name="cubase_balance",
         description=(
             "Sets faders so each track, soloed, measures its target loudness: targets={track: LUFS} (e.g. {\"Kick\": "
@@ -1122,8 +1143,13 @@ BRIDGE_TOOLS: list[Tool] = [
             "wandering delay, a few cents of detune), deess (true, a frequency, or {freq (5500), threshold_db (-12 "
             "under the voice's loud level), reduction_db (8)}: the band above freq turned down where it pokes out), "
             "breaths (true or reduction_db (10): unvoiced noisy stretches of 0.12-1 s between phrases turned down), "
-            "shift_ms (-100..100: the audio moved by that much, the length kept; phase alignment). harmony and "
-            "double go to a new track unless replace=true. The "
+            "shift_ms (-100..100: the audio moved by that much, the length kept; phase alignment). Tone: width (0 "
+            "mono .. 1 as is .. 3), mono_bass (Hz, default 120: the low end summed to mono), transient "
+            "({attack_db, sustain_db}, each -12..12), saturate (drive_db, or {drive_db, type: tape | tube | hard}: "
+            "level kept), reverse_reverb (seconds, default 1.5: a swell that ends where the sound starts - placed "
+            "that much earlier). pitch also takes {semitones, formant: true} (the voice's colour kept); harmony keeps "
+            "the formants unless formant=false. harmony, double and reverse_reverb go to a new track unless "
+            "replace=true. The "
             "processed WAV goes to the project's Audio folder; fades come along. Split and delete check that no other "
             "track changed (else Edit/Undo). dry_run=true only plans. 15-30 s. Cubase 15.0.20+. Zone=yellow "
             "([DESTRUCTIVE] for delete / process with replace: Edit/Undo reverts)."
@@ -1605,7 +1631,7 @@ PROJECT_TOOLS = {
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
-    "cubase_tame_resonances", "cubase_compress", "cubase_align_phase",
+    "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo",
 }
 
 
@@ -1751,6 +1777,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_follow_tempo":
+            from cubase_ai_bridge.beats import FollowOps
+
+            keys = ("at", "bpm", "beats_per_bar", "downbeat", "resolution", "dry_run")
+            return FollowOps(pm).run(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_compress":
             from cubase_ai_bridge.dynamics import CompressOps
 

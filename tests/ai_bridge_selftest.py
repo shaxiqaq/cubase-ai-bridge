@@ -4152,11 +4152,140 @@ def test_round8() -> None:
     print("  round 8 OK (de-ess, breaths, shift, phase alignment, polarity, compressor maths)")
 
 
+
+def _drummer(sr: int, start_bpm: float, end_bpm: float, beats_n: int, rng: Any, lead_s: float = 0.4) -> tuple[Any, list]:
+    """Kick on beats 1 (accented) / 3, snare on 2 / 4, hats on eighths; the tempo moving start -> end; +-8 ms jitter."""
+    import numpy as np
+    from scipy import signal as sg
+
+    beats, t = [], lead_s
+    for i in range(beats_n):
+        beats.append(t + rng.normal(0, 0.008))
+        t += 60 / (start_bpm + (end_bpm - start_bpm) * i / beats_n)
+    x = np.zeros(int((t + 1.0) * sr))
+    k = np.arange(int(sr * 0.3))
+    kick = np.sin(2 * np.pi * np.cumsum(55 * (1 + 2 * np.exp(-k / (sr * 0.02)))) / sr) * np.exp(-k / (sr * 0.12))
+    snare = sg.sosfilt(sg.butter(2, [200, 6000], btype="band", fs=sr, output="sos"), rng.normal(0, 1, k.size)) * np.exp(-k / (sr * 0.06)) * 0.6
+    hat = sg.sosfilt(sg.butter(2, 7000, btype="high", fs=sr, output="sos"), rng.normal(0, 1, k.size)) * np.exp(-k / (sr * 0.015)) * 0.25
+
+    def put(s: Any, at: float) -> None:
+        a = int(at * sr)
+        x[a:a + s.size] += s[: max(0, len(x) - a)]
+
+    for i, b in enumerate(beats):
+        put(kick * (1.0 if i % 4 == 0 else 0.55) if i % 2 == 0 else snare, b)  # the downbeat's kick accented
+        put(hat, b)
+        if i + 1 < len(beats):
+            put(hat, (b + beats[i + 1]) / 2)
+    return np.stack([x, x], axis=1), beats
+
+
+def test_round9() -> None:
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import shaping as SH
+    from cubase_ai_bridge.audioedit import AudioEditError, pitch_shift, process
+
+    sr = 48000
+    rng = np.random.default_rng(9)
+    t = np.arange(sr * 2) / sr
+
+    # stereo width and a mono low end
+    st = np.stack([np.sin(2 * np.pi * 220 * t), 0.6 * np.sin(2 * np.pi * 220 * t + 0.8)], axis=1) * 0.3
+    y, info = SH.width(st, 0.0)
+    assert np.allclose(y[:, 0], y[:, 1]) and info["side_to_mid_db"][1] < -100, info
+    assert SH.width(st, 2.0)[1]["side_to_mid_db"][1] > info["side_to_mid_db"][0] + 5
+    bassy = np.stack([np.sin(2 * np.pi * 60 * t), np.sin(2 * np.pi * 60 * t + 1.2)], axis=1) * 0.3
+    y, info = SH.mono_bass(bassy, sr, 120)
+    assert info["side_below_db"][1] < info["side_below_db"][0] - 30, info
+
+    # transients: attacks up, or the sustain down, the other part left
+    k = np.arange(int(sr * 0.5))
+    hit = rng.normal(0, 1, k.size) * np.exp(-k / (sr * 0.08)) * 0.5
+    drum = np.zeros(sr * 3)
+    for t0 in (0.1, 0.6, 1.1, 1.6):
+        drum[int(t0 * sr):int(t0 * sr) + k.size] += hit
+    d2 = np.stack([drum] * 2, axis=1)
+    _, info = SH.transient(d2, sr, 6, 0)
+    assert info["attacks_db"][1] - info["attacks_db"][0] > 4 and abs(info["sustain_db"][1] - info["sustain_db"][0]) < 0.5, info
+    _, info = SH.transient(d2, sr, 0, -6)
+    assert info["sustain_db"][1] - info["sustain_db"][0] < -3 and abs(info["attacks_db"][1] - info["attacks_db"][0]) < 0.5, info
+
+    # saturation: new harmonics, the level kept; a tube adds even harmonics (2nd), tape mostly odd
+    y, info = SH.saturate(st, sr, 18, "tube")
+    assert info["distortion_pct"] > 1 and abs(np.sqrt(np.mean(y ** 2)) - np.sqrt(np.mean(st ** 2))) < 1e-6, info
+    f = np.fft.rfftfreq(len(y), 1 / sr)
+
+    def harmonics(z: Any) -> tuple[float, float]:  # 2nd and 3rd against the fundamental, dB
+        sp = np.abs(np.fft.rfft(z[:, 0] * np.hanning(len(z))))
+        at = lambda hz: sp[np.argmin(np.abs(f - hz))]  # noqa: E731
+        return 20 * np.log10(at(440) / at(220)), 20 * np.log10(at(660) / at(220))
+
+    h2, _ = harmonics(y)
+    assert h2 > -40, ("a tube adds a second harmonic", h2)
+    h2, h3 = harmonics(SH.saturate(st, sr, 18, "tape")[0])
+    assert h2 < -100 and h3 > -20, ("tape: odd harmonics only", h2, h3)
+
+    # reverse reverb: longer by the swell, which ends where the sound starts
+    y, info = SH.reverse_reverb(d2[: sr // 2], sr, 1.0)
+    assert info["lead_s"] == 1.0 and len(y) == sr // 2 + sr - 1, info
+    pre = y[: int(0.9 * sr)]
+    assert np.argmax(np.abs(pre[:, 0])) > 0.7 * sr, "the swell grows toward the start of the sound"
+
+    # pitch with the formants kept: a vowel up 4 semitones keeps its formants, a plain shift moves them
+    src = sg.sawtooth(2 * np.pi * 200 * t)
+
+    def formant(x: Any, fc: float, bw: float) -> Any:
+        r, th = np.exp(-np.pi * bw / sr), 2 * np.pi * fc / sr
+        return sg.lfilter([1 - r], [1, -2 * r * np.cos(th), r * r], x)
+
+    vowel = np.stack([formant(src, 700, 80) + 0.7 * formant(src, 1200, 100)] * 2, axis=1) * 0.1
+    f0 = SH.formant_peaks(vowel, sr)
+    plain = SH.formant_peaks(pitch_shift(vowel, 4.0), sr)
+    kept = SH.formant_peaks(SH.pitch_formant(vowel, sr, 4.0)[0], sr)
+    assert all(abs(a - b) / a < 0.06 for a, b in zip(f0, kept)), (f0, kept)
+    assert all(b / a > 1.15 for a, b in zip(f0, plain)), (f0, plain)
+
+    # through process(): the new operations and the formant option of pitch
+    _, done = process(st, sr, [{"width": 1.5}, {"mono_bass": 100}, {"saturate": {"drive_db": 6, "type": "tape"}}])
+    assert done[0].startswith("width x1.5") and done[1].startswith("low end mono") and done[2].startswith("saturated"), done
+    _, done = process(vowel, sr, [{"pitch": {"semitones": 3, "formant": True}}])
+    assert "formants kept" in done[0], done
+    timing: dict = {}
+    y, done = process(d2[: sr // 2], sr, [{"reverse_reverb": 0.8}], timing=timing)
+    assert abs(timing["lead_s"] - 0.8) < 0.01 and "earlier" in done[0], (timing, done)
+    timing = {}
+    process(d2[: sr // 2], sr, [{"reverse_reverb": 1.0}], timing=timing)
+    assert abs(timing["lead_s"] - 1.0) < 0.01, timing  # 1.0 is a length, not 'true' (1.0 == True in Python)
+    try:
+        process(st, sr, [{"transient": {}}])
+        raise AssertionError("transient needs an amount")
+    except AudioEditError:
+        pass
+
+    # following a free tempo: beats within a few ms, the downbeat, a tempo per bar
+    from cubase_ai_bridge import beats as BT
+
+    x, truth = _drummer(sr, 96, 112, 64, rng)
+    found = BT.track_beats(x, sr)
+    assert len(found["beats"]) == 64 and 90 < found["bpm"] < 120, (len(found["beats"]), found["bpm"])
+    err = [abs(a - b) for a, b in zip(found["beats"], truth)]
+    assert max(err) < 0.012, max(err)
+    assert BT.downbeat_phase(x, sr, found["beats"], 4) == 0
+    plan = BT.tempo_plan(found["beats"], 4, 0)
+    assert plan["bars"] == 15 and 94 < plan["events"][0]["bpm"] < 100 and 107 < plan["events"][-1]["bpm"] < 114, plan["events"][::5]
+    per_beat = BT.tempo_plan(found["beats"], 4, 0, "beat")
+    assert len(per_beat["events"]) == 63 and per_beat["events"][5] == {**per_beat["events"][5], "bar": 1, "beat": 1}
+    assert [BT.fold_bpm(b) for b in (200, 50, 100, 140)] == [100, 100, 100, 70]
+    print("  round 9 OK (width, mono bass, transients, saturation, reverse reverb, formant pitch, tempo following)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0
