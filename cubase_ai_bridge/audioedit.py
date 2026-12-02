@@ -36,7 +36,7 @@ PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch"
                "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
                "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms",
                "width", "mono_bass", "transient", "saturate", "reverse_reverb", "concert_pitch", "loudness", "formant", "dehum",
-               "wobble", "pattern_gate", "autopan")
+               "wobble", "pattern_gate", "autopan", "deplosive")
 NEW_TRACK_OPS = ("harmony", "double", "reverse_reverb")  # a part to go beside the original: a new track unless replace=true
 ACTIONS = ("fade", "split", "delete", "process", "split_silence")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
@@ -655,6 +655,20 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                     done.append(f"reverse reverb: a {secs:g} s swell into the sound, starting {info['lead_s']} s earlier")
             except SH.ShapingError as e:
                 raise AudioEditError(str(e)) from None
+        elif name == "deplosive":
+            from cubase_ai_bridge.plosive import PlosiveError, remove_plosives
+
+            spec = value if isinstance(value, dict) else ({} if value is None or value is True else {"cut_hz": value})
+            try:
+                y, info = remove_plosives(y, rate, float(spec.get("cut_hz", 120)), float(spec.get("sensitivity", 1.0)))
+            except PlosiveError as e:
+                raise AudioEditError(str(e)) from None
+            if info["pops"]:
+                done.append(f"{info['pops']} plosive pop(s) high-passed at {float(spec.get('cut_hz', 120)):g} Hz "
+                            f"(at {', '.join(f'{t:g}' for t in info['at_s'][:10])} s; their low band "
+                            f"{', '.join(f'{d:+g}' for d in info['low_down_db'][:10])} dB)")
+            else:
+                done.append("no plosive pop found (nothing changed by deplosive)")
         elif name == "dehum":
             from cubase_ai_bridge.hum import HumError, remove_hum
 

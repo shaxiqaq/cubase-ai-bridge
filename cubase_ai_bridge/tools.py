@@ -885,6 +885,25 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_spread_pan",
+        description=(
+            "Spreads the mix across the stereo field the way a mixing engineer starts: every track exported solo "
+            "once; centred stay the low end and the focus (kick, snare, bass, 808, lead vocal by name, anything with "
+            "its energy low) and tracks already stereo (panning one narrows it); pairs named alike (Gtr L / R, Keys "
+            "1 / 2, BV + BV Dbl) mirrored out to width x 100; the rest, louder first, to the side holding less energy, "
+            "further out the brighter they are (hats and percussion furthest). Only tracks still centred move unless "
+            "overwrite=true. Pans read back; the left-right energy balance before / after. dry_run=true plans only. "
+            "Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "start": _POSITION, "end": _POSITION,
+            "width": {"type": "number", "minimum": 0.2, "maximum": 1, "default": 0.8},
+            "overwrite": {"type": "boolean", "default": False},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1418,7 +1437,10 @@ BRIDGE_TOOLS: list[Tool] = [
             "0..1} - the pitch swaying, the length kept), pattern_gate ({grid: '1/16', pattern: 'x-x- xx-x', "
             "depth_db: -60, fade_ms: 3}: a rhythmic gate from the event's start, the muted steps down, no clicks), "
             "autopan (a cycle as a note length, '1/4' .. '2 bars', or {rate, depth 0..1 (0.6), shape sine | triangle, "
-            "phase_deg}: equal-power panning back and forth in time with the song). pitch also takes "
+            "phase_deg}: equal-power panning back and forth in time with the song), deplosive (true, cut_hz, or "
+            "{cut_hz 120, sensitivity 0.5..3}: the low thumps of 'p' / 'b' in a close-miked voice - 10-150 ms bursts "
+            "below 150 Hz far over the voice's own low end - high-passed for just their length; each pop's time and "
+            "how far its low band came down) pitch also takes "
             "{semitones, formant: "
             "true} (the voice's colour kept); harmony keeps "
             "the formants unless formant=false. harmony, double and reverse_reverb go to a new track unless "
@@ -1909,7 +1931,7 @@ PROJECT_TOOLS = {
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
     "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track", "cubase_clean_lows", "cubase_gain_match",
-    "cubase_master_qc", "cubase_project_report", "cubase_export_chops",
+    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan",
 }
 
 
@@ -2055,6 +2077,13 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_spread_pan":
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+            from cubase_ai_bridge.stereo import SpreadOps
+
+            return SpreadOps(MixCheckOps(pm)).run(args.get("tracks"), args.get("start"), args.get("end"),
+                                                  float(args.get("width", 0.8)), bool(args.get("overwrite", False)),
+                                                  bool(args.get("dry_run", False)))
         if name == "cubase_project_report":
             from cubase_ai_bridge.report import ReportOps
 

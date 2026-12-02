@@ -579,12 +579,21 @@ class MixCheckOps:
                 safe = re.sub(r"[^\w\-]+", "_", n)
                 ops.set_channel(n, solo=True)
                 try:
-                    exp = self.media.export_mixdown(name=f"stem_{stamp}_{safe}", start=start, end=end,
-                                                    folder=str(folder), overwrite=True)
+                    exp: dict[str, Any] = {}
+                    for attempt in range(2):  # an export now and then finds no file (Cubase busy): once more
+                        try:
+                            exp = self.media.export_mixdown(name=f"stem_{stamp}_{safe}", start=start, end=end,
+                                                            folder=str(folder), overwrite=True)
+                        except self.Error as e:
+                            if attempt:
+                                raise
+                            exp = {"ok": False, "error": str(e)}
+                        if exp.get("ok") and exp.get("file"):
+                            break
                 finally:
                     ops.set_channel(n, solo=False)
                 if not exp.get("ok") or not exp.get("file"):
-                    raise self.Error(f"the export of {n!r} failed", exp)
+                    raise self.Error(f"the export of {n!r} failed (twice)", exp)
                 rows[n] = measure(n, exp["file"]) if measure else {"file": exp["file"]}
         finally:
             for n, on in before.items():

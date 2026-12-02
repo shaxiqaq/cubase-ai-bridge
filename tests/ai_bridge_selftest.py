@@ -4920,11 +4920,92 @@ def test_round19() -> None:
     print("  round 19 OK (counter-melody: chord tones, no crossing / clashes / parallels, smooth, guide tones)")
 
 
+
+def test_round20() -> None:
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import plosive as P
+
+    sr = 48000
+    rng = np.random.default_rng(20)
+
+    def vowel(f: float, dur: float) -> Any:
+        t = np.arange(int(sr * dur)) / sr
+        src = sg.sawtooth(2 * np.pi * f * t)
+
+        def formant(x: Any, fc: float, bw: float) -> Any:
+            r, th = np.exp(-np.pi * bw / sr), 2 * np.pi * fc / sr
+            return sg.lfilter([1 - r], [1, -2 * r * np.cos(th), r * r], x)
+
+        y = formant(src, 700, 90) + 0.6 * formant(src, 1150, 110) + 0.2 * formant(src, 2600, 160)
+        y = sg.sosfilt(sg.butter(2, 90, "highpass", fs=sr, output="sos"), y)
+        env = np.minimum(1, np.minimum(t / 0.02, (dur - t) / 0.05))
+        return 0.25 * y * env / np.abs(y).max()
+
+    def pop(dur: float = 0.06) -> Any:
+        n = int(sr * dur)
+        t = np.arange(n) / sr
+        burst = sg.sosfilt(sg.butter(2, 100, fs=sr, output="sos"), rng.normal(0, 1, n)) + np.sin(2 * np.pi * 45 * t)
+        return 0.5 * burst * np.hanning(n) / np.abs(burst).max()
+
+    parts, truth, pos = [], [], 0
+    for i, f in enumerate((220, 247, 196, 262, 220, 175)):
+        gap = np.zeros(int(sr * 0.3))
+        parts.append(gap)
+        pos += len(gap)
+        v = vowel(f, 0.5)
+        if i in (0, 2, 3):
+            v[: int(sr * 0.06)] += pop()
+            truth.append(pos / sr)
+        parts.append(v)
+        pos += len(v)
+    x = np.concatenate(parts) + 0.0005 * rng.normal(0, 1, pos)
+    x = np.stack([x, x], axis=1)
+    found = P.find_plosives(x, sr)
+    assert [round(a / sr, 1) for a, _ in found] == [round(t, 1) for t in truth], (found, truth)
+    y, info = P.remove_plosives(x, sr)
+    assert info["pops"] == 3 and all(d < -20 for d in info["low_down_db"]), info
+    f, p0 = sg.welch(x[:, 0], sr, nperseg=4096)
+    _, p1 = sg.welch(y[:, 0], sr, nperseg=4096)
+    band = (f > 300) & (f < 4000)
+    assert abs(10 * np.log10(p1[band].sum() / p0[band].sum())) < 0.1  # the voice itself untouched
+    clean = np.concatenate([vowel(f, 0.5) for f in (220, 247, 196)])
+    assert P.find_plosives(np.stack([clean, clean], axis=1), sr) == []
+    t = np.arange(sr * 2) / sr
+    male = sum((0.1 / k) * np.sin(2 * np.pi * 98 * k * t) for k in range(1, 15)) * (np.sin(2 * np.pi * 1.5 * t) > 0)
+    assert P.find_plosives(np.stack([male, male], axis=1), sr) == []  # a low voice's own fundamental is no pop
+
+    # the stereo spread: low end, lead and stereo sources centred, pairs mirrored, the rest balanced by energy
+    from cubase_ai_bridge import stereo as SP
+
+    assert SP._pairs(["Vocal", "Guitar", "Gtr L", "Gtr R", "Keys (1)", "Keys (2)", "BV", "BV Dbl", "Pad"]) == {
+        "Gtr L": ("gtr", -1), "Gtr R": ("gtr", 1), "Keys (1)": ("keys", -1), "Keys (2)": ("keys", 1),
+        "BV": ("bv", -1), "BV Dbl": ("bv", 1)}
+    assert [SP._amount(c, False, 0.8) for c in (500, 1000, 4000, 8000)] == [20, 33, 60, 70]
+    rows = {n: {"centroid_hz": c, "correlation": r, "power_db": p, "pan_now": 0} for n, c, r, p in (
+        ("Kick", 120, 1.0, -18), ("Bass", 180, 1.0, -16), ("Lead Vox", 1500, 1.0, -17), ("Pad", 900, 0.4, -22),
+        ("Gtr L", 1800, 1.0, -21), ("Gtr R", 1800, 1.0, -21), ("Keys", 700, 1.0, -20), ("Hats", 8000, 1.0, -28),
+        ("Shaker", 6000, 1.0, -30), ("Pluck", 2500, 1.0, -23), ("Sub drone", 90, 1.0, -26))}
+    p = SP.plan(rows, 0.8)
+    assert all(p[n]["pan"] == 0 for n in ("Kick", "Bass", "Lead Vox", "Pad", "Sub drone")), p
+    assert (p["Gtr L"]["pan"], p["Gtr R"]["pan"]) == (-80, 80)
+    assert p["Hats"]["pan"] * p["Shaker"]["pan"] < 0 and min(abs(p["Hats"]["pan"]), abs(p["Shaker"]["pan"])) >= 55
+    assert abs(p["Keys"]["pan"]) < abs(p["Pluck"]["pan"])  # brighter further out
+    assert abs(SP.balance(rows, {n: v["pan"] for n, v in p.items()})) < 0.05
+    kept = SP.plan({**rows, "Keys": {**rows["Keys"], "pan_now": 40}}, 0.8, movable=set(rows) - {"Keys"})
+    assert "Keys" not in kept and kept["Pluck"]["pan"] < 0  # a set pan is kept and counted: the next goes the other way
+    x = np.stack([np.sin(np.arange(4800) / 7.0), np.sin(np.arange(4800) / 7.0 + 1.2)], axis=1)
+    m = SP.measure(x, 48000)
+    assert m["correlation"] < 0.9 and 1000 < m["centroid_hz"] < 1200, m
+    print("  round 20 OK (plosive pops high-passed, the voice left alone; stereo spread plan)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
