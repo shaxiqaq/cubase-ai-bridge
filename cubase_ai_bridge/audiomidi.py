@@ -244,15 +244,16 @@ class AudioMidiOps:
         self.arr = self.edit.arr
         self.Error = self.edit.Error
 
-    def hits(self, ops: Any, track: str, start: int, end: int, band: str = "low") -> list[int]:
-        """Onset ticks of an audio track's events within [start, end) (the band's energy rises)."""
+    def _clip_onsets(self, ops: Any, track: str, start: int, end: int, find: Any) -> list[tuple[int, Any]]:
+        """find(x, rate) -> [(seconds, payload)] over every audio event of `track` overlapping [start, end); the
+        hits as (tick, payload) inside the range."""
         from cubase_ai_bridge.analysis import read_wav
 
         exp = self.arr._exports(ops, keep_files=True)
         try:
             tempo = exp["tempo"]
             clips = [c for c in self.edit._clips(exp["dp"]).get(track, []) if c["end"] > start and c["start"] < end]
-            out: list[int] = []
+            out: list[tuple[int, Any]] = []
             with zipfile.ZipFile(exp["files"][0]) as z:
                 names = z.namelist()
                 for c in clips:
@@ -271,17 +272,37 @@ class AudioMidiOps:
                     sec0 = tempo.ticks_to_seconds(c["start"])
                     a = max(0, round(float(c.get("source_offset_s") or 0) * rate))
                     length = float(c.get("audio_s") or (tempo.ticks_to_seconds(c["end"]) - sec0))
-                    for t in onsets(x[a:a + round(length * rate)], rate, band):
+                    for t, payload in find(x[a:a + round(length * rate)], rate):
                         tick = round(tempo.seconds_to_ticks(sec0 + t))
                         if start <= tick < end:
-                            out.append(tick)
-            return sorted(set(out))
+                            out.append((tick, payload))
+            return sorted(out, key=lambda h: h[0])
         finally:
             for f in exp["files"]:
                 try:
                     Path(f).unlink()
                 except OSError:
                     pass
+
+    def hits(self, ops: Any, track: str, start: int, end: int, band: str = "low") -> list[int]:
+        """Onset ticks of an audio track's events within [start, end) (the band's energy rises)."""
+        found = self._clip_onsets(ops, track, start, end, lambda x, rate: [(t, None) for t in onsets(x, rate, band)])
+        return sorted({t for t, _ in found})
+
+    def hit_notes(self, ops: Any, track: str, start: int, end: int) -> list[dict[str, Any]]:
+        """The drum hits of an audio track as notes {start, vel} (hits at one moment merged, the loudest kept):
+        a groove source."""
+        from cubase_ai_bridge.musical import drum_hits
+
+        found = self._clip_onsets(ops, track, start, end,
+                                  lambda x, rate: [(h["t"], h["velocity"]) for h in drum_hits(x, rate)])
+        merged: list[dict[str, Any]] = []
+        for tick, vel in found:
+            if merged and tick - merged[-1]["start"] <= 30:
+                merged[-1]["vel"] = max(merged[-1]["vel"], vel)
+            else:
+                merged.append({"start": tick, "vel": vel})
+        return merged
 
     def run(self, track: str, at: Any, mode: str = "melody", per: str = "bar", write_to: str | None = None,
             new_track: str | None = None, instrument: str | None = None, quantize: Any = None,

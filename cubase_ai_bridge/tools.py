@@ -1010,7 +1010,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "Edits the notes already on an instrument or MIDI track whose start lies in from_bar..to_bar (to_bar "
             "omitted: to the end; pitch_low / pitch_high narrow it): action='modify' with any of transpose "
             "(semitones), quantize ('1/16', '1/8T' ...; strength %, quantize_ends, swing 50-75 delays every second "
-            "grid step, groove_from=<track> takes that track's timing and accents per grid step instead), velocity "
+            "grid step, groove_from=<track> takes that track's timing and accents per grid step instead - an audio track gives its drum hits: the feel of a loop), velocity "
             "(set) / velocity_scale "
             "/ velocity_ramp {from, to}, scale (snap to it) / harmonize (scale degrees added), arpeggiate {rate, "
             "pattern, octaves}, strum (ticks) / "

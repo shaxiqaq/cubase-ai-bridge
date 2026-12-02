@@ -33,7 +33,7 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    read back (slash basses come back plain - say so if it matters).
 3. **Parts.** One `cubase_write_midi` per track (chords / bass / drums / notes, `controllers` and `sustain` for
    expression and pedal); `new_track` + `instrument` creates the track. It adds a part and never replaces: change
-   existing notes with `cubase_edit_midi` (replace a range, quantize with swing or `groove_from`, `scale` +
+   existing notes with `cubase_edit_midi` (replace a range, quantize with swing or `groove_from` (a MIDI track, or an audio loop's hits), `scale` +
    `harmonize`, `arpeggiate`, `strum`, `velocity_ramp`, pedal an existing part with `sustain`). A .mid file (or some
    of its bars) at any bar: `cubase_write_midi midi_file=...`. Drums from the user's samples: `cubase_drum_loop`.
    A melody, chords or a drum groove in audio: `cubase_audio_to_midi` (`mode='drums'` for loops); a loop's tempo
