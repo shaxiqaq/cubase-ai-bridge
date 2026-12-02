@@ -165,7 +165,8 @@ def boundaries(nov: Any, n: int) -> list[int]:
 def letters(sections: list[dict[str, Any]]) -> list[str]:
     """A section that matches an earlier one in harmony (cosine >= SAME_HARMONY), timbre (>= SAME_TIMBRE) and
     loudness (under 3 LU apart) gets its letter; one that matches only in harmony gets that letter with a mark
-    (A' - the same chords, another arrangement or level; a later one like it gets the same mark); others a new one."""
+    (A' - the same chords, another arrangement or level; a later one like it gets the same mark); others a new one;
+    silent sections '-'."""
     np = _np()
 
     def unit(v: Any) -> Any:
@@ -175,6 +176,9 @@ def letters(sections: list[dict[str, Any]]) -> list[str]:
     reps: list[tuple[Any, Any, float | None, str]] = []
     base_count = 0
     for s in sections:
+        if s["lufs"] is None:  # silence is no section to match
+            names.append("-")
+            continue
         c, t, lu = unit(s["chroma"]), unit(s["timbre"]), s["lufs"]
         exact = [(float(c @ rc), name) for rc, rt, rl, name in reps
                  if float(c @ rc) >= SAME_HARMONY and float(t @ rt) >= SAME_TIMBRE
@@ -196,7 +200,7 @@ def letters(sections: list[dict[str, Any]]) -> list[str]:
     return names
 
 
-def analyze(path: str | Path, bpm: float | None = None) -> dict[str, Any]:
+def analyze(path: str | Path, bpm: float | None = None, downbeat_s: float | None = None) -> dict[str, Any]:
     np = _np()
     from cubase_ai_bridge.analysis import read_wav
     from cubase_ai_bridge.energy import _mean_lufs
@@ -215,13 +219,16 @@ def analyze(path: str | Path, bpm: float | None = None) -> dict[str, Any]:
     else:
         result["tempo"] = {"bpm": float(bpm), "given": True}
     beat = 60.0 / bpm
-    env, hop_s = onset_envelope(x, rate)
-    first = beat_phase(env, hop_s, bpm)
-    k = downbeat_offset(x, rate, first, beat)
-    d0 = first + k * beat
-    while d0 - 4 * beat >= -0.05 * beat:
-        d0 -= 4 * beat  # the grid runs back to the file start; a shorter start is a pickup
-    d0 = max(0.0, d0)
+    if downbeat_s is not None:  # the grid is known (a project export starting on bar 1)
+        d0 = float(downbeat_s)
+    else:
+        env, hop_s = onset_envelope(x, rate)
+        first = beat_phase(env, hop_s, bpm)
+        k = downbeat_offset(x, rate, first, beat)
+        d0 = first + k * beat
+        while d0 - 4 * beat >= -0.05 * beat:
+            d0 -= 4 * beat  # the grid runs back to the file start; a shorter start is a pickup
+        d0 = max(0.0, d0)
     bounds = list(np.arange(d0, duration - 0.5 * beat, 4 * beat))
     if len(bounds) < 2:
         raise ValueError("the file is shorter than two bars")
@@ -262,4 +269,51 @@ def analyze(path: str | Path, bpm: float | None = None) -> dict[str, Any]:
             "after differ most (self-similarity novelty), at least 4 bars; equal letters = the same harmony, timbre and "
             "level, A' = A's harmony with another arrangement or level. Names (verse, chorus) are a musical call: the "
             "loudest recurring letter is usually the chorus.")
+    return result
+
+
+def analyze_project(pm: Any, start: int | None = None, end: int | None = None) -> dict[str, Any]:
+    """The song map of this project's own mix: bars start..end (default all) exported once and mapped on the
+    project's bar grid, so the sections come out in project bars."""
+    import time
+
+    from cubase_ai_bridge.arrangement import ArrangementOps
+    from cubase_ai_bridge.mixcheck import MixCheckOps
+
+    pm.guard_single_project()
+    ops = pm._ops()
+    arr = ArrangementOps(pm)
+    mc = MixCheckOps(pm)
+    read = arr.read(notes="none", markers=False)
+    tempo = arr.last_tempo
+    if not read.get("end"):
+        raise mc.Error("the project is empty")
+    end_tick = tempo.parse_position(str(read["end"]))
+    last_bar = int(tempo.position(max(0, end_tick - 1)).split(".")[0])  # an end on a bar line closes the bar before
+    first = int(start) if start else 1
+    last = int(end) if end else last_bar
+    if last <= first:
+        raise mc.Error("map at least two bars")
+    folder = Path(pm.project_folder()) / ".ai_mixchecks" / "audio"
+    folder.mkdir(parents=True, exist_ok=True)
+    exp = mc.media.export_mixdown(name=f"songmap_{time.strftime('%Y%m%d-%H%M%S')}", start=first, end=last + 1,
+                                  folder=str(folder), overwrite=True)
+    if not exp.get("ok"):
+        raise mc.Error("the export failed", exp)
+    bpm = tempo.bpm_at(tempo.bar_start(first))
+    try:
+        result = analyze(exp["file"], bpm, 0.0)
+    except ValueError as e:
+        raise mc.Error(str(e)) from None
+    finally:
+        try:
+            Path(exp["file"]).unlink()
+        except OSError:
+            pass
+    for sec in result["sections"]:
+        sec["bars"] = [sec["bars"][0] + first - 1, sec["bars"][1] + first - 1]
+    changes = tempo.changes()
+    if changes.get("tempo") or changes.get("time_signature"):
+        result["note"] = "the project changes tempo or metre: the grid is the first tempo's, bars after a change drift"
+    result.update(file=None, source=f"this project's mix, bars {first}-{last}")
     return result

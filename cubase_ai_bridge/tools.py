@@ -601,13 +601,16 @@ BRIDGE_TOOLS: list[Tool] = [
             "bars) with letters for the ones that return - equal letter = same harmony, timbre and level, A' = A's "
             "harmony with another arrangement or level - and per section length, loudness (and vs the song), energy "
             "rank, brightness, low end, onsets per bar; the key; the form as a line ('A A' B A' B A'). Names like "
-            "verse / chorus are left to you (the loudest recurring letter is usually the chorus). To map this "
-            "project's own mix, export it first (cubase_export_mixdown). Read-only, zone=green."
+            "verse / chorus are left to you (the loudest recurring letter is usually the chorus). project=true maps "
+            "this project's own mix instead (bars start..end exported once, on the project's grid: sections in "
+            "project bars) - to set the song beside a reference. Read-only, zone=green."
         ),
         inputSchema=_schema({"path": {"type": "string"},
                              "bpm": {"type": "number", "minimum": 40, "maximum": 260,
-                                     "description": "The tempo when it is known (or the detection gave half / double)."}},
-                            ["path"]),
+                                     "description": "The tempo when it is known (or the detection gave half / double)."},
+                             "project": {"type": "boolean", "default": False,
+                                         "description": "Map this project's own mix (exported once) in project bars."},
+                             "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1}}),
     ),
     Tool(
         name="cubase_read_arrangement",
@@ -928,7 +931,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "(n or {bars, mode: 'stretch' | 'speed'}), fit_bpm (the audio's tempo, or {from, mode}: to the project "
             "tempo), tape_stop / tape_start (a length like '1/2'), quantize (a grid like '1/16', or {grid, strength %, "
             "window: how far off an onset may be, 0-0.5 of a step}: slices at the onsets moved onto the project grid, "
-            "the mean distance to the grid before / after reported). The "
+            "the mean distance to the grid before / after reported), to_key ('A minor': the audio's key is detected "
+            "and shifted onto it, -6..+5 semitones, across modes through the relative major). The "
             "processed WAV goes to the project's Audio folder; fades come along. Split and delete check that no other "
             "track changed (else Edit/Undo). dry_run=true only plans. 15-30 s. Cubase 15.0.20+. Zone=yellow "
             "([DESTRUCTIVE] for delete / process with replace: Edit/Undo reverts)."
@@ -1585,6 +1589,10 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_analyze_song":
+            from cubase_ai_bridge.songmap import analyze_project
+
+            return analyze_project(pm, args.get("start"), args.get("end"))
         if name == "cubase_drum_fill":
             from cubase_ai_bridge.fills import FillOps
 
@@ -1662,6 +1670,10 @@ def _run(name: str, args: dict[str, Any]) -> Any:
     if name == "cubase_analyze_song":
         from cubase_ai_bridge import songmap
 
+        if args.get("project"):
+            return _run_project(name, args)
+        if not args.get("path"):
+            raise OpError("give path (a WAV) or project=true (this project's mix)")
         try:
             return songmap.analyze(str(args["path"]), args.get("bpm"))
         except (OSError, ValueError, RuntimeError) as e:

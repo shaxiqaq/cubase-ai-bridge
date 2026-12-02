@@ -3610,6 +3610,25 @@ def test_round5() -> None:
     assert info["grid_error_ms"][1] < half < info["grid_error_ms"][0], half
     assert abs(float(np.sqrt((out ** 2).mean())) / float(np.sqrt((x ** 2).mean())) - 1) < 0.05  # no energy added
     assert grid_error_ms([0.01, 0.124], [0.0, 0.125], 0.06) == 5.5
+
+    # to_key: key names and the shortest shift, across modes through the relative major
+    from cubase_ai_bridge.audioedit import AudioEditError, key_shift, parse_key
+
+    assert [parse_key(k) for k in ("A minor", "Am", "F# major", "Bb", "Ebm", "db major", "g#min")] == [
+        (9, "minor"), (9, "minor"), (6, "major"), (10, "major"), (3, "minor"), (1, "major"), (8, "minor")]
+    assert key_shift(0, "major", 9, "minor") == 0 and key_shift(0, "major", 4, "minor") == -5
+    assert key_shift(2, "major", 0, "major") == -2 and key_shift(0, "major", 6, "major") == -6
+    try:
+        parse_key("H dur")
+        raise AssertionError("bad key")
+    except AudioEditError:
+        pass
+
+    # song map letters: silence is no section
+    from cubase_ai_bridge.songmap import letters
+
+    one = {"chroma": np.eye(12)[0], "timbre": np.ones(10), "lufs": -20.0}
+    assert letters([one, {**one, "lufs": None}, one]) == ["A", "-", "A"]
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
           "audio quantize)")
 

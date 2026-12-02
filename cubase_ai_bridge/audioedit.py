@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from cubase_ai_bridge.project import ProjectOps
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
-               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize")
+               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key")
 ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
@@ -179,6 +179,33 @@ def chop(x: Any, rate: int, bounds: list[int], pattern: Any) -> tuple[Any, list[
         parts.append(declick(seg, rate))
         used.append(tok)
     return np.concatenate(parts, axis=0), used
+
+
+KEY_ALIASES = {"DB": "C#", "D#": "EB", "GB": "F#", "G#": "AB", "A#": "BB", "CB": "B", "FB": "E", "E#": "F", "B#": "C"}
+
+
+def parse_key(text: str) -> tuple[int, str]:
+    """'A minor', 'Am', 'F# major', 'Bb' -> (tonic pitch class, 'major' | 'minor')."""
+    import re as _re
+
+    from cubase_ai_bridge.harmony import NAMES
+
+    m = _re.fullmatch(r"\s*([A-Ga-g])([#b]?)\s*(major|maj|minor|min|m)?\s*", str(text))
+    if not m:
+        raise AudioEditError(f"key {text!r}: a tonic and a mode, e.g. 'A minor', 'F# major', 'Ebm'")
+    name = (m.group(1).upper() + m.group(2)).upper()
+    name = KEY_ALIASES.get(name, name)
+    tonic = [n.upper() for n in NAMES].index(name)
+    mode = "minor" if (m.group(3) or "").lower() in ("minor", "min", "m") else "major"
+    return tonic, mode
+
+
+def key_shift(src_tonic: int, src_mode: str, dst_tonic: int, dst_mode: str) -> int:
+    """Semitones (-6..+5) moving a key onto another; across modes through the relative major (A minor = C major)."""
+    a = (src_tonic + 3) % 12 if src_mode == "minor" else src_tonic
+    b = (dst_tonic + 3) % 12 if dst_mode == "minor" else dst_tonic
+    d = (b - a) % 12
+    return d - 12 if d > 5 else d
 
 
 def grid_error_ms(times: list[float], grid: list[float], window: float) -> float | None:
@@ -376,6 +403,17 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             e0, e1 = info["grid_error_ms"]
             done.append(f"quantized to {spec.get('grid', '1/16')} at {strength:g} %: {info['moved']} of {info['onsets']} "
                         f"onsets moved, mean distance to the grid {e0} -> {e1} ms")
+        elif name == "to_key":
+            from cubase_ai_bridge.musical import key as audio_key
+
+            dst = parse_key(str(value))
+            found = audio_key(y, rate, timing.get("bpm"))
+            if not found or not found.get("key"):
+                raise AudioEditError("to_key: no clear key in this audio (drums, noise): give pitch in semitones instead")
+            shift = key_shift(found["tonic"], found["mode"], *dst)
+            if shift:
+                y = pitch_shift(y, float(shift))
+            done.append(f"{found['key']} -> {str(value).strip()}: pitch {shift:+d} st (length kept)")
         elif name in ("tape_stop", "tape_start"):
             secs = need("length_s", name)(value if value not in (None, True) else "1/2")
             y = tape(y, round(secs * rate), name == "tape_stop")
