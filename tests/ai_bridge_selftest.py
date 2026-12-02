@@ -4448,11 +4448,74 @@ def test_round12() -> None:
     print("  round 12 OK (mono check, silences, MIDI tempo following)")
 
 
+
+def test_round13() -> None:
+    import tempfile
+
+    import numpy as np
+
+    from cubase_ai_bridge import harmonycheck as HC
+    from cubase_ai_bridge import loops as LP
+    from cubase_ai_bridge.analysis import read_wav
+    from cubase_ai_bridge.midiedit import parse_scale
+
+    sr = 48000
+
+    # a seamless loop: four ringing hits; folding the tail onto the start gives exactly what the second of three
+    # repeats sounds like; a tail with new sound in it is reported
+    n, tail = sr * 2, sr
+    k = np.arange(int(sr * 1.5))
+    hit = np.sin(2 * np.pi * 330 * k / sr) * np.exp(-k / (sr * 0.4)) * 0.3
+
+    def render(cycles: int) -> Any:
+        out = np.zeros((cycles * n + tail, 2))
+        for c in range(cycles):
+            for t0 in (0.0, 0.5, 1.0, 1.5):
+                a = int((c * 2 + t0) * sr)
+                out[a:a + hit.size] += hit[: len(out) - a, None]
+        return out
+
+    once = render(1)
+    y = LP.fold_tail(once, n, sr)
+    steady = render(3)[n:2 * n]
+    assert float(np.max(np.abs(y[50:] - steady[50:]))) < 1e-9, "the folded loop is the steady state"
+    assert not LP.tail_has_new_sound(once, n, sr)
+    song = once.copy()
+    song[n + int(0.5 * sr):n + int(0.6 * sr)] += 0.8
+    assert LP.tail_has_new_sound(song, n, sr)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "loop.wav"
+        LP.write_loop_wav(path, y, sr)
+        assert LP.read_loop_points(path) == (0, n - 1)
+        z, rate, _ = read_wav(path)
+        assert rate == sr and z.shape == y.shape and float(np.max(np.abs(z - y))) < 1e-6
+    assert LP.seam(y, sr)["jump_vs_median_step"] < 5
+
+    # harmony check: a semitone clash on a strong beat, the bass outside the chord, a passing note left alone,
+    # an out-of-key note, parallel octaves between bass and melody
+    q, bar = 480, 1920
+    bass = [(0, bar, 36), (bar, 2 * bar, 36), (2 * bar, 3 * bar, 43), (3 * bar, 4 * bar, 41)]
+    keys = [(b * bar, (b + 1) * bar, k) for b in range(4) for k in ((60, 64, 67), (60, 64, 67), (59, 62, 67), (60, 64, 67))[b]]
+    mel = [(0, q, 72), (q, 2 * q, 74), (bar, bar + 2 * q, 77), (bar + 2 * q, bar + 3 * q, 76), (2 * bar, 2 * bar + q, 79),
+           (2 * bar + q, 2 * bar + q + 120, 78), (3 * bar, 4 * bar, 72)]
+    r = HC.check({"Bass": bass, "Keys": keys, "Lead": mel}, 0, 4 * bar, q, bar, parse_scale("C major"), True,
+                 lambda t: f"{t // bar + 1}.{t % bar // q + 1}")
+    assert [(c["at"], c["tracks"]) for c in r["clashes"]] == [("2.1", ["Keys", "Lead"]), ("4.1", ["Bass", "Keys"])], r["clashes"]
+    assert r["strong_clashes"] == 2 and [b["at"] for b in r["bass_outside_chord"]] == ["4.1"], r
+    assert [o["note"] for o in r["out_of_key"]] == ["F#4"] and r["bass_part"] == "Bass" and r["top_part"] == "Lead"
+    assert not r["clean"]
+    par = HC.check({"Bass": [(0, q, 36), (q, 2 * q, 38)], "Lead": [(0, q, 60), (q, 2 * q, 62)]}, 0, 2 * q, q, bar, None, True)
+    assert [p["kind"] for p in par["parallels"]] == ["octaves"], par["parallels"]
+    calm = HC.check({"Bass": [(0, bar, 36)], "Keys": [(0, bar, 64), (0, bar, 67)]}, 0, bar, q, bar, parse_scale("C major"))
+    assert calm["clean"], calm
+    print("  round 13 OK (seamless loops, harmony check)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0
