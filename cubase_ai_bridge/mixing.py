@@ -157,11 +157,19 @@ class ChannelStrip:
         return f"{int(n)} dB/Oct"
 
     def set_filter(self, spec: Any, low_cut: bool | None = None, low_cut_hz: float | None = None, low_cut_slope: Any = None,
-                   high_cut: bool | None = None, high_cut_hz: float | None = None, high_cut_slope: Any = None) -> dict[str, Any]:
+                   high_cut: bool | None = None, high_cut_hz: float | None = None, high_cut_slope: Any = None,
+                   pre_gain_db: float | None = None) -> dict[str, Any]:
         lay = self._layout(spec)
         if lay["filter"] is None:
             raise self.OpError("this channel has no pre-filter (MIDI and VCA channels have none)")
         obj = lay["filter"]
+        pg_change = None
+        if pre_gain_db is not None:
+            before = self._filter_state(obj)
+            pg_change = change = self._write(obj, PRE_GAIN, float(pre_gain_db))
+            if all(v is None for v in (low_cut, low_cut_hz, low_cut_slope, high_cut, high_cut_hz, high_cut_slope)):
+                return {"channel": lay["ref"].label(), "before": before, "after": self._filter_state(obj),
+                        "changes": {"pre_gain_db": change}}
         try:
             wanted = [(name, on, hz, None if slope is None else self._slope_text(slope))
                       for name, on, hz, slope in (("low_cut", low_cut, low_cut_hz, low_cut_slope),
@@ -171,7 +179,7 @@ class ChannelStrip:
         if all(on is None and hz is None and slope is None for _, on, hz, slope in wanted):
             raise self.OpError("nothing to set: give low_cut / low_cut_hz / low_cut_slope or the high_cut ones")
         before = self._filter_state(obj)
-        changes: dict[str, Any] = {}
+        changes: dict[str, Any] = {} if pg_change is None else {"pre_gain_db": pg_change}
         for name, on, hz, slope in wanted:
             t_on, t_freq, t_slope = FILTERS[name]
             if hz is not None:

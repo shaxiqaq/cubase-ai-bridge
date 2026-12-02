@@ -221,6 +221,7 @@ def _summary(p: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------ Cubase side --
 
 STEM_TYPES = ("audio", "instrument", "sampler", "group")
+LIMIT_MARGIN_DB = 0.3
 
 
 class MixCheckOps:
@@ -307,6 +308,136 @@ class MixCheckOps:
         result["saved"] = str(folder / name)
         result["took_s"] = round(time.monotonic() - t0, 1)
         return result
+
+    def export_stems(self, tracks: Any = "all", start: Any = None, end: Any = None, folder: str | None = None,
+                     analyze: bool = True, mix: bool = False) -> dict[str, Any]:
+        """Each track soloed and exported over the same range into one folder (<project>/Stems/<time> unless
+        folder): files named after the tracks; the solo states are put back."""
+        if (start is None) != (end is None):
+            raise self.Error("give both start and end (or neither: the cycle locators as they are)")
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        t0 = time.monotonic()
+        names = self._stem_tracks(ops, tracks)
+        if not names:
+            raise self.Error("no audio / instrument / group tracks to export")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_dir = Path(folder).expanduser() if folder else Path(self.pm.project_folder()) / "Stems" / stamp
+        out_dir.mkdir(parents=True, exist_ok=True)
+        before = {t["name"]: bool(t.get("solo")) for t in ops.list_channels()["tracks"] if t["name"]}
+        rows: list[dict[str, Any]] = []
+        used: set[str] = set()
+        rng = None
+        try:
+            for n, on in before.items():
+                if on:
+                    ops.set_channel(n, solo=False)
+            if mix:
+                exp = self.media.export_mixdown(name="mix", start=start, end=end, folder=str(out_dir), overwrite=True)
+                rows.append(self._stem_row("(mix)", exp, analyze))
+                rng = exp.get("range")
+            for n in names:
+                safe = re.sub(r'[<>:"/\\|?*\s]+', "_", n).strip("_") or "track"
+                while safe.casefold() in used:
+                    safe += "_"
+                used.add(safe.casefold())
+                ops.set_channel(n, solo=True)
+                try:
+                    exp = self.media.export_mixdown(name=safe, start=start, end=end, folder=str(out_dir), overwrite=True)
+                finally:
+                    ops.set_channel(n, solo=False)
+                rows.append(self._stem_row(n, exp, analyze))
+                rng = rng or exp.get("range")
+        finally:
+            for n, on in before.items():
+                if on:
+                    ops.set_channel(n, solo=True)
+        return {"ok": all(r.get("file") for r in rows), "folder": str(out_dir), "range": rng, "stems": rows,
+                "note": "each track soloed: its sends to FX channels play along (Cubase's solo), so stems are wet",
+                "took_s": round(time.monotonic() - t0, 1)}
+
+    def master(self, target_lufs: float = -14.0, ceiling_dbtp: float = -1.0, start: Any = None, end: Any = None,
+               limiter: str = "Brickwall Limiter", max_passes: int = 5, tolerance: float = 0.5) -> dict[str, Any]:
+        """Bring the mix to target_lufs with true peaks under ceiling_dbtp: a limiter on the main output (loaded
+        into a free slot if none is there; threshold = the ceiling, intersample detection on), the output's input
+        gain moved by the measured difference, export - measure - again until both hold."""
+        if not -40 <= target_lufs <= -3 or not -12 <= ceiling_dbtp <= 0:
+            raise self.Error("target_lufs is -40..-3 and ceiling_dbtp -12..0")
+        if (start is None) != (end is None):
+            raise self.Error("give both start and end (or neither: the cycle locators as they are)")
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        t0 = time.monotonic()
+        steps: list[str] = []
+        listed = ops.list_inserts("master")
+        lim = next((i for i in listed.get("inserts", []) if "limit" in (i.get("plugin") or "").casefold()), None)
+        if lim is None:
+            loaded = ops.load_plugin("master", limiter, None, "Steinberg" if limiter in ("Brickwall Limiter", "Limiter") else None)
+            if not loaded.get("ok"):
+                raise self.Error(f"could not load {limiter!r} on the main output", loaded)
+            lim_slot = loaded["slot"]
+            steps.append(f"loaded {loaded.get('plugin', limiter)} into output insert {lim_slot}")
+        else:
+            lim_slot = lim["slot"]
+            steps.append(f"using {lim.get('plugin')} in output insert {lim_slot}")
+        params = {p["name"].casefold(): p for p in ops.plugin_params("master", lim_slot, None, 200)["parameters"]}
+        limit_at = ceiling_dbtp - LIMIT_MARGIN_DB  # the limiter's own peak detection and the BS.1770 true peak differ a little
+        for name in ("threshold", "output", "ceiling"):
+            if name in params:
+                ops.set_plugin_param("master", lim_slot, params[name]["name"], None, f"{limit_at:.1f}")
+                steps.append(f"{params[name]['name']} {limit_at:.1f} dB")
+                break
+        for name, p in params.items():
+            if "intersample" in name or "true peak" in name or name == "dic":
+                ops.set_plugin_param("master", lim_slot, p["name"], 1.0, None)
+                steps.append(f"{p['name']} on")
+        strip = ops.strip
+        gain = float(re.sub(r"[^\d.\-]", "", strip.read("master")["pre_filter"]["pre_gain"]) or 0)
+        passes = []
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        exp = None
+        for k in range(max(1, int(max_passes))):
+            exp = self.media.export_mixdown(name=f"master_{stamp}", start=start, end=end, overwrite=True)
+            if not exp.get("ok"):
+                raise self.Error("the mixdown export failed", exp)
+            a = A.analyze(exp["file"])
+            lufs, tp = a["loudness"]["integrated_lufs"], a["peak"]["true_peak_dbtp"]
+            passes.append({"pass": k + 1, "input_gain_db": round(gain, 1), "lufs": lufs, "true_peak_dbtp": tp})
+            if lufs is None:
+                raise self.Error("the export is silent", passes)
+            if abs(lufs - target_lufs) <= tolerance and tp <= ceiling_dbtp + 0.05:
+                break
+            slope = 1.0  # loudness gained per dB of input gain: 1 until the limiter works, then measured
+            if len(passes) >= 2:
+                dg = passes[-1]["input_gain_db"] - passes[-2]["input_gain_db"]
+                if abs(dg) > 0.05:
+                    slope = max(0.15, min(1.0, (passes[-1]["lufs"] - passes[-2]["lufs"]) / dg))
+            gain = max(-50.0, min(24.0, gain + (target_lufs - lufs) / slope))
+            strip.set_filter("master", pre_gain_db=round(gain, 1))
+        final = passes[-1]
+        ok = abs(final["lufs"] - target_lufs) <= tolerance and final["true_peak_dbtp"] <= ceiling_dbtp + 0.05
+        gained = final["lufs"] - passes[0]["lufs"]
+        pushed = final["input_gain_db"] - passes[0]["input_gain_db"]
+        result: dict[str, Any] = {"ok": ok, "target": {"lufs": target_lufs, "ceiling_dbtp": ceiling_dbtp},
+                                  "passes": passes, "steps": steps, "file": exp["file"] if exp else None,
+                                  "limiting_db": round(pushed - gained, 1), "took_s": round(time.monotonic() - t0, 1)}
+        if pushed - gained > 6:
+            result["warning"] = (f"about {pushed - gained:.0f} dB of limiting: the mix is being squashed - consider "
+                                 "a lower target or taming the loudest elements")
+        if not ok:
+            result["note"] = "not reached within max_passes (the limiter takes back part of each gain step)"
+        return result
+
+    @staticmethod
+    def _stem_row(name: str, exp: dict[str, Any], analyze: bool) -> dict[str, Any]:
+        row: dict[str, Any] = {"track": name, "file": exp.get("file")}
+        if analyze and exp.get("file"):
+            try:
+                p = profile(exp["file"])
+                row.update(lufs=p["lufs"], true_peak_dbtp=p["true_peak_dbtp"]) if p["lufs"] is not None else row.update(silent=True)
+            except (OSError, ValueError, RuntimeError) as e:
+                row["analysis_error"] = str(e)
+        return row
 
     def _stems(self, ops: Any, wanted: Any, start: Any, end: Any, folder: Path, stamp: str,
                keep: bool) -> dict[str, Any]:

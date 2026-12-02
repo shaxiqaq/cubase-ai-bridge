@@ -31,6 +31,47 @@ if TYPE_CHECKING:
 
 ACTIONS = ("modify", "delete", "replace")
 GRID = re.compile(r"^(?:1/)?(\d+)(t?)$", re.I)
+SCALES = {
+    "major": (0, 2, 4, 5, 7, 9, 11), "ionian": (0, 2, 4, 5, 7, 9, 11), "minor": (0, 2, 3, 5, 7, 8, 10),
+    "aeolian": (0, 2, 3, 5, 7, 8, 10), "harmonic_minor": (0, 2, 3, 5, 7, 8, 11), "melodic_minor": (0, 2, 3, 5, 7, 9, 11),
+    "dorian": (0, 2, 3, 5, 7, 9, 10), "phrygian": (0, 1, 3, 5, 7, 8, 10), "lydian": (0, 2, 4, 6, 7, 9, 11),
+    "mixolydian": (0, 2, 4, 5, 7, 9, 10), "locrian": (0, 1, 3, 5, 6, 8, 10), "pentatonic": (0, 2, 4, 7, 9),
+    "major_pentatonic": (0, 2, 4, 7, 9), "minor_pentatonic": (0, 3, 5, 7, 10), "blues": (0, 3, 5, 6, 7, 10),
+}
+ARP_PATTERNS = ("up", "down", "updown", "random")
+
+
+def parse_scale(text: str) -> tuple[int, tuple[int, ...]]:
+    """'C minor', 'F# dorian', 'Bb minor pentatonic', 'A' (major) -> (root pitch class, intervals)."""
+    m = re.match(r"^\s*([A-Ga-g])([#b]?)\s*(.*)$", str(text))
+    if not m:
+        raise ComposeError(f"scale {text!r}: a root and a mode, e.g. 'C minor', 'F# dorian', 'A minor pentatonic'")
+    root = ("C", "", "D", "", "E", "F", "", "G", "", "A", "", "B").index(m.group(1).upper())
+    root = (root + (1 if m.group(2) == "#" else -1 if m.group(2) == "b" else 0)) % 12
+    mode = re.sub(r"[\s\-]+", "_", m.group(3).strip().casefold()) or "major"
+    if mode == "pentatonic_minor":
+        mode = "minor_pentatonic"
+    if mode not in SCALES:
+        raise ComposeError(f"scale mode {m.group(3)!r}: one of {', '.join(sorted(SCALES))}")
+    return root, SCALES[mode]
+
+
+def snap_to_scale(key: int, root: int, steps: tuple[int, ...]) -> int:
+    """The nearest key in the scale (a tie goes down)."""
+    pcs = {(root + s) % 12 for s in steps}
+    for d in (0, -1, 1, -2, 2):
+        if (key + d) % 12 in pcs:
+            return key + d
+    return key
+
+
+def scale_shift(key: int, degrees: int, root: int, steps: tuple[int, ...]) -> int:
+    """key moved by `degrees` scale steps (key itself snapped into the scale first)."""
+    k = snap_to_scale(key, root, steps)
+    ladder = sorted({o * 12 + root + s for o in range(-2, 13) for s in steps})
+    i = ladder.index(k) if k in ladder else min(range(len(ladder)), key=lambda j: abs(ladder[j] - k))
+    j = max(0, min(len(ladder) - 1, i + degrees))
+    return ladder[j]
 
 
 def grid_ticks(value: Any) -> int:
@@ -45,22 +86,59 @@ def grid_ticks(value: Any) -> int:
 def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = None, strength: float = 100.0,
               quantize_ends: bool = False, velocity: int | None = None, velocity_scale: float | None = None,
               velocity_add: int | None = None, humanize_timing: int = 0, humanize_velocity: int = 0, seed: int = 1,
-              length: Any = None, length_scale: float | None = None) -> list[dict[str, Any]]:
+              length: Any = None, length_scale: float | None = None, swing: float | None = None,
+              groove: dict[str, Any] | None = None, scale: str | None = None, harmonize: list[int] | None = None,
+              velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
+              strum: int = 0, strum_direction: str = "up") -> list[dict[str, Any]]:
     """The edited copies of notes ({'start', 'end', 'key', 'vel', 'channel'}, ticks), in this order: transpose,
-    quantize (toward the grid by `strength` %), length (legato / quarters / scale), velocity (set, scale %, add),
-    humanize (random offsets up to the given ticks / velocity, repeatable through `seed`)."""
+    quantize (toward the grid by `strength` %; swing 50..75 delays every second grid step like an MPC's swing),
+    length (legato / quarters / scale), velocity (set, scale %, add), humanize (random offsets up to the given ticks
+    / velocity, repeatable through `seed`)."""
     if not 0 <= strength <= 100:
         raise ComposeError("strength is 0..100 %")
+    if swing is not None and not 50 <= float(swing) <= 75:
+        raise ComposeError("swing is 50 (straight) .. 75 (hard)")
     out = [dict(n) for n in sorted(notes, key=lambda n: (n["start"], n["key"]))]
     for n in out:
         n["key"] += int(transpose)
         if not 0 <= n["key"] <= 127:
             raise ComposeError(f"transposing {note_name(n['key'] - int(transpose))} by {transpose} leaves MIDI 0..127")
-    if quantize is not None:
-        g = grid_ticks(quantize)
+    sc = parse_scale(scale) if scale else None
+    if sc:
+        for n in out:
+            n["key"] = snap_to_scale(n["key"], *sc)
+    if harmonize:
+        if not sc:
+            raise ComposeError("harmonize counts scale degrees: give scale too (e.g. scale='A minor', harmonize=[3])")
+        voices = []
+        for n in out:
+            for deg in harmonize:
+                d = int(deg)
+                if d in (0, 1, -1):
+                    continue
+                k = scale_shift(n["key"], d - 1 if d > 0 else d + 1, *sc)
+                if 0 <= k <= 127:
+                    voices.append({**n, "key": k, "vel": max(1, round(n["vel"] * 0.85))})
+        out = sorted(out + voices, key=lambda n: (n["start"], n["key"]))
+    if groove is not None:
+        # toward the grid step plus the groove's offset there, the velocity scaled by the groove's accent there
+        g = groove["grid"]
         for n in out:
             dur = n["end"] - n["start"]
-            target = round(n["start"] / g) * g
+            bs = groove["bar_start"](n["start"])
+            i = round((n["start"] - bs) / g)
+            target = bs + i * g + groove["offsets"].get(i, 0.0)
+            n["start"] = max(0, round(n["start"] + (target - n["start"]) * strength / 100))
+            n["end"] = n["start"] + dur
+            if groove.get("velocity") and i in groove["velocity"]:
+                n["vel"] = round(n["vel"] * groove["velocity"][i])
+    elif quantize is not None:
+        g = grid_ticks(quantize)
+        shift = (float(swing if swing is not None else 50) / 100 - 0.5) * 2 * g  # where an odd grid step sits
+        for n in out:
+            dur = n["end"] - n["start"]
+            k = round(n["start"] / g)
+            target = min((i * g + (shift if i % 2 else 0) for i in (k - 1, k, k + 1)), key=lambda c: abs(c - n["start"]))
             n["start"] = round(n["start"] + (target - n["start"]) * strength / 100)
             n["end"] = n["start"] + dur
             if quantize_ends:
@@ -91,6 +169,50 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
             n["vel"] = round(n["vel"] * velocity_scale / 100)
         if velocity_add is not None:
             n["vel"] += int(velocity_add)
+    if velocity_ramp:
+        if velocity_ramp.get("from") is None or velocity_ramp.get("to") is None:
+            raise ComposeError("velocity_ramp is {from, to}: velocities across the edited notes (a crescendo 50 -> 110)")
+        t0, t1 = min(n["start"] for n in out), max(n["start"] for n in out)
+        for n in out:
+            frac = (n["start"] - t0) / (t1 - t0) if t1 > t0 else 1.0
+            n["vel"] = round(float(velocity_ramp["from"]) + (float(velocity_ramp["to"]) - float(velocity_ramp["from"])) * frac)
+    if arpeggiate:
+        pattern = str(arpeggiate.get("pattern", "up"))
+        if pattern not in ARP_PATTERNS:
+            raise ComposeError(f"arpeggiate pattern is one of {', '.join(ARP_PATTERNS)}")
+        step = grid_ticks(arpeggiate.get("rate", "1/16"))
+        octaves = max(1, min(4, int(arpeggiate.get("octaves", 1))))
+        rng_a = random.Random(seed)
+        groups: dict[int, list[dict[str, Any]]] = {}
+        for n in out:
+            groups.setdefault(n["start"], []).append(n)
+        arp: list[dict[str, Any]] = []
+        for start, chord in sorted(groups.items()):
+            if len(chord) < 2:
+                arp += chord
+                continue
+            keys = sorted({c["key"] for c in chord})
+            ladder = [k + 12 * o for o in range(octaves) for k in keys if k + 12 * o <= 127]
+            seq = {"up": ladder, "down": ladder[::-1], "updown": ladder + ladder[-2:0:-1], "random": ladder}[pattern]
+            end = max(c["end"] for c in chord)
+            proto = chord[0]
+            t, i = start, 0
+            while t < end:
+                k = rng_a.choice(seq) if pattern == "random" else seq[i % len(seq)]
+                arp.append({**proto, "start": t, "end": min(end, t + step), "key": k})
+                t, i = t + step, i + 1
+        out = arp
+    if strum:
+        groups2: dict[int, list[dict[str, Any]]] = {}
+        for n in out:
+            groups2.setdefault(n["start"], []).append(n)
+        for k, (start, chord) in enumerate(sorted(groups2.items())):
+            if len(chord) < 2:
+                continue
+            down = strum_direction == "down" or (strum_direction == "alternate" and k % 2)
+            for j, n in enumerate(sorted(chord, key=lambda c: c["key"], reverse=down)):
+                n["start"] = start + j * int(strum)
+                n["end"] = max(n["start"] + 1, n["end"])
     if humanize_timing or humanize_velocity:
         rng = random.Random(seed)
         for n in out:
@@ -105,6 +227,24 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
         n["vel"] = max(1, min(127, int(n["vel"])))
         n["end"] = max(n["start"] + 1, int(n["end"]))
     return out
+
+
+def groove_template(notes: list[dict[str, Any]], grid: int, bar_start: Any, with_velocity: bool = True) -> dict[str, Any]:
+    """Timing offsets (ticks from the grid) and accents (velocity / the mean) per grid step of the bar, averaged
+    over the notes - the 'feel' of a part, to lay onto another."""
+    offs: dict[int, list[float]] = {}
+    vels: dict[int, list[float]] = {}
+    for n in notes:
+        bs = bar_start(n["start"])
+        i = round((n["start"] - bs) / grid)
+        offs.setdefault(i, []).append(n["start"] - (bs + i * grid))
+        vels.setdefault(i, []).append(n["vel"])
+    if not offs:
+        raise ComposeError("the groove source has no notes in that range")
+    mean = sum(v for vs in vels.values() for v in vs) / sum(len(vs) for vs in vels.values())
+    return {"grid": grid, "bar_start": bar_start,
+            "offsets": {i: sum(v) / len(v) for i, v in offs.items()},
+            "velocity": {i: (sum(v) / len(v)) / mean for i, v in vels.items()} if with_velocity and mean else {}}
 
 
 def _key(n: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -142,8 +282,10 @@ class MidiEditOps:
 
     def plan(self, content: dict[str, Any], from_bar: int, to_bar: int | None, action: str,
              pitch_low: Any = None, pitch_high: Any = None, mods: dict[str, Any] | None = None,
-             new: dict[str, Any] | None = None) -> dict[str, Any]:
-        """What the edit changes: affected parts, their new contents, and the notes the track must hold afterwards."""
+             new: dict[str, Any] | None = None, ctrl: Any = None) -> dict[str, Any]:
+        """What the edit changes: affected parts, their new contents, and the notes the track must hold afterwards.
+        ctrl(r0, r1) -> (events, lane keys): controller events that replace those lanes' events in the range (every
+        part overlapping the range is rewritten then); mods=None leaves the notes as they are."""
         tempo: TempoMap = content["tempo"]
         notes, parts, events = content["notes"], content["parts"], content["events"]
         r0 = tempo.bar_start(from_bar)
@@ -163,6 +305,8 @@ class MidiEditOps:
             return next((p for p in parts if p[0] <= t < p[1]), None)
 
         chosen = [n for n in notes if r0 <= n["start"] < r1 and lo <= n["key"] <= hi and holder(n["start"]) is not None]
+        if action == "modify" and mods is None:
+            chosen = []  # controllers only
         affected = {holder(n["start"]) for n in chosen}
         if action == "replace":
             affected |= {p for p in parts if p[0] < r1 and p[1] > r0}
@@ -178,7 +322,7 @@ class MidiEditOps:
         groups: list[dict[str, Any]] = []
         if action == "modify":
             # Each edited note stays in its own part, inside its bounds: a rewritten part never reaches into another.
-            edited = transform([{**n, "_i": i} for i, n in enumerate(chosen)], **(mods or {}))
+            edited = transform([{**n, "_i": i} for i, n in enumerate(chosen)], **(mods or {})) if chosen else []
             for n in edited:
                 p = holder(chosen[n.pop("_i")]["start"])
                 n["start"] = min(max(n["start"], p[0]), p[1] - 1)
@@ -198,29 +342,62 @@ class MidiEditOps:
             span = (min([p[0] for p in affected_list] + [r0]), max([p[1] for p in affected_list] + [r1]))
             groups = [{"part": span, "notes": [n for p in affected_list for n in kept(p)] + added,
                        "events": [e for p in affected_list for e in evts(p)]}]
+        new_events: list[tuple[int, Any]] = []
+        dropped = 0
+        if ctrl is not None:
+            from cubase_ai_bridge.controllers import lane_key
+
+            new_events, keys = ctrl(r0, r1)
+            extra = [p for p in parts if p[0] < r1 and p[1] > r0 and p not in affected]
+            groups += [{"part": p, "notes": [n for n in notes if p[0] <= n["start"] < p[1]], "events": evts(p)} for p in extra]
+            affected |= set(extra)
+            affected_list = sorted(affected)
+            for g in groups:
+                a, b = g["part"]
+                g["events"] = [(t, m) for t, m in g["events"] if not (r0 <= t < r1 and lane_key(m) in keys)] + \
+                              [(t, m) for t, m in new_events if a <= t < b]
+            placed = [(t, m) for t, m in new_events if any(g["part"][0] <= t < g["part"][1] for g in groups)]
+            dropped = len(new_events) - len(placed)
+            new_events = placed
         untouched = [n for n in notes if holder(n["start"]) not in affected]
         expected = untouched + [n for g in groups for n in g["notes"]]
         return {"range": (r0, r1), "chosen": chosen, "added": added, "affected": affected_list,
-                "groups": [g for g in groups if g["notes"] or g["events"]], "expected": expected}
+                "groups": [g for g in groups if g["notes"] or g["events"]], "expected": expected,
+                "new_events": new_events, "events_outside_parts": dropped}
 
     def edit(self, track: str, from_bar: int, to_bar: int | None = None, action: str = "modify",
              pitch_low: Any = None, pitch_high: Any = None, transpose: int = 0, quantize: Any = None,
              strength: float = 100.0, quantize_ends: bool = False, velocity: int | None = None,
              velocity_scale: float | None = None, velocity_add: int | None = None, humanize_timing: int = 0,
              humanize_velocity: int = 0, seed: int = 1, length: Any = None, length_scale: float | None = None,
-             new: dict[str, Any] | None = None, verify: bool = True, dry_run: bool = False) -> dict[str, Any]:
+             new: dict[str, Any] | None = None, verify: bool = True, dry_run: bool = False,
+             controllers: list[dict[str, Any]] | None = None, sustain: Any = None, swing: float | None = None,
+             groove_from: str | None = None, groove_bars: list[int] | None = None,
+             groove_velocity: bool = True, scale: str | None = None, harmonize: list[int] | None = None,
+             velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
+             strum: int = 0, strum_direction: str = "up") -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
         if from_bar < 1 or (to_bar is not None and to_bar < from_bar):
             raise self.Error("bars: from_bar >= 1 and to_bar >= from_bar")
-        mods = dict(transpose=transpose, quantize=quantize, strength=strength, quantize_ends=quantize_ends,
-                    velocity=velocity, velocity_scale=velocity_scale, velocity_add=velocity_add,
-                    humanize_timing=humanize_timing, humanize_velocity=humanize_velocity, seed=seed, length=length,
-                    length_scale=length_scale)
-        if action == "modify" and not (transpose or quantize is not None or velocity is not None or velocity_scale is not None
-                                       or velocity_add is not None or humanize_timing or humanize_velocity
-                                       or length is not None or length_scale is not None):
-            raise self.Error("modify needs at least one change: transpose, quantize, velocity*, humanize_*, length*")
+        mods: dict[str, Any] | None = dict(
+            transpose=transpose, quantize=quantize, strength=strength, quantize_ends=quantize_ends, velocity=velocity,
+            velocity_scale=velocity_scale, velocity_add=velocity_add, humanize_timing=humanize_timing,
+            humanize_velocity=humanize_velocity, seed=seed, length=length, length_scale=length_scale, swing=swing,
+            scale=scale, harmonize=harmonize, velocity_ramp=velocity_ramp, arpeggiate=arpeggiate, strum=strum,
+            strum_direction=strum_direction)
+        note_change = bool(transpose or quantize is not None or velocity is not None or velocity_scale is not None
+                           or velocity_add is not None or humanize_timing or humanize_velocity or length is not None
+                           or length_scale is not None or scale or harmonize or velocity_ramp or arpeggiate or strum)
+        if action == "modify" and not note_change:
+            if not (controllers or sustain):
+                raise self.Error("modify needs at least one change: transpose, quantize, velocity*, humanize_*, length*, "
+                                 "controllers or sustain")
+            mods = None
+        if swing is not None and quantize is None:
+            raise self.Error("swing goes with quantize (the grid it swings, e.g. quantize='1/16', swing=60)")
+        if groove_from and quantize is None:
+            raise self.Error("groove_from goes with quantize (the grid the groove is measured on, e.g. '1/16')")
         if action == "replace" and not new:
             raise self.Error("replace needs new={chords / bass / drums / notes ...} like cubase_write_midi")
         self.pm.guard_single_project()
@@ -230,8 +407,37 @@ class MidiEditOps:
         content = self.arr.track_content(ops, track)
         tempo = content["tempo"]
         target = content["channel"]
+        groove_info = None
+        if groove_from and mods is not None:
+            src = self.arr.track_content(ops, groove_from, with_parts=False)
+            lo_t = tempo.bar_start(groove_bars[0]) if groove_bars else 0
+            hi_t = tempo.bar_start(groove_bars[1] + 1) if groove_bars and len(groove_bars) > 1 else float("inf")
+            notes_src = [n for n in src["notes"] if lo_t <= n["start"] < hi_t]
+
+            def bar_start(t: float) -> int:
+                return tempo.bar_start(int(tempo.position(t).split(".")[0]))
+
+            try:
+                mods["groove"] = groove_template(notes_src, grid_ticks(quantize), bar_start, groove_velocity)
+            except ComposeError as e:
+                raise self.Error(str(e)) from None
+            groove_info = {"from": src["channel"]["name"], "notes": len(notes_src), "steps": {
+                str(i + 1): {"offset_ticks": round(o, 1), **({"accent": round(mods["groove"]["velocity"][i], 2)}
+                                                            if i in mods["groove"]["velocity"] else {})}
+                for i, o in sorted(mods["groove"]["offsets"].items())}}
+        ctrl = None
+        lanes: list[dict[str, Any]] = []
+        if controllers or sustain:
+            from cubase_ai_bridge.controllers import build_events, lane_key
+
+            def ctrl(r0: int, r1: int) -> tuple[list[tuple[int, Any]], set[tuple[str, int]]]:
+                chord_starts = sorted({n["start"] for n in content["notes"] if r0 <= n["start"] < r1})
+                ev, info = build_events(controllers, sustain, tempo, r0, r1, chord_starts)
+                lanes.extend(info)
+                return ev, {lane_key(m) for _, m in ev}
+
         try:
-            plan = self.plan(content, from_bar, to_bar, action, pitch_low, pitch_high, mods, new)
+            plan = self.plan(content, from_bar, to_bar, action, pitch_low, pitch_high, mods, new, ctrl)
         except ComposeError as e:
             raise self.Error(str(e)) from None
         result: dict[str, Any] = {
@@ -241,10 +447,18 @@ class MidiEditOps:
             "before": self._rows(plan["chosen"], tempo)[:100],
             "after": self._rows(plan["added"], tempo)[:100],
             "parts_rewritten": [[tempo.position(a), tempo.position(b)] for a, b in plan["affected"]],
-            "controller_events_kept": sum(len(g["events"]) for g in plan["groups"]),
+            "controller_events_kept": sum(len(g["events"]) for g in plan["groups"]) - len(plan["new_events"]),
             "note_columns": ["position", "key", "name", "length_quarters", "velocity"],
         }
-        if not plan["chosen"] and not plan["added"]:
+        if groove_info:
+            result["groove"] = groove_info
+        if lanes:
+            result["controllers"] = lanes
+            result["controller_events_written"] = len(plan["new_events"])
+            if plan["events_outside_parts"]:
+                result["controllers_note"] = (f"{plan['events_outside_parts']} controller events fall between parts and "
+                                              "were left out (controllers live in parts)")
+        if not plan["chosen"] and not plan["added"] and not plan["new_events"]:
             result.update(ok=True, changed=0, note="no notes in that range (and pitch range): nothing to do")
             return result
         if dry_run:
@@ -294,6 +508,12 @@ class MidiEditOps:
                 }
             else:
                 result["read_back"] = {"notes_on_track": len(got)}
+            if plan["new_events"]:
+                from cubase_ai_bridge.controllers import missing_events
+
+                lost = missing_events(plan["new_events"], after["events"])
+                result["read_back"]["controller_events_missing"] = len(lost)
+                result["verified"] = result["verified"] and not lost
         result["took_s"] = round(time.monotonic() - t0, 1)
         result["ok"] = result.get("verified", True) is not False
         return result

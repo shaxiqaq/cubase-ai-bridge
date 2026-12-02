@@ -390,6 +390,8 @@ class ProjectOps:
         added = []
         for n in range(max(1, int(count))):
             before = [t["name"] for t in ops.list_channels(include_empty=False)["tracks"]]
+            known_ids = ({r["id"] for r in ops.direct.tree(int(ops.direct.call("getBaseObjectID")), depth=1)[1:]}
+                         if ops.direct is not None else set())
             sel_before = st.title("sel", 0)
             s0 = st.seq
             ops.run_command(command)
@@ -406,7 +408,20 @@ class ProjectOps:
             entry = {"type": kind, "name": new_name}
             if name:
                 wanted = name if count == 1 else f"{name} {n + 1}"
-                entry["name"] = self.rename_selected(wanted, ops)["name"]
+                try:
+                    renamed = self.rename_selected(wanted, ops)
+                except ProjectError:
+                    renamed = {"ok": False, "name": new_name}
+                entry["name"] = renamed["name"]
+                if not renamed["ok"] and ops.direct is not None:
+                    # The name editor did not take (Cubase busy): write the new channel's name parameter instead.
+                    from cubase_ai_bridge.mixing import ChannelStrip
+
+                    root = int(ops.direct.call("getBaseObjectID"))
+                    fresh = [r for r in ops.direct.tree(root, depth=1)[1:] if r["id"] not in known_ids]
+                    if len(fresh) == 1 and ChannelStrip(ops.direct).rename_obj(fresh[0]["id"], wanted):
+                        ops.c.wait_for(lambda: st.title("sel", 0) == wanted, 2.0)
+                        entry["name"] = wanted
             after = ops.list_channels()["tracks"]
             entry["position"] = next((t["position"] for t in after if t["name"] == entry["name"] and t["name"] not in before), None)
             if kind == "fx":

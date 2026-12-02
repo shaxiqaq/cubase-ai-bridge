@@ -3040,11 +3040,207 @@ def test_round2() -> None:
           "states, presets, split audio events)")
 
 
+def test_round3() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import arrangement as AR
+    from cubase_ai_bridge import audioedit as AE
+    from cubase_ai_bridge import controllers as CT
+    from cubase_ai_bridge.compose import ComposeError
+    from cubase_ai_bridge.midiedit import transform
+
+    # controller lanes and pedalling (bar positions, 480 ticks per quarter)
+    tm = AR.TempoMap([(0, 90)])
+    ev, info = CT.build_events([{"cc": "mod", "ramp": {"from": 0, "to": 127}, "from_bar": 1, "to_bar": 2},
+                                {"pitchbend": True, "points": [[1, 0], [1.5, 2], [2, 0]]}],
+                               "chords", tm, 0, 7680, [0, 1920, 3840, 5760])
+    pedal = [(t, m.value) for t, m in ev if m.type == "control_change" and m.control == 64]
+    assert pedal == [(1, 127), (1920, 0), (1940, 127), (3840, 0), (3860, 127), (5760, 0), (5780, 127), (7679, 0)], pedal
+    mod = [(t, m.value) for t, m in ev if m.type == "control_change" and m.control == 1]
+    assert mod[0] == (0, 0) and mod[-1] == (3839, 127) and all(b[1] >= a[1] for a, b in zip(mod, mod[1:])), mod[-3:]
+    bend = [m.pitch for _, m in ev if m.type == "pitchwheel"]
+    assert max(bend) == 8191 and bend[0] == 0 and bend[-1] == 0, (max(bend), bend[0], bend[-1])
+    assert [i["lane"] for i in info][0] == "CC1" and info[-1]["pedal_changes"] == 3
+    bars = [(t, m.value) for t, m in CT.sustain_events("bar", AR.TempoMap([(0, 120)], [(0, 4, 4), (3840, 3, 4)]), 0, 6720)]
+    assert [t for t, v in bars if v == 0] == [1920, 3840, 5280, 6719], bars
+    assert CT.lane_key(ev[0][1])[0] in ("cc", "pitchbend")
+    assert CT.missing_events(ev, ev) == [] and len(CT.missing_events(ev, ev[1:])) == 1
+    for bad in ([{"cc": "nope", "ramp": {"from": 0, "to": 1}}], [{"ramp": {"from": 0, "to": 1}}], [{"cc": 1}]):
+        try:
+            CT.build_events(bad, None, tm, 0, 1920)
+            raise AssertionError(bad)
+        except ComposeError:
+            pass
+    try:
+        CT.build_events(None, "chords", tm, 0, 1920, [])
+        raise AssertionError("chord pedalling without chords")
+    except ComposeError:
+        pass
+
+    # swing quantize: every second grid step moves late
+    n = [{"start": s, "end": s + 100, "key": 60, "vel": 90, "channel": 0} for s in (0, 115, 250, 365, 480)]
+    assert [x["start"] for x in transform(n, quantize="1/16")] == [0, 120, 240, 360, 480]
+    assert [x["start"] for x in transform(n, quantize="1/16", swing=66)] == [0, 158, 240, 398, 480]
+
+    # fitting, tape stop / start
+    sr = 48000
+    x = np.ones((sr, 2)) * 0.5
+    timing = {"bars_s": lambda b: 2.0 * b, "length_s": lambda v: 0.5, "bpm": 120.0}
+    y, done = AE.process(x, sr, [{"fit_bars": {"bars": 1, "mode": "speed"}}], None, timing)
+    assert len(y) == 2 * sr and "tape speed x0.500" in done[0], done
+    y, done = AE.process(x, sr, [{"fit_bpm": 90}], None, timing)
+    assert len(y) == round(sr * 0.75) and "90 -> 120 BPM" in done[0], done
+    y = AE.tape(np.arange(1000, dtype=float)[:, None].repeat(2, 1), 400, stop=True)
+    assert len(y) == 1000 and y[599, 0] == 599 and abs(y[-1, 0] - 799) < 1.5, y[-1]  # half the tail is played
+    y = AE.tape(np.arange(1000, dtype=float)[:, None].repeat(2, 1), 400, stop=False)
+    assert len(y) == 1000 and y[0, 0] == 0 and abs(y[399, 0] - 199) < 1.5, y[399]
+    try:
+        AE.process(x, sr, [{"fit_bars": 1}])
+        raise AssertionError("fit_bars without tempo")
+    except AE.AudioEditError:
+        pass
+    # harmony of written notes: key, chords per window, Roman numerals, drum tracks left out
+    from cubase_ai_bridge import harmony as HA
+    from cubase_ai_bridge.compose import build
+
+    def track(name: str, chords: str, bass: str | None = None, **kw: Any) -> dict[str, Any]:
+        p = build(chords=chords, bass=bass, play_chords=bass is None, **kw)
+        return {"name": name, "notes": [{"start": round(s * 480), "end": round((s + ln) * 480), "key": k, "vel": v,
+                                         "channel": 0} for s, ln, k, v in p["notes"]]}
+
+    r = HA.analyze([track("Keys", "C Am F G"), track("Bass", "C Am F G", bass="roots"),
+                    {"name": "Drums", "notes": [{"start": 0, "end": 100, "key": 36, "vel": 100, "channel": 0}]}],
+                   tm, 0, 7680)
+    assert r["key"]["key"] == "C major" and r["excluded"] == ["Drums"], r["key"]
+    assert [(c["chord"], c["roman"]) for c in r["chords"]] == [("C", "I"), ("Am", "vi"), ("F", "IV"), ("G", "V")], r["chords"]
+    r = HA.analyze([track("Keys", "Am7 Fmaj7 Cmaj7 G", style="arp")], tm, 0, 7680)
+    # without a bass track the lowest arpeggio note is the bass: inversions come out as slash chords
+    assert [c["chord"] for c in r["chords"]] == ["Am7", "Fmaj7/A", "Cmaj7/B", "G/B"], r["chords"]
+    r = HA.analyze([track("Keys", "Dm7:2 G7:2 Cmaj7")], tm, 0, 3840, per="half")
+    assert [c.get("roman") for c in r["chords"]] == ["ii7", "V7", "Imaj7"], r["chords"]
+    assert HA.key_of([0.0] * 12) is None and HA.roman("F#m", {"tonic": 0, "mode": "major"}) is None
+
+    # audio -> MIDI on synthetic tones (5 harmonics): a legato melody and two chords
+    from cubase_ai_bridge import audiomidi as AM
+
+    def tone(m: int, dur: float, amp: float = 0.3) -> Any:
+        f = 440 * 2 ** ((m - 69) / 12)
+        tt = np.arange(int(sr * dur)) / sr
+        return sum(amp / h * np.sin(2 * np.pi * f * h * tt) for h in range(1, 6)) * np.minimum(1, tt / 0.01)
+
+    mel = np.concatenate([tone(m, 0.45) for m in (57, 60, 64, 62, 60)])
+    found = AM.melody(np.stack([mel, mel], 1), sr)
+    assert [n["key"] for n in found] == [57, 60, 64, 62, 60], found
+    assert all(abs(n["start_s"] - 0.45 * k) < 0.03 for k, n in enumerate(found)), [round(n["start_s"], 3) for n in found]
+    chords_audio = np.concatenate([sum(tone(m, 2.0, 0.15) for m in (45, 57, 60, 64, 67)),
+                                   sum(tone(m, 2.0, 0.15) for m in (38, 62, 65, 69, 72))])
+    rows = AM.chords_per_window(np.stack([chords_audio] * 2, 1), sr, [0, 2 * sr, 4 * sr])
+    assert [r["chord"] for r in rows] == ["Am7", "Dm7"], rows
+    assert HA.key_of(AM.weights_of_chords(rows, [1, 1]))["key"] in ("A minor", "C major", "D minor", "F major")
+    # side-chain-style ducking: a dip at every hit, a dip that is not back up continues from where it is
+    from cubase_ai_bridge.audiomidi import onsets
+    from cubase_ai_bridge.automation import duck_points
+
+    t120 = AR.TempoMap([(0, 120)])
+    pts = duck_points([0, 480, 960, 1440], {"from": 0, "to": -12, "release": "1/8"}, t120, 0, 1920)
+    ticks = [(t120.parse_position(p), v) for p, v in pts]
+    assert (0, -12.0) in ticks and (240, 0.0) in ticks and (480, -12.0) in ticks and ticks[-1][0] == 1919, ticks
+    assert (475, 0.0) in ticks, ticks  # 5 ms (4.8 ticks at 120 BPM) before the second hit, back up
+    mid = [(t120.parse_position(p), v) for p, v in duck_points([0, 240, 480, 960, 1440], {"from": 0, "to": -12, "release": "1/2"},
+                                                               t120, 0, 1920)]
+    assert (235, -9.062) in mid and (955, -6.062) in mid, mid  # the next hit comes mid-recovery
+    # onsets in audio: four kicks (decaying 60 Hz bursts) among hats (noise bursts)
+    rng = np.random.default_rng(1)
+    sig = np.zeros(sr * 2)
+    for k in range(4):
+        i0 = int(k * 0.5 * sr)
+        tt = np.arange(int(0.2 * sr)) / sr
+        sig[i0:i0 + len(tt)] += np.sin(2 * np.pi * 60 * tt) * np.exp(-tt * 20)
+        j0 = i0 + int(0.25 * sr)
+        sig[j0:j0 + 2400] += 0.3 * rng.standard_normal(2400) * np.exp(-np.arange(2400) / 300)
+    kicks = onsets(sig, sr, "low")
+    assert len(kicks) == 4 and all(abs(t - e) < 0.012 for t, e in zip(kicks, (0.0, 0.5, 1.0, 1.5))), kicks
+    assert len(onsets(sig, sr, "high")) >= 4
+
+    # drum loops from one-shots: picking by whole words, hits mixed at their sample positions
+    from cubase_ai_bridge import drumloop as DL
+
+    rows = [{"file": r"C:\S\Drums\Clap\Clap RepThat 1.wav", "duration_s": 0.3},
+            {"file": r"C:\S\Drums\HiHat\OpenHH Argon 1.wav", "duration_s": 0.8},
+            {"file": r"C:\S\Drums\HiHat\ClosedHH Argon 3.wav", "duration_s": 0.2},
+            {"file": r"C:\S\Snare\RevSnare Neubauten.wav", "duration_s": 0.9},
+            {"file": r"C:\S\Snare\Snare Davis 3.wav", "duration_s": 0.4}]
+    assert DL.pick_sample(rows, [set(DL.ALIASES["hat"])], "hat").endswith("ClosedHH Argon 3.wav")
+    assert DL.pick_sample(rows, [set(DL.ALIASES["open_hat"])], "open_hat").endswith("OpenHH Argon 1.wav")
+    assert DL.pick_sample(rows, [set(DL.ALIASES["snare"])], "snare").endswith("Snare Davis 3.wav")
+    click = np.zeros((100, 1))
+    click[0] = 1.0
+    y = DL.render({"k": (click, 48000)}, [("k", 0.0, 1.0), ("k", 0.5, 0.5)], 48000, 1.0)
+    assert y.shape[1] == 2 and y[0, 0] == 1.0 and y[24000, 1] == 0.5 and abs(np.sum(np.abs(y[:, 0])) - 1.5) < 1e-9
+    try:
+        DL.parse_pattern({"kick": "x..z"})
+        raise AssertionError("bad pattern accepted")
+    except DL.DrumLoopError:
+        pass
+    # groove: the source's offsets and accents per 16th step laid onto straight notes
+    from cubase_ai_bridge.midiedit import groove_template
+
+    src = [{"start": i * 120 + (29 if i % 2 else 0), "end": i * 120 + 60, "key": 42, "vel": (120, 100, 70, 100)[i % 4],
+            "channel": 0} for i in range(16)]
+    gt = groove_template(src, 120, lambda t: (t // 1920) * 1920)
+    assert gt["offsets"][1] == 29 and gt["offsets"][2] == 0 and abs(gt["velocity"][0] - 120 / 97.5) < 1e-9, gt["offsets"]
+    straight = [{"start": i * 120, "end": i * 120 + 100, "key": 42, "vel": 100, "channel": 0} for i in range(32)]
+    out = transform(straight, groove=gt)
+    assert [n["start"] for n in out][:4] == [0, 149, 240, 389] and [n["vel"] for n in out][:4] == [123, 103, 72, 103], out[:4]
+    half = transform(straight, groove=gt, strength=50)
+    assert half[1]["start"] == 134 and half[17]["start"] == 1920 + 134, (half[1], half[17])  # every bar alike
+
+    # scale snapping, harmony, velocity ramps, arpeggios, strums
+    from cubase_ai_bridge.midiedit import parse_scale
+
+    mel = [{"start": i * 480, "end": i * 480 + 400, "key": k, "vel": 100, "channel": 0} for i, k in enumerate([57, 61, 64, 66, 69])]
+    assert [n["key"] for n in transform(mel, scale="A minor")] == [57, 60, 64, 65, 69]
+    harm = transform(mel, scale="A minor", harmonize=[3])
+    assert [(n["start"], n["key"]) for n in harm][:6] == [(0, 57), (0, 60), (480, 60), (480, 64), (960, 64), (960, 67)], harm[:6]
+    chord = [{"start": 0, "end": 1920, "key": k, "vel": 90, "channel": 0} for k in (57, 60, 64)]
+    arp = transform(chord, arpeggiate={"rate": "1/8", "pattern": "updown"})
+    assert [(n["start"], n["key"]) for n in arp] == [(0, 57), (240, 60), (480, 64), (720, 60), (960, 57), (1200, 60),
+                                                    (1440, 64), (1680, 60)], arp
+    assert [(n["start"], n["key"]) for n in sorted(transform(chord, strum=20, strum_direction="down"), key=lambda n: n["start"])] == \
+        [(0, 64), (20, 60), (40, 57)]
+    assert [n["vel"] for n in transform(mel, velocity_ramp={"from": 40, "to": 120})] == [40, 60, 80, 100, 120]
+    assert parse_scale("Bb minor pentatonic") == (10, (0, 3, 5, 7, 10)) and parse_scale("F#")[0] == 6
+    try:
+        transform(mel, harmonize=[3])
+        raise AssertionError("harmony without a scale")
+    except ComposeError:
+        pass
+
+    # project check findings
+    from cubase_ai_bridge.health import findings_for
+
+    f = findings_for({"name": "Vox", "type": "audio", "volume_db": 7.5, "solo": True, "monitor": True},
+                     {"output": "无总线", "sends": [{"send": 1, "destination": "无总线", "on": True, "level": "0.00 dB"},
+                                                    {"send": 2, "destination": "Verb", "on": True, "level": "-∞"}],
+                      "pre_filter": {"pre_gain": "0.0dB"}},
+                     {"inserts": [{"slot": 2, "plugin": "EQ", "on": False}, {"slot": 3, "plugin": "Comp", "on": True, "bypass": True}]})
+    issues = " | ".join(x["issue"] for x in f)
+    for want in ("solo is on", "monitoring", "+7.5 dB", "no bus: this channel is silent", "send 1 is on but goes nowhere",
+                 "send 2 to Verb is on at -inf", "insert 2 (EQ) is switched off", "insert 3 (Comp) is bypassed"):
+        assert want in issues, (want, issues)
+    assert findings_for({"name": "Keys", "type": "instrument", "volume_db": 0.0}, {"output": "Stereo Out", "sends": []},
+                        {"inserts": [], "instrument": None})[0]["issue"].startswith("instrument track without")
+    assert findings_for({"name": "Pad", "type": "audio", "volume_db": 0.0}, {"output": "Stereo Out", "sends": []},
+                        {"inserts": []}) == []
+    print("  round 3 OK (controller lanes + pedalling, swing quantize, fit to bars / tempo, tape stop / start, harmony, "
+          "audio -> MIDI, ducking, drum loops, project check)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0
