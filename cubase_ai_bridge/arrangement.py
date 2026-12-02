@@ -777,6 +777,9 @@ class ArrangementOps:
                     break
         finally:
             ops.set_transport(position=tr0["position"], cycle_left=tr0["cycle_left"], cycle_right=tr0["cycle_right"])
+        # With no position marker n, 'To Marker n' goes to cycle marker n's start: that stop is the cycle marker
+        cycle_starts = {c["id"]: c["start"] for c in cycles}
+        markers = [m for m in markers if cycle_starts.get(m["id"]) != m["position"]]
         out: dict[str, Any] = {"markers": markers, "cycle_markers": cycles,
                                "markers_note": "marker names are not readable (tick 'Export Markers' in the MIDI export options to get them)"}
         remaining.discard(content_end)

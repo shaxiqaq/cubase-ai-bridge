@@ -622,13 +622,16 @@ BRIDGE_TOOLS: list[Tool] = [
             "rank, brightness, low end, onsets per bar; the key; the form as a line ('A A' B A' B A'). Names like "
             "verse / chorus are left to you (the loudest recurring letter is usually the chorus). project=true maps "
             "this project's own mix instead (bars start..end exported once, on the project's grid: sections in "
-            "project bars) - to set the song beside a reference. Read-only, zone=green."
+            "project bars) - to set the song beside a reference. chords=true adds the chord of every bar and each "
+            "section's progression ('Am F C G'). Read-only, zone=green."
         ),
         inputSchema=_schema({"path": {"type": "string"},
                              "bpm": {"type": "number", "minimum": 40, "maximum": 260,
                                      "description": "The tempo when it is known (or the detection gave half / double)."},
                              "project": {"type": "boolean", "default": False,
                                          "description": "Map this project's own mix (exported once) in project bars."},
+                             "chords": {"type": "boolean", "default": False,
+                                        "description": "Also the chord of every bar and each section's progression."},
                              "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1}}),
     ),
     Tool(
@@ -680,7 +683,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "shifts off-beat 16ths (swing_unit=8: 8ths). controllers=[...] adds CC / pitch bend / aftertouch curves "
             "and sustain='chords' | 'bar' | 'half' | '1/2' | 'hold' pedals (CC64) into the part. midi_file=<.mid> "
             "writes a file's notes and controllers (midi_track: one of its tracks; midi_bars: some of its bars, looped "
-            "exactly by repeat). The notes are added "
+            "exactly by repeat); bass_follow=<drum track> writes a bass on its kicks (the chords' roots; the chords "
+            "are not played then). The notes are added "
             "as a new part (existing ones stay). new_track='instrument' / "
             "'midi' creates the track (+ instrument to load). Reads the track back and checks every note and "
             "controller event (verify). "
@@ -715,6 +719,8 @@ BRIDGE_TOOLS: list[Tool] = [
                           "are written at bar - musical positions, the file's tempo does not matter."},
             "midi_track": {"type": ["string", "integer"], "description": "Which track of midi_file (name or 1-based number among "
                            "the tracks with notes); default all of them."},
+            "bass_follow": {"type": "string", "description": "A drum track (MIDI kick notes, or an audio loop's low "
+                            "hits): the bass plays the chords' roots on its kicks, each note to the next."},
             "midi_bars": {"type": ["integer", "array"], "items": {"type": "integer"},
                           "description": "[first, last] bars of midi_file (its own signature); repeat then loops exactly that range."},
         }, ["track"]),
@@ -1134,7 +1140,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "(set) / velocity_scale "
             "/ velocity_ramp {from, to}, scale (snap to it) / harmonize (scale degrees added), arpeggiate {rate, "
             "pattern, octaves}, double (semitone copies, e.g. [12] adds the octave above), thin {keep: 'beats' | "
-            "'offbeats' | 'every' + n, min_velocity} (fewer notes, e.g. a sparser verse), strum (ticks) / "
+            "'offbeats' | 'every' + n, min_velocity} (fewer notes, e.g. a sparser verse), fit_chords ('Am F | C G' from "
+            "from_bar, 'chord_track', or {chords, on: 'beats' (default: the notes on the beat) | 'all'}: notes moved to "
+            "the nearest tone of the chord sounding), strum (ticks) / "
             "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
             "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
             "cubase_write_midi (chords, bass, drums, notes ...). controllers / sustain (as in cubase_write_midi) "
@@ -1183,6 +1191,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "strum": {"type": "integer", "minimum": 0, "maximum": 240, "description": "Ticks between a chord's notes."},
             "strum_direction": {"type": "string", "enum": ["up", "down", "alternate"], "default": "up"},
             "double": {"type": "array", "items": {"type": "integer", "minimum": -36, "maximum": 36}},
+            "fit_chords": {"type": ["string", "object"]},
             "thin": {"type": "object", "properties": {"keep": {"type": "string", "enum": ["beats", "offbeats", "every"]},
                                                       "n": {"type": "integer", "minimum": 2},
                                                       "min_velocity": {"type": "integer", "minimum": 1, "maximum": 127}}},
@@ -1265,6 +1274,25 @@ BRIDGE_TOOLS: list[Tool] = [
             "fn": {"type": "string"},
             "args": {"type": "array"},
         }, ["action"]),
+    ),
+    Tool(
+        name="cubase_setup_song",
+        description=(
+            "Sets a song up in one call: tempo and signature ('4/4'), sections laid end to end from bar 1 as named "
+            "cycle markers ([{name, bars}] or ['Intro:4', 'Verse:8', ...]; added without reading the arrangement "
+            "between them, checked together at the end), tracks ([{name, type: audio | instrument | midi | group | "
+            "fx, instrument}] or names; existing ones are left), and reverb={from: [tracks], name, plugin, level_db} "
+            "- an FX channel fed by the first track's send, the others routed to it in one project reopen. "
+            "dry_run=true plans only. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tempo": {"type": "number", "minimum": 20, "maximum": 300},
+            "signature": {"type": "string"},
+            "sections": {"type": "array", "items": {"type": ["string", "object"]}},
+            "tracks": {"type": "array", "items": {"type": ["string", "object"]}},
+            "reverb": {"type": ["object", "array", "string"]},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
     ),
     Tool(
         name="cubase_list_projects",
@@ -1456,7 +1484,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_deliver", "cubase_ride_volume", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_deliver", "cubase_ride_volume", "cubase_setup_song", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1531,7 +1559,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
                     "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing",
                     "groove_from", "groove_bars", "groove_velocity", "scale", "harmonize", "velocity_ramp", "arpeggiate",
-                    "strum", "strum_direction", "double", "thin")
+                    "strum", "strum_direction", "double", "thin", "fit_chords")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_clear_automation":
@@ -1667,8 +1695,14 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("bar", "chords", "bass", "drums", "notes", "style", "rate", "voicing", "octave", "bass_octave",
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
-                    "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
+                    "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars",
+                    "bass_follow")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_setup_song":
+            from cubase_ai_bridge.songsetup import SetupOps
+
+            return SetupOps(pm).run(args.get("tempo"), args.get("signature"), args.get("sections"), args.get("tracks"),
+                                    args.get("reverb"), bool(args.get("dry_run", False)))
         if name == "cubase_ride_volume":
             from cubase_ai_bridge.rider import RiderOps
 
@@ -1694,7 +1728,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
         if name == "cubase_analyze_song":
             from cubase_ai_bridge.songmap import analyze_project
 
-            return analyze_project(pm, args.get("start"), args.get("end"))
+            return analyze_project(pm, args.get("start"), args.get("end"), bool(args.get("chords", False)))
         if name == "cubase_transition_fx":
             from cubase_ai_bridge.fxgen import TransitionOps
 
@@ -1783,7 +1817,7 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         if not args.get("path"):
             raise OpError("give path (a WAV) or project=true (this project's mix)")
         try:
-            return songmap.analyze(str(args["path"]), args.get("bpm"))
+            return songmap.analyze(str(args["path"]), args.get("bpm"), None, bool(args.get("chords", False)))
         except (OSError, ValueError, RuntimeError) as e:
             raise OpError(f"cannot map {args['path']}: {e}") from None
     if name == "cubase_analyze_audio":

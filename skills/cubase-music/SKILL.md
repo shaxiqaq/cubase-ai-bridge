@@ -25,7 +25,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 
 1. **Frame.** `cubase_read_arrangement` (tracks, parts, tempo, signatures, markers) unless the project is empty;
    `cubase_analyze_harmony` for the key and chords already there. A reference track to follow:
-   `cubase_analyze_song` (its form, section lengths and energy) - plan the sections from it. Set tempo and time signatures first with
+   `cubase_analyze_song chords=true` (its form, section lengths, energy and progressions) - plan from it. An empty
+   project: `cubase_setup_song` lays tempo, tracks, named sections and a reverb bus in one call. Set tempo and time signatures first with
    `cubase_set_tempo_map`: later bar positions count with them, and audio already on linear-time tracks keeps its
    seconds when the tempo changes. Name sections with `cubase_edit_arrangement action='add_marker'`. Done: the
    tempo map reads back as planned.
@@ -35,7 +36,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 3. **Parts.** One `cubase_write_midi` per track (chords / bass / drums / notes, `controllers` and `sustain` for
    expression and pedal); `new_track` + `instrument` creates the track. It adds a part and never replaces: change
    existing notes with `cubase_edit_midi` (replace a range, quantize with swing or `groove_from` (a MIDI track, or an audio loop's hits), `scale` +
-   `harmonize`, `arpeggiate`, `strum`, `velocity_ramp`, pedal an existing part with `sustain`). A .mid file (or some
+   `harmonize`, `arpeggiate`, `strum`, `velocity_ramp`, pedal an existing part with `sustain`, `fit_chords` for
+   notes that clash with the harmony). A bass on the kick: `cubase_write_midi bass_follow=<drums>`. A .mid file (or some
    of its bars) at any bar: `cubase_write_midi midi_file=...`. Drums from the user's samples: `cubase_drum_loop`.
    A melody, chords or a drum groove in audio: `cubase_audio_to_midi` (`mode='drums'` for loops); a loop's tempo
    and key first: `cubase_analyze_audio`. Done: each part verified.

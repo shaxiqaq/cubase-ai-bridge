@@ -1152,10 +1152,12 @@ class FakeArrangementDesk(FakeMediaDesk):
             spots = sorted({*self.markers, *(p for c in self.cycles for p in c)}, key=_pos_key)
             if spots:
                 t["pos"] = next((p for p in spots if _pos_key(p) > _pos_key(t["pos"]) + 1e-9), spots[0])
-        elif name.startswith("Transport/To Marker "):
+        elif name.startswith("Transport/To Marker "):  # no position marker n: Cubase goes to cycle marker n's start
             n = int(name.rsplit(" ", 1)[1])
             if n <= len(self.markers):
                 t["pos"] = self.markers[n - 1]
+            elif n <= len(self.cycles):
+                t["pos"] = self.cycles[n - 1][0]
         elif name.startswith("Transport/Recall Cycle Marker "):
             n = int(name.rsplit(" ", 1)[1])
             if n <= len(self.cycles):
@@ -2072,6 +2074,12 @@ def test_arrangement() -> None:
         assert r["cycle_markers"] == [{"id": 1, "start": "5. 1. 1.  0", "end": "6. 1. 1.  0"}] and "other_marker_positions" not in r, r
         assert r["dialogs_answered"] == ["导出选项: OK"] and "0.0 MB of audio" in r["source"], r
         assert (fake.times["pos"], fake.times["cycL"], fake.times["cycR"]) == ("4. 2. 1.  0", "2. 1. 1.  0", "3. 1. 1.  0")
+        # sections as cycle markers only (as cubase_setup_song lays them): 'To Marker n' lands on their starts
+        desk.markers, desk.cycles = [], [("1. 1. 1.  0", "5. 1. 1.  0"), ("5. 1. 1.  0", "13. 1. 1.  0"), ("13. 1. 1.  0", "21. 1. 1.  0")]
+        desk.end = "1. 1. 1.  0"
+        r = AR.ArrangementOps(pm).read(notes="none")
+        assert r["markers"] == [] and [c["start"] for c in r["cycle_markers"]] == ["1. 1. 1.  0", "5. 1. 1.  0", "13. 1. 1.  0"], r
+        desk.markers, desk.cycles, desk.end = ["3. 1. 1.  0", "7. 1. 1.  0"], [("5. 1. 1.  0", "6. 1. 1.  0")], "7. 1. 1.  0"
         left = glob.glob(os.path.join(tempfile.gettempdir(), "cubase_ai_bridge", f"read_{os.getpid()}_*"))
         assert not left, left
         r = AR.ArrangementOps(pm).read(tracks="Drums", markers=False, notes="none")
@@ -3396,7 +3404,7 @@ def test_round4() -> None:
             "cycle_markers": [{"start": "5. 1. 1.  0", "end": "7. 1. 1.  0"}]}
     st = _state(read, tm)
     assert [n[0] for n in st["tracks"]["Hats"]["notes"]] == [0, 3840], st["tracks"]["Hats"]
-    assert st["markers"] == [1920, 15360] and st["cycles"] == [(7680, 11520)], st
+    assert st["markers"] == [1920, 7680, 15360] and st["cycles"] == [(7680, 11520)], st  # a marker may sit on a cycle start
     split = expect_split(st, [1920, 3840])
     assert [(s, e) for s, e, _ in split["tracks"]["Pad"]["clips"]] == [(0, 1920), (1920, 3840), (3840, 7680)]
     copied = expect_copy(split, 1920, 3840, 19200)
@@ -3724,11 +3732,72 @@ def test_round5() -> None:
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
           "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin; tune; volume riding; delivery README)")
 
+
+def test_round6() -> None:
+    import tempfile
+
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import songmap
+
+    # the chords of a song: per bar from the harmonic part of the spectrum, per section as a progression
+    folder = Path(tempfile.mkdtemp())
+    y, sr = _synth_song(110.0, 0)
+    path = folder / "song.wav"
+    wavfile.write(str(path), sr, y.astype("float32"))
+    m = songmap.analyze(path, chords=True)
+    prog = {sec["label"]: sec["chords"] for sec in m["sections"]}
+    assert prog["A"] == "Am F C G" and prog["A'"] == "Am F C G Am F C G", prog
+    assert prog["B"].startswith("Dm") and "F C" in prog["B"], prog
+    assert len(m["chords_per_bar"]) == m["bars"]
+    assert [songmap.simple_chord(c) for c in ("Am7", "Fadd9", "C/E", "Bdim", "F#m7b5", "Gsus4", "Cmaj7", None)] == [
+        "Am", "F", "C", "Bdim", "F#dim", "Gsus4", "C", None]
+    assert songmap.progression(["Am", "Am", None, "F", "F"]) == "Am ? F"
+
+    # fit notes to chords: the beats onto the sounding chord's tones, the passing notes left
+    from cubase_ai_bridge.midiedit import chord_timeline, fit_to_chords, transform
+
+    tl = chord_timeline("Am F C G", 0, 4.0)
+    assert [(a, b, sorted(pcs)) for a, b, pcs in tl] == [(0, 1920, [0, 4, 9]), (1920, 3840, [0, 5, 9]),
+                                                           (3840, 5760, [0, 4, 7]), (5760, 7680, [2, 7, 11])]
+    mel = [{"start": st, "end": st + 240, "key": k, "vel": 90, "channel": 0}
+           for st, k in ((0, 71), (240, 74), (1920, 62), (3840, 65), (5760, 60), (9000, 61))]
+    assert [n["key"] for n in fit_to_chords(mel, tl)] == [72, 74, 60, 64, 59, 61]  # the last is after every chord
+    assert [n["key"] for n in transform(mel, chord_tones=tl, chords_on="all")][:2] == [72, 72]
+    assert sorted(chord_timeline("C/E", 0, 4.0)[0][2]) == [0, 4, 7]
+
+    # a bass on the kick: roots of the sounding chord, each note to the next hit (at most 2 quarters)
+    from cubase_ai_bridge.compose import ComposeError, kick_bass
+
+    line = kick_bass("Am F", [0, 2, 2.5, 4, 6, 6.5, 9, 12], 16.0, 4.0)  # the progression repeats over 16 quarters
+    assert [(k, st) for k, st, _, _ in line] == [(45, 0), (45, 2), (45, 2.5), (41, 4), (41, 6), (41, 6.5), (45, 9), (41, 12)]  # bar 4 is F again
+    assert [ln for _, _, ln, _ in line][:3] == [1.9, 0.475, 1.425] and line[-1][2] == 1.9
+    assert kick_bass("C/E", [0], 4.0, 4.0)[0][0] == 40  # the slash bass
+    try:
+        kick_bass("", [0], 4.0, 4.0)
+        raise AssertionError("no chords")
+    except ComposeError:
+        pass
+
+    # song setup: sections end to end from bar 1
+    from cubase_ai_bridge.songsetup import plan_sections
+
+    secs = plan_sections(["Intro:4", {"name": "Verse", "bars": 8}, "Chorus:8", "Outro"])
+    assert [(x["name"], x["from_bar"], x["to_bar"]) for x in secs] == [
+        ("Intro", 1, 4), ("Verse", 5, 12), ("Chorus", 13, 20), ("Outro", 21, 24)]
+    for bad in (["Verse:0"], [{"bars": 4}], ["Verse:x"]):
+        try:
+            plan_sections(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    print("  round 6 OK (song chords, fit to chords, bass on the kick, song setup plan)")
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

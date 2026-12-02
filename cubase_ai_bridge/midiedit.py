@@ -90,7 +90,8 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
               groove: dict[str, Any] | None = None, scale: str | None = None, harmonize: list[int] | None = None,
               velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
               strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
-              thin: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+              thin: dict[str, Any] | None = None, chord_tones: list[tuple[int, int, set[int]]] | None = None,
+              chords_on: str = "beats") -> list[dict[str, Any]]:
     """The edited copies of notes ({'start', 'end', 'key', 'vel', 'channel'}, ticks), in this order: transpose,
     quantize (toward the grid by `strength` %; swing 50..75 delays every second grid step like an MPC's swing),
     length (legato / quarters / scale), velocity (set, scale %, add), humanize (random offsets up to the given ticks
@@ -108,6 +109,8 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
     if sc:
         for n in out:
             n["key"] = snap_to_scale(n["key"], *sc)
+    if chord_tones:
+        out = fit_to_chords(out, chord_tones, chords_on)
     if harmonize:
         if not sc:
             raise ComposeError("harmonize counts scale degrees: give scale too (e.g. scale='A minor', harmonize=[3])")
@@ -238,6 +241,39 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
     for n in out:
         n["vel"] = max(1, min(127, int(n["vel"])))
         n["end"] = max(n["start"] + 1, int(n["end"]))
+    return out
+
+
+def fit_to_chords(notes: list[dict[str, Any]], timeline: list[tuple[int, int, set[int]]], on: str = "beats") -> list[dict[str, Any]]:
+    """Each note (on = 'beats': those starting on a beat, +-20 ticks; 'all': every one) moved to the nearest tone of
+    the chord sounding at its start (a tie goes down); notes outside every chord stay."""
+    if on not in ("beats", "all"):
+        raise ComposeError("fit_chords on is 'beats' (the passing notes between stay) or 'all'")
+    out = []
+    for n in notes:
+        n = dict(n)
+        strong = on == "all" or min(n["start"] % PPQ, PPQ - n["start"] % PPQ) <= 20
+        tones = next((pcs for a, b, pcs in timeline if a <= n["start"] < b), None)
+        if strong and tones and n["key"] % 12 not in tones:
+            for d in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6):
+                if (n["key"] + d) % 12 in tones and 0 <= n["key"] + d <= 127:
+                    n["key"] += d
+                    break
+        out.append(n)
+    return out
+
+
+def chord_timeline(chords: Any, r0: int, bar_q: float) -> list[tuple[int, int, set[int]]]:
+    """'Am F | C G' (as cubase_write_midi takes it) from tick r0: [(start, end, pitch classes)]."""
+    from cubase_ai_bridge.compose import parse_chord, parse_progression
+
+    out = []
+    for c in parse_progression(chords, bar_q):
+        if not c.get("name"):
+            continue
+        ch = parse_chord(c["name"])
+        pcs = {(ch["root"] + i) % 12 for i in ch["intervals"]} | ({ch["bass"]} if "bass" in ch else set())
+        out.append((r0 + round(c["start"] * PPQ), r0 + round((c["start"] + c["length"]) * PPQ), pcs))
     return out
 
 
@@ -413,7 +449,7 @@ class MidiEditOps:
              groove_velocity: bool = True, scale: str | None = None, harmonize: list[int] | None = None,
              velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
              strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
-             thin: dict[str, Any] | None = None) -> dict[str, Any]:
+             thin: dict[str, Any] | None = None, fit_chords: Any = None) -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
         if from_bar < 1 or (to_bar is not None and to_bar < from_bar):
@@ -427,7 +463,7 @@ class MidiEditOps:
         note_change = bool(transpose or quantize is not None or velocity is not None or velocity_scale is not None
                            or velocity_add is not None or humanize_timing or humanize_velocity or length is not None
                            or length_scale is not None or scale or harmonize or velocity_ramp or arpeggiate or strum
-                           or double or thin)
+                           or double or thin or fit_chords)
         if action == "modify" and not note_change:
             if not (controllers or sustain):
                 raise self.Error("modify needs at least one change: transpose, quantize, velocity*, humanize_*, length*, "
@@ -447,6 +483,36 @@ class MidiEditOps:
         tempo = content["tempo"]
         target = content["channel"]
         groove_info = None
+        if fit_chords and mods is not None:
+            spec = fit_chords if isinstance(fit_chords, dict) else {"chords": fit_chords}
+            source = spec.get("chords", "chord_track")
+            if source == "chord_track":
+                from cubase_ai_bridge.chords import ChordTrackOps
+                from cubase_ai_bridge.compose import parse_chord
+
+                rows = ChordTrackOps(self.pm).read(from_bar, to_bar).get("chords", [])
+                timeline = []
+                for r in rows:
+                    if r["chord"] in ("?", "", None):
+                        continue
+                    try:
+                        ch = parse_chord(r["chord"])
+                    except ComposeError:
+                        continue
+                    a = tempo.parse_position(r["position"])
+                    timeline.append((a, a + round(r["beats"] * PPQ),
+                                     {(ch["root"] + i) % 12 for i in ch["intervals"]} | ({ch["bass"]} if "bass" in ch else set())))
+                if not timeline:
+                    raise self.Error("the chord track has no chords in that range: give fit_chords='Am F C G'")
+            else:
+                r0 = tempo.bar_start(from_bar)
+                entry = tempo._bar_entry(r0)
+                try:
+                    timeline = chord_timeline(source, r0, entry[2] * 4 / entry[3])
+                except ComposeError as e:
+                    raise self.Error(str(e)) from None
+            mods["chord_tones"] = timeline
+            mods["chords_on"] = str(spec.get("on", "beats"))
         if groove_from and mods is not None:
             lo_t = tempo.bar_start(groove_bars[0]) if groove_bars else 0
             hi_t = tempo.bar_start(groove_bars[1] + 1) if groove_bars and len(groove_bars) > 1 else float("inf")
