@@ -683,7 +683,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "shifts off-beat 16ths (swing_unit=8: 8ths). controllers=[...] adds CC / pitch bend / aftertouch curves "
             "and sustain='chords' | 'bar' | 'half' | '1/2' | 'hold' pedals (CC64) into the part. midi_file=<.mid> "
             "writes a file's notes and controllers (midi_track: one of its tracks; midi_bars: some of its bars, looped "
-            "exactly by repeat). The notes are added "
+            "exactly by repeat); bass_follow=<drum track> writes a bass on its kicks (the chords' roots; the chords "
+            "are not played then). The notes are added "
             "as a new part (existing ones stay). new_track='instrument' / "
             "'midi' creates the track (+ instrument to load). Reads the track back and checks every note and "
             "controller event (verify). "
@@ -718,6 +719,8 @@ BRIDGE_TOOLS: list[Tool] = [
                           "are written at bar - musical positions, the file's tempo does not matter."},
             "midi_track": {"type": ["string", "integer"], "description": "Which track of midi_file (name or 1-based number among "
                            "the tracks with notes); default all of them."},
+            "bass_follow": {"type": "string", "description": "A drum track (MIDI kick notes, or an audio loop's low "
+                            "hits): the bass plays the chords' roots on its kicks, each note to the next."},
             "midi_bars": {"type": ["integer", "array"], "items": {"type": "integer"},
                           "description": "[first, last] bars of midi_file (its own signature); repeat then loops exactly that range."},
         }, ["track"]),
@@ -1673,7 +1676,8 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("bar", "chords", "bass", "drums", "notes", "style", "rate", "voicing", "octave", "bass_octave",
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
-                    "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
+                    "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars",
+                    "bass_follow")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_ride_volume":
             from cubase_ai_bridge.rider import RiderOps

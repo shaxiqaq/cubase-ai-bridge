@@ -3757,7 +3757,20 @@ def test_round6() -> None:
     assert [n["key"] for n in fit_to_chords(mel, tl)] == [72, 74, 60, 64, 59, 61]  # the last is after every chord
     assert [n["key"] for n in transform(mel, chord_tones=tl, chords_on="all")][:2] == [72, 72]
     assert sorted(chord_timeline("C/E", 0, 4.0)[0][2]) == [0, 4, 7]
-    print("  round 6 OK (song chords, fit to chords)")
+
+    # a bass on the kick: roots of the sounding chord, each note to the next hit (at most 2 quarters)
+    from cubase_ai_bridge.compose import ComposeError, kick_bass
+
+    line = kick_bass("Am F", [0, 2, 2.5, 4, 6, 6.5, 9, 12], 16.0, 4.0)  # the progression repeats over 16 quarters
+    assert [(k, st) for k, st, _, _ in line] == [(45, 0), (45, 2), (45, 2.5), (41, 4), (41, 6), (41, 6.5), (45, 9), (41, 12)]  # bar 4 is F again
+    assert [ln for _, _, ln, _ in line][:3] == [1.9, 0.475, 1.425] and line[-1][2] == 1.9
+    assert kick_bass("C/E", [0], 4.0, 4.0)[0][0] == 40  # the slash bass
+    try:
+        kick_bass("", [0], 4.0, 4.0)
+        raise AssertionError("no chords")
+    except ComposeError:
+        pass
+    print("  round 6 OK (song chords, fit to chords, bass on the kick)")
 
 def main() -> int:
     print("ai_bridge selftest")

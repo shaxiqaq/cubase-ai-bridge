@@ -189,6 +189,28 @@ def voice(chords: list[dict[str, Any]], octave: int = 3, voicing: str = "smooth"
     return out
 
 
+KICK_KEYS = (35, 36)
+
+
+def kick_bass(chords: Any, hits_q: list[float], total_q: float, bar_q: float, bass_octave: int = 1,
+              velocity: int | None = None, max_q: float = 2.0) -> list[list[Any]]:
+    """A bass on the kick: a note at each hit (quarters from the start) on the root (or slash bass) of the chord
+    sounding there - the progression repeating over total_q - lasting to the next hit, at most max_q."""
+    prog = parse_progression(chords, bar_q)
+    if not prog:
+        raise ComposeError("bass_follow plays the chords' roots: give chords")
+    cycle = sum(c["length"] for c in prog)
+    hits = sorted({round(h, 4) for h in hits_q if 0 <= h < total_q})
+    out = []
+    for i, h in enumerate(hits):
+        pos = h % cycle
+        c = next((c for c in prog if c["start"] <= pos < c["start"] + c["length"]), prog[-1])
+        nxt = hits[i + 1] if i + 1 < len(hits) else total_q
+        length = max(0.05, min(nxt - h, max_q) * 0.95)
+        out.append([_bass_key(c.get("bass", c["root"]), bass_octave), round(h, 4), round(length, 4), velocity or 100])
+    return out
+
+
 def _bass_key(pc: int, octave: int) -> int:
     key = pc + (octave + 2) * 12
     return key + 12 if pc < 4 else key   # keeps a bass line in E1..D#2 for octave 1
@@ -482,9 +504,19 @@ class ComposeOps:
               repeat: int = 1, velocity: int | None = None, play_chords: bool = True, new_track: str | None = None, instrument: str | None = None,
               verify: bool = True, dry_run: bool = False, file: str | None = None,
               controllers: list[dict[str, Any]] | None = None, sustain: Any = None, midi_file: str | None = None,
-              midi_track: Any = None, midi_bars: Any = None) -> dict[str, Any]:
+              midi_track: Any = None, midi_bars: Any = None, bass_follow: str | None = None) -> dict[str, Any]:
         if bar < 1:
             raise self.Error("bar starts at 1")
+        follow_info = None
+        if bass_follow:
+            if not chords:
+                raise self.Error("bass_follow plays the chords' roots on the kick: give chords")
+            if bass:
+                raise self.Error("bass_follow writes the bass itself: leave bass out")
+            got_bass, follow_info = self._kick_bass(bass_follow, bar, chords, repeat, bass_octave, velocity)
+            notes = list(notes or []) + got_bass
+            play_chords = False
+            repeat = 1
         taken, file_events, length_q = None, [], None
         if midi_file:
             from cubase_ai_bridge.midifile import MidiFileError, load
@@ -560,6 +592,8 @@ class ComposeOps:
         if cursor:
             ops.set_transport(position=cursor)
         result = self._report(plan, tempo, bar, target["name"], file)
+        if follow_info:
+            result["bass_follow"] = follow_info
         result["steps"] = steps_done
         result["tempo_map"] = tempo_source
         if lanes:
@@ -579,6 +613,43 @@ class ComposeOps:
         result["took_s"] = round(time.monotonic() - t0, 1)
         result["ok"] = result.get("verified", True) is not False
         return result
+
+    def _kick_bass(self, source: str, bar: int, chords: Any, repeat: int, bass_octave: int,
+                   velocity: int | None) -> tuple[list[list[Any]], dict[str, Any]]:
+        """The kick hits of `source` from `bar` over the progression (x repeat): a MIDI / instrument track's kick
+        notes (C1 / B0; all notes when it has none), an audio track's low-band onsets."""
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        tempo, _ = self.arr.tempo_map(ops)
+        start = tempo.bar_start(bar)
+        entry = tempo._bar_entry(start)
+        bar_q = entry[2] * 4 / entry[3]
+        try:
+            total_q = sum(c["length"] for c in parse_progression(chords, bar_q)) * max(1, int(repeat))
+        except ComposeError as e:
+            raise self.Error(str(e)) from None
+        end = start + round(total_q * PPQ)
+        ch = self._find(self._mixer(ops), source)
+        if ch is None:
+            raise self.Error(f"bass_follow: no track {source!r}")
+        if ch["type"] == "audio":
+            from cubase_ai_bridge.audiomidi import AudioMidiOps
+
+            ticks = AudioMidiOps(self.pm).hits(ops, ch["name"], start, end, "low")
+            how = "low-band onsets of its audio"
+        else:
+            content = self.arr.track_content(ops, ch["name"], with_parts=False)
+            inside = [n for n in content["notes"] if start <= n["start"] < end]
+            kicks = [n["start"] for n in inside if n["key"] in KICK_KEYS]
+            ticks = kicks or [n["start"] for n in inside]
+            how = "its kick notes (C1 / B0)" if kicks else "all its notes (no C1 / B0 there)"
+        if not ticks:
+            raise self.Error(f"bass_follow: {ch['name']!r} has no hits in bars {bar}..")
+        try:
+            line = kick_bass(chords, [(t - start) / PPQ for t in ticks], total_q, bar_q, bass_octave, velocity)
+        except ComposeError as e:
+            raise self.Error(str(e)) from None
+        return line, {"from": ch["name"], "hits": len(line), "how": how}
 
     def _controller_events(self, controllers: Any, sustain: Any, chords: Any, repeat: int, plan: dict[str, Any],
                            tempo: TempoMap, start: int, bar_q: float) -> tuple[list[tuple[int, Any]], list[dict[str, Any]]]:
