@@ -683,7 +683,8 @@ BRIDGE_TOOLS: list[Tool] = [
         description=(
             "Builds a song from sections already in the project: sections names bar ranges ({\"A\": [9, 12], "
             "\"B\": [13, 16]}), form lists them in order - a name, or {section, name, repeat, bars: [first, last] of the "
-            "section} - and each entry is copied (all tracks: notes, audio, parts) to the next free bar after the "
+            "section, drop: [tracks muted in this entry, e.g. the drums of an intro]} - and each entry is copied (all "
+            "tracks: notes, audio, parts) to the next free bar after the "
             "project's end (or from bar `at`, laid over what is there), with a named cycle marker per entry "
             "(markers=false: none). The source ranges are split at their edges first; notes crossing an edge stop "
             "the build unless allow_split=true. Reads the arrangement once before and once after and checks every "

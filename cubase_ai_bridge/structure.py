@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from cubase_ai_bridge.project import ProjectOps
 
 ACTIONS = ("insert_bars", "delete_bars", "copy_bars", "move_bars", "add_marker")
+DROP_INSIDE = 10      # ticks after an event's start: the cursor inside it, not on the edge it shares
+MAX_DROP_SPOTS = 256
 MARKER_WINDOW = ("标记 - ", "Markers - ")
 
 
@@ -442,8 +444,9 @@ class StructureOps:
             repeat = int(spec.get("repeat", 1))
             if not 1 <= repeat <= 32:
                 raise self.Error(f"form entry {i + 1}: repeat is 1..32")
+            drop = spec.get("drop") or []
             entries.append({"section": key, "name": str(spec.get("name") or key), "from_bar": first, "to_bar": last,
-                            "repeat": repeat})
+                            "repeat": repeat, "drop": [drop] if isinstance(drop, str) else [str(d) for d in drop]})
         self.pm.guard_single_project()
         ops = self.pm._ops()
         t0 = time.monotonic()
@@ -467,8 +470,14 @@ class StructureOps:
             raise self.Error(f"{len(cut)} note(s) cross section edges and would be cut in two by the split; pass "
                              "allow_split=true to go ahead",
                              [f"{n}: {note_name(k)} {tempo.position(s)}..{tempo.position(e)}" for n, s, e, k in cut[:20]])
+        channels = [c for c in self.arr._channels(ops) if c["type"] != "output"]
+        for e in entries:
+            for name in e["drop"]:
+                if not any(c["name"] == name for c in channels):
+                    raise self.Error(f"drop: no track {name!r}", [c["name"] for c in channels])
         want = expect_split(before, edges)  # every source range is split before the first copy
         plan = []
+        drops: list[tuple[str, int, int, list[int]]] = []  # track, range, cursor positions inside its copied events
         pos = dest
         for e in entries:
             a, b = tempo.bar_start(e["from_bar"]), tempo.bar_start(e["to_bar"] + 1)
@@ -477,8 +486,19 @@ class StructureOps:
                 want = expect_copy(want, a, b, pos)
                 pos += b - a
             want["cycles"] = want["cycles"] + ([(start, pos)] if markers else [])
+            for name in e["drop"]:
+                t = before["tracks"].get(name, {"notes": [], "clips": []})
+                # every copied event starts at the copy's start or at a source note / event start: just inside those
+                # (a cursor on an edge would take the neighbour too)
+                inside = sorted({0} | {s - a for s, _, _ in t["notes"] if a <= s < b} | {s - a for s, _, _ in t["clips"] if a < s < b})
+                spots = [start + r * (b - a) + off + DROP_INSIDE for r in range(e["repeat"]) for off in inside]
+                drops.append((name, start, pos, spots[:MAX_DROP_SPOTS]))
+                w = want["tracks"].get(name)
+                if w is not None:  # a muted MIDI part is not in the MIDI export: its notes leave the read-back
+                    w["notes"] = [n for n in w["notes"] if not start <= n[0] < pos]
             plan.append({"name": e["name"], "section": e["section"], "bars": [self._bar_of(tempo, start), self._bar_of(tempo, pos - 1)],
-                         "source": [e["from_bar"], e["to_bar"]], **({"repeat": e["repeat"]} if e["repeat"] > 1 else {})})
+                         "source": [e["from_bar"], e["to_bar"]], **({"repeat": e["repeat"]} if e["repeat"] > 1 else {}),
+                         **({"dropped": e["drop"]} if e["drop"] else {})})
         result: dict[str, Any] = {"from_bar": int(at), "to_bar": self._bar_of(tempo, pos - 1), "form": plan,
                                   "notes_split": len(cut)}
         if dry_run:
@@ -495,6 +515,11 @@ class StructureOps:
                 steps += [("pos", pos), ("cmd", "Edit/Paste Relative to Cursor")]
                 pos += b - a
             steps.append(("cmd", "Edit/Select None"))
+        for name, _, _, spots in drops:  # mute the dropped tracks' copies: their track selected, the events under the cursor
+            steps.append(("sel", next(c["id"] for c in channels if c["name"] == name)))
+            for spot in spots:
+                steps += [("pos", spot), ("cmd", "Edit/Select Events under Cursor"), ("cmd", "Edit/Mute Events")]
+            steps.append(("cmd", "Edit/Select None"))
         self._run(ops, tr0, steps, tempo)
         named = []
         if markers:
@@ -508,4 +533,25 @@ class StructureOps:
             finally:
                 ops.set_transport(position=tr0["position"], cycle_left=tr0["cycle_left"], cycle_right=tr0["cycle_right"])
             result["markers"] = f"{len(named)} named cycle markers (names land in the project; Cubase does not read them back)"
-        return self._finish(result, want, tempo, verify, t0)
+        if not drops:
+            return self._finish(result, want, tempo, verify, t0)
+        result["dropped"] = f"{len(drops)} track range(s) muted (Edit/Unmute Events brings one back)"
+        if not verify:
+            return self._finish(result, want, tempo, False, t0)
+        after_read = self._read()
+        issues = compare(want, _state(after_read, tempo), tempo)
+        for name, a, b, _ in drops:  # audio events stay in the read-back: they must show as muted
+            for t in after_read["tracks"]:
+                if t["name"] != name or t["type"] != "audio":
+                    continue
+                for c in t.get("clips") or []:
+                    s0 = tempo.parse_position(c["start"])
+                    if a <= s0 < b and not c.get("muted"):
+                        issues.append(f"{name}: audio event at {c['start']} is not muted")
+        result["verified"] = not issues
+        if issues:
+            result["read_back"] = {"differences": issues[:30], "undo": "Edit/Undo reverts the edit step by step"}
+        result["end"] = after_read.get("end")
+        result["took_s"] = round(time.monotonic() - t0, 1)
+        result["ok"] = not issues
+        return result
