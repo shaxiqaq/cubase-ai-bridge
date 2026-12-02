@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from cubase_ai_bridge.project import ProjectOps
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
-               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start")
+               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune")
 ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
@@ -181,6 +181,151 @@ def chop(x: Any, rate: int, bounds: list[int], pattern: Any) -> tuple[Any, list[
     return np.concatenate(parts, axis=0), used
 
 
+KEY_ALIASES = {"DB": "C#", "D#": "EB", "GB": "F#", "G#": "AB", "A#": "BB", "CB": "B", "FB": "E", "E#": "F", "B#": "C"}
+
+
+def parse_key(text: str) -> tuple[int, str]:
+    """'A minor', 'Am', 'F# major', 'Bb' -> (tonic pitch class, 'major' | 'minor')."""
+    import re as _re
+
+    from cubase_ai_bridge.harmony import NAMES
+
+    m = _re.fullmatch(r"\s*([A-Ga-g])([#b]?)\s*(major|maj|minor|min|m)?\s*", str(text))
+    if not m:
+        raise AudioEditError(f"key {text!r}: a tonic and a mode, e.g. 'A minor', 'F# major', 'Ebm'")
+    name = (m.group(1).upper() + m.group(2)).upper()
+    name = KEY_ALIASES.get(name, name)
+    tonic = [n.upper() for n in NAMES].index(name)
+    mode = "minor" if (m.group(3) or "").lower() in ("minor", "min", "m") else "major"
+    return tonic, mode
+
+
+def key_shift(src_tonic: int, src_mode: str, dst_tonic: int, dst_mode: str) -> int:
+    """Semitones (-6..+5) moving a key onto another; across modes through the relative major (A minor = C major)."""
+    a = (src_tonic + 3) % 12 if src_mode == "minor" else src_tonic
+    b = (dst_tonic + 3) % 12 if dst_mode == "minor" else dst_tonic
+    d = (b - a) % 12
+    return d - 12 if d > 5 else d
+
+
+def nearest_in_scale(pitch: float, root: int, steps: tuple[int, ...]) -> int:
+    pcs = {(root + st) % 12 for st in steps}
+    cands = [k for k in range(int(pitch) - 2, int(pitch) + 3) if k % 12 in pcs]
+    return min(cands, key=lambda k: abs(k - pitch)) if cands else int(round(pitch))
+
+
+def tune_notes(x: Any, rate: int, scale: str, strength: float = 100.0) -> tuple[Any, dict[str, Any]]:
+    """Pitch correction of a monophonic line: each detected note shifted toward the nearest scale pitch by
+    strength %, its segment (with 15 ms either side) pitch-shifted and crossfaded back in; notes within 5 cents
+    are left alone."""
+    np, _ = _libs()
+    from cubase_ai_bridge.audiomidi import melody
+    from cubase_ai_bridge.compose import ComposeError
+    from cubase_ai_bridge.midiedit import parse_scale
+
+    try:
+        root, steps = parse_scale(scale)
+    except ComposeError as e:
+        raise AudioEditError(str(e)) from None
+    notes = melody(x, rate)
+    if not notes:
+        raise AudioEditError("tune: no notes found (tune works on one voice: a vocal or a solo line)")
+    pad, fade = round(0.015 * rate), round(0.010 * rate)
+    out = x.copy()
+    before, shifted = [], 0
+    for n in notes:
+        target = nearest_in_scale(n["pitch"], root, steps)
+        cents = (target - n["pitch"]) * 100
+        before.append(abs(cents))
+        move = cents * strength / 100.0
+        if abs(move) < 5:
+            continue
+        a = max(0, round(n["start_s"] * rate) - pad)
+        b = min(len(x), round(n["end_s"] * rate) + pad)
+        if b - a < round(0.05 * rate):
+            continue
+        seg = pitch_shift(x[a:b], move / 100.0)
+        w = np.ones(b - a)
+        f = min(fade, (b - a) // 4)
+        if f > 0:
+            w[:f] = np.linspace(0.0, 1.0, f)
+            w[-f:] = np.linspace(1.0, 0.0, f)
+        out[a:b] = out[a:b] * (1 - w[:, None]) + seg[:b - a] * w[:, None]
+        shifted += 1
+    after_notes = melody(out, rate)
+    after = [abs((nearest_in_scale(m["pitch"], root, steps) - m["pitch"]) * 100) for m in after_notes]
+    info = {"notes": len(notes), "shifted": shifted,
+            "mean_cents_off": [round(sum(before) / len(before), 1), round(sum(after) / len(after), 1) if after else None]}
+    return out, info
+
+
+def grid_error_ms(times: list[float], grid: list[float], window: float) -> float | None:
+    """Mean distance (ms) of the onsets to their nearest grid point, those within `window` s of one."""
+    import bisect
+
+    if not times or len(grid) < 2:
+        return None
+    d = []
+    for t in times:
+        i = bisect.bisect_left(grid, t)
+        near = min((abs(t - g) for g in grid[max(0, i - 1):i + 1]), default=None)
+        if near is not None and near <= window:
+            d.append(near)
+    return round(1000 * sum(d) / len(d), 1) if d else None
+
+
+def quantize_slices(x: Any, rate: int, grid: list[float], strength: float = 100.0, window: float = 0.5) -> tuple[Any, dict[str, Any]]:
+    """Audio quantize by slices: every onset within window x the grid step of a grid point moves toward it by
+    strength %, carrying its slice (2 ms before the onset to the next one); a slice that comes too close to the next
+    is cut there with a 5 ms fade, a gap stays silent. The length stays."""
+    np, _ = _libs()
+    from cubase_ai_bridge.audiomidi import onsets
+
+    if len(grid) < 2:
+        raise AudioEditError("quantize: the event is shorter than two grid steps")
+    step = float(np.median(np.diff(grid)))
+    found = onsets(x, rate, "all", 0.05)
+    if not found:
+        raise AudioEditError("quantize: no onsets in the event")
+    import bisect
+
+    targets = []
+    moved = 0
+    for t in found:
+        i = bisect.bisect_left(grid, t)
+        g = min(grid[max(0, i - 1):i + 1], key=lambda v: abs(v - t))
+        if abs(g - t) <= window * step:
+            targets.append(t + (g - t) * strength / 100.0)
+            moved += abs(g - t) > 0.0005
+        else:
+            targets.append(t)
+    pre, fade = round(0.002 * rate), max(1, round(0.005 * rate))
+    n = len(x)
+    src_starts = [0] + [max(0, round(t * rate) - pre) for t in found]
+    dst_starts = [0] + [max(0, round(t * rate) - pre) for t in targets]
+    src_ends = src_starts[1:] + [n]
+    out = np.zeros_like(x)
+    for k in range(len(src_starts)):
+        a, b, d = src_starts[k], src_ends[k], dst_starts[k]
+        nxt = dst_starts[k + 1] if k + 1 < len(dst_starts) else n
+        length = min(b - a, max(0, nxt - d) + fade, n - d)
+        if length <= 0:
+            continue
+        piece = x[a:a + length].copy()
+        if k > 0:
+            ramp = np.linspace(0.0, 1.0, min(pre, length))
+            piece[:len(ramp)] *= ramp[:, None] if piece.ndim == 2 else ramp
+        if d + length >= nxt and k + 1 < len(dst_starts):
+            m = min(fade, length)
+            ramp = np.linspace(1.0, 0.0, m)
+            piece[-m:] *= ramp[:, None] if piece.ndim == 2 else ramp
+        out[d:d + length] += piece
+    after = onsets(out, rate, "all", 0.05)
+    info = {"onsets": len(found), "moved": moved,
+            "grid_error_ms": [grid_error_ms(found, grid, window * step), grid_error_ms(after, grid, window * step)]}
+    return out, info
+
+
 def tape(x: Any, n: int, stop: bool) -> Any:
     """A tape stop over the last n samples (the speed falls linearly to 0, pitch with it; silence after), or a tape
     start over the first n (from 0 up to normal speed: the audio is pushed later by n / 2)."""
@@ -298,6 +443,37 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             bpm = need("bpm", "fit_bpm")
             y, text = refit(y, src / bpm, str(spec.get("mode", "stretch")), f"{src:g} -> {bpm:g} BPM")
             done.append(text)
+        elif name == "quantize":
+            spec = value if isinstance(value, dict) else {"grid": value}
+            strength = float(spec.get("strength", 100))
+            window = float(spec.get("window", 0.5))
+            if not 0 < strength <= 100 or not 0 < window <= 0.5:
+                raise AudioEditError("quantize is a grid ('1/16'), or {grid, strength 1-100, window 0-0.5 of a step}")
+            grid = need("grid_s", "quantize")(spec.get("grid", "1/16"), len(y) / rate)
+            y, info = quantize_slices(y, rate, grid, strength, window)
+            e0, e1 = info["grid_error_ms"]
+            done.append(f"quantized to {spec.get('grid', '1/16')} at {strength:g} %: {info['moved']} of {info['onsets']} "
+                        f"onsets moved, mean distance to the grid {e0} -> {e1} ms")
+        elif name == "to_key":
+            from cubase_ai_bridge.musical import key as audio_key
+
+            dst = parse_key(str(value))
+            found = audio_key(y, rate, timing.get("bpm"))
+            if not found or not found.get("key"):
+                raise AudioEditError("to_key: no clear key in this audio (drums, noise): give pitch in semitones instead")
+            shift = key_shift(found["tonic"], found["mode"], *dst)
+            if shift:
+                y = pitch_shift(y, float(shift))
+            done.append(f"{found['key']} -> {str(value).strip()}: pitch {shift:+d} st (length kept)")
+        elif name == "tune":
+            spec = value if isinstance(value, dict) else {"scale": value}
+            strength = float(spec.get("strength", 100))
+            if not spec.get("scale") or not 0 < strength <= 100:
+                raise AudioEditError("tune is a scale ('A minor'), or {scale, strength 1-100}")
+            y, info = tune_notes(y, rate, str(spec["scale"]), strength)
+            c0, c1 = info["mean_cents_off"]
+            done.append(f"tuned to {spec['scale']} at {strength:g} %: {info['shifted']} of {info['notes']} notes shifted, "
+                        f"mean distance to the scale {c0} -> {c1} cents")
         elif name in ("tape_stop", "tape_start"):
             secs = need("length_s", name)(value if value not in (None, True) else "1/2")
             y = tape(y, round(secs * rate), name == "tape_stop")
@@ -353,6 +529,24 @@ class AudioEditOps:
         if len(clips) > 1:
             raise self.Error(f"{len(clips)} events overlap at {tempo.position(at)} on {name!r}: give a position where only one is")
         return clips[0]
+
+    def _grid_s(self, tempo: TempoMap, grid: Any, s: int, sec0: float, dur: float) -> list[float]:
+        """The project's grid (from the bar the event starts in) as seconds from the event start, over the event."""
+        step = self._length(tempo, grid, s)
+        if step <= 0:
+            raise self.Error(f"quantize grid {grid!r}")
+        bar = int(tempo.position(s).split(".")[0])
+        t = tempo.bar_start(bar)
+        out = []
+        while True:
+            sec = tempo.ticks_to_seconds(t) - sec0
+            if sec > dur + 1e-6:
+                break
+            half = (tempo.ticks_to_seconds(t + step) - tempo.ticks_to_seconds(t)) / 2
+            if sec >= -half:  # a point just before the event still pulls an onset at its very start
+                out.append(sec)
+            t += step
+        return out
 
     def _position(self, tempo: TempoMap, value: Any) -> int:
         from cubase_ai_bridge.automation import AutomationError, position_ticks
@@ -755,6 +949,7 @@ class AudioEditOps:
             "bars_s": lambda n: tempo.ticks_to_seconds(s + round(n * bar_ticks)) - sec0,
             "length_s": lambda v: tempo.ticks_to_seconds(s + self._length(tempo, v, s)) - sec0,
             "bpm": round(tempo.bpm_at(s), 3),
+            "grid_s": lambda v, dur: self._grid_s(tempo, v, s, sec0, dur),
         }
         try:
             y, done = process(seg, rate, operations, slice_bounds, timing)

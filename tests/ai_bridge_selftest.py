@@ -3489,11 +3489,246 @@ def test_round4() -> None:
           "values at k/(n-1), reference EQ fit, MIDI file ranges in and out, structure read-back, tempo / loop / key, "
           "drum hits, energy map)")
 
+
+def _synth_song(bpm: float = 110.0, pickup_beats: int = 0) -> tuple[Any, int]:
+    """Intro (pads, 4 bars) / verse (Am F C G + drums, 8) / chorus (Dm Bb F C + louder drums, 8) / verse / chorus /
+    outro (pads, 4): a song of known form."""
+    import numpy as np
+    from scipy import signal as sg
+
+    sr = 48000
+    rng = np.random.default_rng(7)
+    beat = 60 / bpm
+
+    def pads(prog, bars, gain):
+        out = []
+        for i in range(bars):
+            tt = np.arange(int(round(4 * beat * sr))) / sr
+            keys = prog[i % len(prog)]
+            sig = sum((0.5 ** h) * np.sin(2 * np.pi * (h + 1) * 440 * 2 ** ((k - 69) / 12) * tt) for k in keys for h in range(4))
+            out.append(sig * np.minimum(1, tt * 40) * np.exp(-tt * 0.8))
+        y = np.concatenate(out) * 0.05 * gain
+        return np.stack([y, y], 1)
+
+    def drums(bars, gain):
+        total = int(round(bars * 4 * beat * sr))
+        y = np.zeros(total)
+        for step in range(bars * 16):
+            i = int(round(step * beat / 4 * sr))
+            n = int(0.3 * sr)
+            tt = np.arange(n) / sr
+            parts = []
+            if step % 16 in (0, 8, 10):
+                parts.append(np.sin(2 * np.pi * (50 + 100 * np.exp(-tt * 30)) * tt) * np.exp(-tt * 12))
+            if step % 16 in (4, 12):
+                noise = sg.sosfilt(sg.butter(2, [800, 8000], btype="bandpass", fs=sr, output="sos"), rng.standard_normal(n))
+                parts.append((0.5 * np.sin(2 * np.pi * 190 * tt) + 0.6 * noise) * np.exp(-tt * 18))
+            if step % 2 == 0:
+                noise = sg.sosfilt(sg.butter(4, 7000, btype="highpass", fs=sr, output="sos"), rng.standard_normal(n))
+                parts.append(0.35 * noise * np.exp(-tt * 60))
+            for sig in parts:
+                m = min(n, total - i)
+                y[i:i + m] += sig[:m]
+        return np.stack([y, y], 1) * 0.4 * gain
+
+    p1 = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]]
+    p2 = [[50, 53, 57], [46, 50, 53], [53, 57, 60], [48, 52, 55]]
+
+    def both(a, b):
+        n = min(len(a), len(b))
+        return a[:n] + b[:n]
+
+    y = np.concatenate([pads(p1, 4, 0.6), both(pads(p1, 8, 1.0), drums(8, 0.8)), both(pads(p2, 8, 1.4), drums(8, 1.6)),
+                        both(pads(p1, 8, 1.0), drums(8, 0.8)), both(pads(p2, 8, 1.4), drums(8, 1.6)), pads(p1, 4, 0.6)])
+    if pickup_beats:
+        y = np.concatenate([np.zeros((int(pickup_beats * beat * sr), 2)), y])
+    return y / np.abs(y).max() * 0.8, sr
+
+
+def test_round5() -> None:
+    import tempfile
+
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import songmap
+
+    folder = Path(tempfile.mkdtemp())
+    for pickup in (0, 1):
+        y, sr = _synth_song(110.0, pickup)
+        path = folder / f"song{pickup}.wav"
+        wavfile.write(str(path), sr, y.astype("float32"))
+        m = songmap.analyze(path)
+        assert abs(m["tempo"]["bpm"] - 110) < 0.5 and m["bars"] == 40, m
+        assert m["form"] == "A A' B A' B A", m["form"]
+        assert [s["bars"] for s in m["sections"]] == [[1, 4], [5, 12], [13, 20], [21, 28], [29, 36], [37, 40]], m["sections"]
+        assert abs(m["pickup_s"] - pickup * 60 / 110) < 0.06, m["pickup_s"]
+        ranks: dict[str, int] = {}
+        for sec in m["sections"]:
+            ranks[sec["label"]] = min(ranks.get(sec["label"], 99), sec["energy_rank"])
+        assert ranks["B"] == 1 and ranks["A"] > ranks["A'"], ranks  # the chorus is the loudest, the intro the quietest
+        assert m["key"]["key"] in ("C major", "A minor", "F major", "D minor"), m["key"]
+    silent = folder / "pads.wav"
+    wavfile.write(str(silent), 48000, (_synth_song()[0][:48000 * 8] * 0).astype("float32"))
+    try:
+        songmap.analyze(silent)
+        raise AssertionError("no pulse, no bars")
+    except ValueError:
+        pass
+
+    # drum fills: the patterns
+    from cubase_ai_bridge.fills import GM, fill_notes
+
+    sn = fill_notes("snare", 1.0, GM)
+    assert [(t, k) for t, _, k, _ in sn] == [(0.0, 38), (0.25, 38), (0.5, 38), (0.75, 38)] and [v for *_, v in sn] == [70, 87, 103, 120]
+    assert [k for _, _, k, _ in fill_notes("toms", 1.0, GM)] == [50, 47, 45, 43]
+    assert [k for _, _, k, _ in fill_notes("toms", 2.0, GM)] == [50, 50, 47, 47, 45, 45, 43, 43]
+    b = fill_notes("build", 2.0, GM, 60, 127)
+    assert [t for t, *_ in b] == [0.0, 0.5, 1.0, 1.25, 1.5, 1.75] and b[0][3] == 60 and b[-1][3] == 127
+    assert all(t + ln <= 2.0 + 1e-9 for t, ln, _, _ in b) and fill_notes("stop", 2.0, GM) == []
+
+    # audio quantize: a loose 16th-note loop onto the grid, length and level kept
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge.audioedit import grid_error_ms, quantize_slices
+
+    sr, step = 48000, 60 / 120 / 4
+    rng = np.random.default_rng(1)
+    n = int(4 * 4 * 60 / 120 * sr)
+    y = np.zeros(n)
+    for k in range(32):
+        t = k * step + (rng.uniform(-0.025, 0.025) if k else 0.0)
+        i, m = int(t * sr), int(0.05 * sr)
+        hit = sg.sosfilt(sg.butter(4, 6000, btype="highpass", fs=sr, output="sos"), rng.standard_normal(m))
+        y[i:i + m] += (hit * np.exp(-np.arange(m) / sr * 70) * (0.6 if k % 4 == 0 else 0.3))[:max(0, min(m, n - i))]
+    x = np.stack([y, y], 1)
+    grid = [k * step for k in range(int(n / sr / step) + 1)]
+    out, info = quantize_slices(x, sr, grid, 100, 0.5)
+    assert out.shape == x.shape and info["onsets"] == 32 and info["moved"] >= 25, info
+    assert info["grid_error_ms"][0] > 8 and info["grid_error_ms"][1] < 2, info
+    half = quantize_slices(x, sr, grid, 50, 0.5)[1]["grid_error_ms"][1]
+    assert info["grid_error_ms"][1] < half < info["grid_error_ms"][0], half
+    assert abs(float(np.sqrt((out ** 2).mean())) / float(np.sqrt((x ** 2).mean())) - 1) < 0.05  # no energy added
+    assert grid_error_ms([0.01, 0.124], [0.0, 0.125], 0.06) == 5.5
+
+    # to_key: key names and the shortest shift, across modes through the relative major
+    from cubase_ai_bridge.audioedit import AudioEditError, key_shift, parse_key
+
+    assert [parse_key(k) for k in ("A minor", "Am", "F# major", "Bb", "Ebm", "db major", "g#min")] == [
+        (9, "minor"), (9, "minor"), (6, "major"), (10, "major"), (3, "minor"), (1, "major"), (8, "minor")]
+    assert key_shift(0, "major", 9, "minor") == 0 and key_shift(0, "major", 4, "minor") == -5
+    assert key_shift(2, "major", 0, "major") == -2 and key_shift(0, "major", 6, "major") == -6
+    try:
+        parse_key("H dur")
+        raise AssertionError("bad key")
+    except AudioEditError:
+        pass
+
+    # song map letters: silence is no section
+    from cubase_ai_bridge.songmap import letters
+
+    one = {"chroma": np.eye(12)[0], "timbre": np.ones(10), "lufs": -20.0}
+    assert letters([one, {**one, "lufs": None}, one]) == ["A", "-", "A"]
+
+    # transition effects: risers swell into their end, impacts and downlifters fall from their start
+    from cubase_ai_bridge.fxgen import KINDS, make
+
+    for kind in KINDS:
+        fx = make(kind, 2.0)
+        q = len(fx) // 4
+        rms = [float(np.sqrt((fx[i * q:(i + 1) * q] ** 2).mean())) for i in range(4)]
+        assert fx.shape == (96000, 2) and abs(float(np.abs(fx).max()) - 0.7) < 1e-6, kind
+        assert (rms[3] > 3 * rms[0]) if kind in ("riser", "reverse_cymbal") else (rms[0] > 3 * rms[3]), (kind, rms)
+    tail = np.abs(make("riser", 1.0)[-240:]).max(axis=1)
+    assert tail[-1] < 1e-3 and tail[-1] <= tail[0]  # faded to silence on the downbeat: no click
+
+    # song against a reference: the main section, its lift, the spread, the findings
+    from cubase_ai_bridge.songcompare import compare, main_letter
+
+    def sec(label, bars, lufs, cent=1000):
+        return {"label": label, "bars": bars, "length_bars": bars[1] - bars[0] + 1, "lufs": lufs, "centroid_hz": cent}
+
+    ref = {"form": "A B C B", "bars": 32, "tempo": {"bpm": 120}, "key": {"key": "A minor"}, "song_lufs": -14.0,
+           "sections": [sec("A", [1, 8], -24.0, 600), sec("B", [9, 16], -17.0, 900), sec("C", [17, 24], -11.0, 1800),
+                        sec("C", [25, 32], -11.0, 1800)]}
+    flat = {**ref, "song_lufs": -14.0, "sections": [sec("A", [1, 8], -15.0), sec("B", [9, 16], -14.5),
+                                                    sec("C", [17, 24], -14.0), sec("C", [25, 32], -14.0)]}
+    assert main_letter(ref["sections"]) == "C" and main_letter([sec("A", [1, 4], None), sec("B'", [5, 8], -9.0)]) == "B"
+    out = compare(flat, ref)
+    assert out["reference"]["lift_lu"] == 6.0 and out["this_song"]["lift_lu"] == 0.5 and out["reference"]["span_lu"] == 13.0
+    text = " | ".join(out["findings"])
+    for want in ("lifts +0.5 LU", "spread 1.0 LU", "changes brightness more"):
+        assert want in text, (want, text)
+    assert compare(ref, ref)["findings"] == ["no big difference in form or dynamics"]
+
+    # MIDI double / thin
+    from cubase_ai_bridge.midiedit import thin_notes, transform
+
+    hats = [{"start": i * 240, "end": i * 240 + 100, "key": 42, "vel": 100 if i % 2 == 0 else 50, "channel": 0} for i in range(8)]
+    assert [n["start"] for n in thin_notes(hats, {"keep": "beats"})] == [0, 480, 960, 1440]
+    assert [n["start"] for n in thin_notes(hats, {"keep": "offbeats"})] == [240, 720, 1200, 1680]
+    assert [n["start"] for n in thin_notes(hats, {"keep": "every", "n": 4})] == [0, 960]
+    assert len(thin_notes(hats, {"min_velocity": 60})) == 4
+    chord = [{"start": 0, "end": 480, "key": k, "vel": 80, "channel": 0} for k in (57, 60, 64)]
+    assert [n["start"] for n in thin_notes(chord + hats[1:2], {"keep": "every", "n": 2})] == [0, 0, 0]  # a chord counts once
+    doubled = transform(chord, double=[12, -12])
+    assert sorted(n["key"] for n in doubled) == [45, 48, 52, 57, 60, 64, 69, 72, 76] and min(n["vel"] for n in doubled) == 68
+    assert len(transform(chord, double=[12, 0])) == 6
+
+    # tune: a detuned A minor line onto the scale
+    from cubase_ai_bridge.audioedit import nearest_in_scale, tune_notes
+
+    assert nearest_in_scale(60.4, 9, (0, 2, 3, 5, 7, 8, 10)) == 60 and nearest_in_scale(61.4, 9, (0, 2, 3, 5, 7, 8, 10)) == 62
+    sr = 48000
+    parts, ph0 = [], 0.0
+    for k, c in zip([57, 60, 64, 62, 60, 59, 57], [-35, 30, 40, -25, 20, -40, 35]):
+        tt = np.arange(int(0.4 * sr)) / sr
+        ph = ph0 + 2 * np.pi * np.cumsum(440 * 2 ** ((k + c / 100 - 69) / 12) * (1 + 0.003 * np.sin(2 * np.pi * 5 * tt))) / sr
+        ph0 = ph[-1]
+        parts.append(sum((0.6 ** h) * np.sin((h + 1) * ph) for h in range(5)) * np.minimum(1, tt * 30) * np.minimum(1, (0.4 - tt) * 30))
+    line = np.concatenate(parts) * 0.3
+    tuned, info = tune_notes(np.stack([line, line], 1), sr, "A minor", 100)
+    assert info["notes"] == 7 and info["shifted"] == 7 and info["mean_cents_off"][0] > 25 and info["mean_cents_off"][1] < 5, info
+    assert tuned.shape == (len(line), 2)
+
+    # volume riding: gains toward the median, limited, held through rests; the spread they leave
+    from cubase_ai_bridge.rider import ride_gains, spread, step_loudness
+
+    loud = [-10.0, -20.0, None, -14.0, -30.0, -12.0]
+    g, goal = ride_gains(loud, None, 6.0)
+    assert goal == -14.0 and len(g) == 6 and max(g) <= 6 and min(g) >= -6, (g, goal)
+    raw_hold = ride_gains([-10.0, None, None], -14.0, 6.0)[0]
+    assert raw_hold == [-4.0, -4.0, -4.0]  # held through the rest
+    assert ride_gains([None, None], None, 6.0) == ([0.0, 0.0], None)
+    assert spread([-10.0, -20.0]) == 5.0 and spread([-10.0, None]) is None
+    sr = 48000
+    tt = np.arange(sr) / sr
+    two = np.concatenate([0.5 * np.sin(2 * np.pi * 440 * tt), 0.05 * np.sin(2 * np.pi * 440 * tt)])
+    lv = step_loudness(np.stack([two, two], 1), sr, [0.5, 1.5])
+    assert abs((lv[0] - lv[1]) - 20.0) < 0.5, lv
+
+    # delivery README
+    from cubase_ai_bridge.deliver import readme
+
+    text = readme({"project": "Song", "made": "2026-12-02 18:00", "bars": [1, 40], "length_s": 87.3, "tempo_bpm": 110.0,
+                   "time_signature": "4/4", "key": "A minor", "mix": {"lufs": -14.0, "true_peak_dbtp": -1.1},
+                   "form": "A B A", "sections": [{"label": "A", "bars": [1, 8], "lufs": -18.0},
+                                                 {"label": "-", "bars": [9, 12], "lufs": None}],
+                   "chords": [{"bar": 1, "chord": "Am"}, {"bar": 2, "chord": "F"}],
+                   "files": [{"file": "Song_mix.wav", "what": "混音"}, {"file": "说明.md"}],
+                   "master": {"target_lufs": -14, "ceiling_dbtp": -1, "ok": True, "passes": 2},
+                   "stems_note": "分轨导出时旁通了总输出上的插件（Limiter），混音文件里有"})
+    for want in ("# Song", "| 速度 | 110.0 BPM |", "| 调性 | A minor |", "-14.0 LUFS，真峰值 -1.1 dBTP", "| - | 9–12 | 静音 |",
+                 "1:Am 2:F", "- `Song_mix.wav`：混音", "达到（2 轮）", "旁通了总输出上的插件"):
+        assert want in text, (want, text)
+    print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
+          "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin; tune; volume riding; delivery README)")
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0
