@@ -766,6 +766,41 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_sync_delay",
+        description=(
+            "Puts a delay (or a reverb's pre-delay) in time with the song: note = '1/8.' (dotted), '1/4', '1/8T' "
+            "(triplet) ... on the track's delay / reverb insert (the first one, or `insert` by slot or name) - "
+            "through the plug-in's own tempo sync where it has one (Steinberg StereoDelay / PingPongDelay / "
+            "MonoDelay, ValhallaDelay), else as milliseconds at the project tempo on its delay-time / pre-delay "
+            "parameter; right_note for a second (right) delay; feedback_pct / mix_pct too. Every value read back. "
+            "Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": _CHANNEL,
+            "note": {"type": "string", "default": "1/8."},
+            "right_note": {"type": "string"},
+            "insert": {"type": ["integer", "string"]},
+            "feedback_pct": {"type": "number", "minimum": 0, "maximum": 100},
+            "mix_pct": {"type": "number", "minimum": 0, "maximum": 100},
+            "bar": {"type": "integer", "minimum": 1, "default": 1, "description": "Where the tempo is read."},
+        }, ["track"]),
+    ),
+    Tool(
+        name="cubase_click_track",
+        description=(
+            "Renders a click track along the project's tempo track and signatures (tempo changes, ramps, a followed "
+            "tempo map) for from_bar..to_bar (default: to the last event): 1500 Hz on each bar's first beat, 1000 Hz "
+            "on the others (accent_db), onto a new audio track (name, default 'Click'). For stems someone records "
+            "to, or to hear a followed tempo against the playing. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "from_bar": {"type": "integer", "minimum": 1, "default": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "name": {"type": "string", "default": "Click"},
+            "accent_db": {"type": "number", "minimum": 0, "maximum": 24, "default": 6},
+        }),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1284,7 +1319,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "({attack_db, sustain_db}, each -12..12), saturate (drive_db, or {drive_db, type: tape | tube | hard}: "
             "level kept), reverse_reverb (seconds, default 1.5: a swell that ends where the sound starts - placed "
             "that much earlier), concert_pitch (A4 to tune to, default 440: the audio's own tuning found from its "
-            "spectral peaks and shifted onto it, e.g. a sample at A = 432). pitch also takes {semitones, formant: "
+            "spectral peaks and shifted onto it, e.g. a sample at A = 432), loudness (target LUFS: the event's gain "
+            "set so it measures that - takes / samples brought to one level). pitch also takes {semitones, formant: "
             "true} (the voice's colour kept); harmony keeps "
             "the formants unless formant=false. harmony, double and reverse_reverb go to a new track unless "
             "replace=true. The "
@@ -1773,7 +1809,7 @@ PROJECT_TOOLS = {
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
-    "cubase_chords_from_audio",
+    "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track",
 }
 
 
@@ -1919,6 +1955,16 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_sync_delay":
+            from cubase_ai_bridge.delaysync import DelaySyncOps
+
+            keys = ("note", "insert", "right_note", "feedback_pct", "mix_pct", "bar")
+            return DelaySyncOps(pm).run(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_click_track":
+            from cubase_ai_bridge.click import ClickOps
+
+            return ClickOps(pm).run(int(args.get("from_bar", 1)), args.get("to_bar"), str(args.get("name", "Click")),
+                                    float(args.get("accent_db", 6)))
         if name == "cubase_chords_from_audio":
             from cubase_ai_bridge.audiochords import AudioChordsOps
 

@@ -4559,11 +4559,60 @@ def test_round14() -> None:
     print("  round 14 OK (follow ducking, chord progression from bars, quantize to a track)")
 
 
+
+def test_round15() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import click as CK
+    from cubase_ai_bridge import delaysync as DS
+    from cubase_ai_bridge.analysis import loudness
+    from cubase_ai_bridge.arrangement import TempoMap
+    from cubase_ai_bridge.audioedit import AudioEditError, process
+
+    # note values in ms at a tempo, and the plug-ins' own option texts
+    assert round(DS.note_ms("1/4", 120), 3) == 500.0 and round(DS.note_ms("1/8.", 120), 3) == 375.0
+    assert round(DS.note_ms("1/8T", 120), 3) == 166.667 and round(DS.note_ms("1/16", 90), 2) == 166.67
+    assert DS.steinberg_option("1/8.") == "1 / 8 D" and DS.steinberg_option("1/4T") == "1 / 4 T"
+    assert DS.steinberg_option("1/2") == "1 / 2" and DS.valhalla_options("1/16D") == ("Dotted", "1/16")
+    for bad in ("1/3", "8th", "1/8x"):
+        try:
+            DS.parse_note(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+
+    # a click along a tempo change: beats where the map puts them, the bar's first beat higher
+    tm = TempoMap([(0, 120), (4 * 1920, 90)])
+    beats = CK.beat_ticks(tm, 1, 6)
+    assert len(beats) == 24 and [b for _, b in beats[:5]] == [True, False, False, False, True]
+    y = CK.render(tm, beats, 48000)
+    t16 = tm.ticks_to_seconds(beats[16][0]) - tm.ticks_to_seconds(beats[0][0])
+    assert abs(t16 - 8.0) < 1e-6  # four bars of 4/4 at 120
+    assert abs((tm.ticks_to_seconds(beats[17][0]) - tm.ticks_to_seconds(beats[16][0])) - 60 / 90) < 1e-6
+    a = int(round(t16 * 48000))
+    seg = y[a:a + 1200, 0]
+    spec = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
+    f = np.fft.rfftfreq(len(seg), 1 / 48000)
+    assert abs(f[int(np.argmax(spec))] - 1500) < 60, "bar 5's first beat is the high blip"
+
+    # loudness: an event brought to a target LUFS
+    t = np.arange(48000 * 3) / 48000
+    x = np.stack([0.05 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1)
+    out, done = process(x, 48000, [{"loudness": -18}])
+    assert abs(loudness(out, 48000)["integrated_lufs"] + 18) < 0.2 and done[0].startswith("loudness"), done
+    try:
+        process(x, 48000, [{"loudness": -2}])
+        raise AssertionError("out of range")
+    except AudioEditError:
+        pass
+    print("  round 15 OK (delay sync note values, click track, event loudness)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

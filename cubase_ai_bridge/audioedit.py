@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
                "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
                "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms",
-               "width", "mono_bass", "transient", "saturate", "reverse_reverb", "concert_pitch")
+               "width", "mono_bass", "transient", "saturate", "reverse_reverb", "concert_pitch", "loudness")
 NEW_TRACK_OPS = ("harmony", "double", "reverse_reverb")  # a part to go beside the original: a new track unless replace=true
 ACTIONS = ("fade", "split", "delete", "process", "split_silence")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
@@ -612,6 +612,18 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                     done.append(f"reverse reverb: a {secs:g} s swell into the sound, starting {info['lead_s']} s earlier")
             except SH.ShapingError as e:
                 raise AudioEditError(str(e)) from None
+        elif name == "loudness":
+            from cubase_ai_bridge.analysis import loudness as measure_loudness
+
+            target = float(value)
+            if not -40 <= target <= -5:
+                raise AudioEditError("loudness is the target LUFS, -40..-5 (e.g. -18 for a vocal take)")
+            before = measure_loudness(y, rate)["integrated_lufs"]
+            if before is None or not math.isfinite(before):
+                raise AudioEditError("loudness: the event is too short or silent to measure")
+            y = y * 10 ** ((target - before) / 20)
+            after = measure_loudness(y, rate)["integrated_lufs"]
+            done.append(f"loudness {before:.1f} -> {after:.1f} LUFS ({target - before:+.1f} dB)")
         elif name == "concert_pitch":
             from cubase_ai_bridge.shaping import detect_tuning
 

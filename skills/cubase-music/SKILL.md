@@ -58,7 +58,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 6. **Mix.** `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a
    plan in LUFS: `cubase_balance`. Pan, filters, EQ, sends with the channel tools; a chain that works on one track
    onto others: `cubase_fx_chain`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
-   `cubase_create_bus`, routing to existing ones with `cubase_set_routing`. A vocal that jumps in level:
+   `cubase_create_bus`, routing to existing ones with `cubase_set_routing`; delays and pre-delays in time:
+   `cubase_sync_delay note='1/8.'`. A vocal that jumps in level:
    `cubase_ride_volume`. Pumping:
    `cubase_write_automation duck={trigger: kick track}`; a pad that should step back while the vocal sings:
    `duck={trigger: vocal, mode: 'follow', from: 0, to: -4}` on its volume (a plug-in side-chain needs its switch clicked once in the
