@@ -80,7 +80,7 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deplosive`, `deess`, `breaths`. Several takes of one part:
    `cubase_comp_takes` (best take per phrase onto a comp track). A vocal to thicken: `harmony` (a third up / down in the
    key) and `double`, each onto a new track. Tone: `width`, `mono_bass`, `transient`, `saturate`, `reverse_reverb`
-   (a swell into a phrase), `pitch {semitones, formant: true}` for voices, `formant` alone for a voice's size. A recording played without a click:
+   (a swell into a phrase), `pitch {semitones, formant: true}` for voices, `formant` alone for a voice's size. How tight a take sits (grid, kick, swing): `cubase_timing_check`, then the fix it names. A recording played without a click:
    `cubase_follow_tempo` first, then the MIDI around it lines up. A sample tuned off 440: `concert_pitch`. A
    recording with mains hum: `dehum`. Lo-fi tape feel: `wobble`; rhythmic chops of a pad: `pattern_gate`; a part
    that should move in the stereo field with the song: `autopan`.

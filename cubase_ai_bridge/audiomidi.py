@@ -139,8 +139,11 @@ BANDS = {"low": (None, 150.0), "mid": (150.0, 4000.0), "high": (5000.0, None), "
 
 
 def onsets(x: Any, rate: int, band: str = "low", min_gap_s: float = 0.06) -> list[float]:
-    """Hit times (s) in a mono / multichannel signal: the band's 5 ms energy envelope, its rises above a threshold
-    (mean + 1.5 sd of the rises), at least min_gap_s apart. band: low (kick), mid, high (hats), all."""
+    """Hit times (s) in a mono / multichannel signal, band: low (kick), mid, high (hats), all. Two stages: found on
+    the band's 20 ms centred energy envelope (a 5 ms one rises with every period of a bass note or a kick's sweep -
+    one 55 Hz note became five onsets, and quantizing cut it at each), where it rises by more than 0.15 x its largest
+    rise and to 1.5 x its level 20 ms before, at least min_gap_s apart; then each placed on the steepest rise of a
+    2 ms envelope within 15 ms (the smooth envelope is up to 10 ms off)."""
     np = _np()
     from scipy import signal
 
@@ -156,21 +159,30 @@ def onsets(x: Any, rate: int, band: str = "low", min_gap_s: float = 0.06) -> lis
         sos = signal.butter(4, lo, btype="highpass", fs=rate, output="sos")
     else:
         sos = None
-    y = signal.sosfilt(sos, mono) if sos is not None else mono
-    hop = max(1, int(rate * 0.005))
+    y = signal.sosfiltfilt(sos, mono) if sos is not None else mono  # zero phase: the band's attack not delayed
+    sq = y * y
+    hop, w = max(1, int(rate * 0.005)), max(1, int(rate * 0.02))
     n = len(y) // hop
-    if n < 3:
+    if n < 6:
         return []
-    env = np.sqrt(np.mean(y[:n * hop].reshape(n, hop) ** 2, axis=1))
+    env = np.sqrt(np.convolve(sq, np.ones(w) / w, mode="same")[hop // 2::hop][:n])
     # linear energy rises (silence before the start): loud hits stand out, leakage in a quiet band does not
     rise = np.maximum(0, np.diff(env, prepend=0.0))
-    thr = 0.15 * float(np.max(rise)) if len(rise) else 0.0
-    hits: list[float] = []
+    thr = 0.15 * float(np.max(rise))
+    before = np.concatenate([np.zeros(4), env[:-4]])
+    coarse: list[float] = []
     for k in range(0, n - 1):
-        if rise[k] > thr and rise[k] >= (rise[k - 1] if k else 0) and rise[k] >= rise[k + 1]:
+        if (rise[k] > thr and rise[k] >= (rise[k - 1] if k else 0) and rise[k] >= rise[k + 1]
+                and env[k] > 1.5 * before[k]):
             t = k * hop / rate
-            if not hits or t - hits[-1] >= min_gap_s:
-                hits.append(t)
+            if not coarse or t - coarse[-1] >= min_gap_s:
+                coarse.append(t)
+    f = max(1, int(rate * 0.002))
+    fine = np.sqrt(np.convolve(sq, np.ones(f) / f, mode="full")[:len(sq)])
+    hits: list[float] = []
+    for t in coarse:
+        a, b = max(1, int((t - 0.015) * rate)), min(len(fine) - 1, int((t + 0.015) * rate))
+        hits.append(max(0.0, (a + int(np.argmax(np.diff(fine[a - 1:b])))) / rate - 0.001) if b > a else t)
     return hits
 
 
