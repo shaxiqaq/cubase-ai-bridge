@@ -504,7 +504,8 @@ class ComposeOps:
               repeat: int = 1, velocity: int | None = None, play_chords: bool = True, new_track: str | None = None, instrument: str | None = None,
               verify: bool = True, dry_run: bool = False, file: str | None = None,
               controllers: list[dict[str, Any]] | None = None, sustain: Any = None, midi_file: str | None = None,
-              midi_track: Any = None, midi_bars: Any = None, bass_follow: str | None = None) -> dict[str, Any]:
+              midi_track: Any = None, midi_bars: Any = None, bass_follow: str | None = None,
+              counter_to: str | None = None, counter_above: bool = False) -> dict[str, Any]:
         if bar < 1:
             raise self.Error("bar starts at 1")
         follow_info = None
@@ -515,6 +516,16 @@ class ComposeOps:
                 raise self.Error("bass_follow writes the bass itself: leave bass out")
             got_bass, follow_info = self._kick_bass(bass_follow, bar, chords, repeat, bass_octave, velocity)
             notes = list(notes or []) + got_bass
+            play_chords = False
+            repeat = 1
+        counter_info = None
+        if counter_to:
+            if not chords:
+                raise self.Error("counter_to writes a line against the melody over chords: give chords")
+            if bass_follow:
+                raise self.Error("counter_to and bass_follow are two parts: write them one after the other")
+            got_line, counter_info = self._counter(counter_to, bar, chords, repeat, counter_above, velocity)
+            notes = list(notes or []) + got_line
             play_chords = False
             repeat = 1
         taken, file_events, length_q = None, [], None
@@ -594,6 +605,8 @@ class ComposeOps:
         result = self._report(plan, tempo, bar, target["name"], file)
         if follow_info:
             result["bass_follow"] = follow_info
+        if counter_info:
+            result["counter_melody"] = counter_info
         result["steps"] = steps_done
         result["tempo_map"] = tempo_source
         if lanes:
@@ -613,6 +626,37 @@ class ComposeOps:
         result["took_s"] = round(time.monotonic() - t0, 1)
         result["ok"] = result.get("verified", True) is not False
         return result
+
+    def _counter(self, source: str, bar: int, chords: Any, repeat: int, above: bool,
+                 velocity: int | None) -> tuple[list[list[Any]], dict[str, Any]]:
+        """A counter-melody to the notes of `source` (a MIDI / instrument track) from `bar` over the progression."""
+        from cubase_ai_bridge.counter import CounterError, counter_line
+
+        self.pm.guard_single_project()
+        ops = self.pm._ops()
+        tempo, _ = self.arr.tempo_map(ops)
+        start = tempo.bar_start(bar)
+        entry = tempo._bar_entry(start)
+        bar_q = entry[2] * 4 / entry[3]
+        try:
+            total_q = sum(c["length"] for c in parse_progression(chords, bar_q)) * max(1, int(repeat))
+        except ComposeError as e:
+            raise self.Error(str(e)) from None
+        end = start + round(total_q * PPQ)
+        ch = self._find(self._mixer(ops), source)
+        if ch is None:
+            raise self.Error(f"counter_to: no track {source!r}")
+        if ch["type"] == "audio":
+            raise self.Error(f"counter_to: {ch['name']!r} is audio - turn the melody into MIDI first "
+                             "(cubase_audio_to_midi), then write against that")
+        content = self.arr.track_content(ops, ch["name"], with_parts=False)
+        melody = [((n["start"] - start) / PPQ, (n["end"] - n["start"]) / PPQ, n["key"], n.get("vel", 96))
+                  for n in content["notes"] if start <= n["start"] < end]
+        try:
+            line, info = counter_line(melody, chords, total_q, bar_q, above, velocity)
+        except CounterError as e:
+            raise self.Error(str(e)) from None
+        return line, {"against": ch["name"], "melody_notes": len(melody), **info}
 
     def _kick_bass(self, source: str, bar: int, chords: Any, repeat: int, bass_octave: int,
                    velocity: int | None) -> tuple[list[list[Any]], dict[str, Any]]:

@@ -4869,11 +4869,62 @@ def test_round18() -> None:
     print("  round 18 OK (hum and buzz notched out, voices / pads / basses left alone; wow and flutter; pattern gate)")
 
 
+
+def test_round19() -> None:
+    from cubase_ai_bridge.compose import parse_chord, pitch
+    from cubase_ai_bridge.counter import CounterError, _held, counter_line
+
+    mel = [("E4", 0, 1), ("D4", 1, 0.5), ("C4", 1.5, 0.5), ("E4", 2, 1), ("F4", 4, 3),
+           ("E4", 8, 0.5), ("G4", 8.5, 0.5), ("E4", 9, 0.5), ("C4", 9.5, 0.5), ("D4", 10, 1), ("E4", 11, 1), ("D4", 12, 2)]
+    melody = [(s, length, pitch(n), 96) for n, s, length in mel]
+    melody += [(s + 16, length, k, v) for s, length, k, v in melody]
+
+    def check(chords: str, above: bool) -> list[list[Any]]:
+        notes, info = counter_line(melody, chords, 32, 4, above=above)
+        names = chords.split()
+        starts = {n[1]: n for n in notes}
+        prev = None
+        for i in range(8):
+            ch = parse_chord(names[i % 4])
+            k = starts[4.0 * i][0]
+            pcs = {(ch["root"] + j) % 12 for j in ch["intervals"]}
+            assert k % 12 in pcs, (chords, i, k)  # a chord tone on every chord
+            m = _held(melody, 4.0 * i)
+            if m is not None:
+                assert (k > m) if above else (k < m), (chords, i, k, m)  # never crossing, no unison
+                assert abs(k - m) % 12 not in (1, 11), (chords, i, k, m)
+            if prev is not None and m is not None and prev[1] is not None:
+                same = (prev[1] - prev[0]) % 12 == (m - k) % 12 and (m - k) % 12 in (0, 7)
+                assert not (same and (m - prev[1]) * (k - prev[0]) > 0), "parallel fifths / octaves"
+            prev = (k, m)
+        for k, s, length, v in notes:  # passing notes never a second / octave against a held melody note
+            m = _held(melody, s)
+            if s not in (4.0 * i for i in range(8)) and m is not None:
+                assert abs(k - m) % 12 not in (0, 1, 11), (s, k, m)
+        line = [n[0] for n in notes]
+        assert sum(abs(b - a) for a, b in zip(line, line[1:])) / (len(line) - 1) <= 3.0, line  # smooth
+        assert info["passing_notes"] >= 3, info  # it moves where the melody rests / holds
+        assert all(0.5 <= n[2] <= 4 for n in notes)
+        return notes
+
+    check("Am F C G", False)
+    check("Am F C G", True)
+    jazz = check("Dm7 G7 Cmaj7 A7", False)
+    # ii-V-I: the guide-tone line - seventh of Dm7 (C) to third of G7 (B) to seventh of Cmaj7 (B)
+    assert [jazz_n[0] % 12 for jazz_n in jazz if jazz_n[1] in (0.0, 4.0, 8.0)] == [0, 11, 11], jazz
+    try:
+        counter_line([], "Am F", 8, 4)
+        raise AssertionError("empty melody")
+    except CounterError:
+        pass
+    print("  round 19 OK (counter-melody: chord tones, no crossing / clashes / parallels, smooth, guide tones)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
