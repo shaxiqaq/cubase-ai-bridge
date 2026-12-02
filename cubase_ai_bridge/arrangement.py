@@ -564,6 +564,9 @@ def summarize(dp: DawProject | None, midi: dict[str, Any] | None, tempo: TempoMa
 
 # ------------------------------------------------------------ Cubase side --
 
+PICKER_WAIT_S = 20.0
+
+
 class ArrangementOps:
     STEADY_S = 1.0         # an export counts as written once its size stays put this long
     LOCATE_WAIT_S = 0.15   # Cubase moves the cursor ~50 ms after a locate command; longer = it did not move
@@ -610,12 +613,17 @@ class ArrangementOps:
                     return d
             return None
 
-        picker = self.desk.wait_for(first, 8.0)
+        picker = self.desk.wait_for(first, PICKER_WAIT_S)  # under load (a big project) the picker takes its time
         if picker is not None and not picker.standard:
             self.desk.post_click(self.desk.find_button(picker, *OK))
             self.desk.wait_for(lambda: all(d.hwnd != picker.hwnd for d in self.desk.dialogs()), 3.0)
             return None
         if picker is None:
+            late = self.desk.wait_for(first, 2.0)
+            if late is not None and late.standard:  # it came after all: cancel it, it would block what follows
+                cancel = self.desk.find_button(late, "取消", "Cancel")
+                if cancel:
+                    self.desk.post_click(cancel)
             d = self.pm._dialog()
             raise self.pm._pending(d, why) if d else self.Error(f"{why}: Cubase did not open its save picker")
         edit = self.desk.child_edit(picker.hwnd, 1001) or self.desk.child_edit(picker.hwnd)

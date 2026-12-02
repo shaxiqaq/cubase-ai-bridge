@@ -894,6 +894,11 @@ class AutomationOps:
         trig = ComposeOps(self.pm)._find(mixer, str(spec["trigger"]))
         if trig is None:
             raise AutomationError(f"duck trigger: no track {spec['trigger']!r}")
+        mode = str(spec.get("mode", "hits"))
+        if mode not in ("hits", "follow"):
+            raise AutomationError("duck mode is 'hits' (a dip at every hit / note) or 'follow' (the trigger's level)")
+        if mode == "follow":
+            return follow_points(self._trigger_envelope(ops, trig, start, end), spec, tempo, start, end)
         if trig["type"] == "audio":  # hits detected in its audio (band: low for a kick, high for hats)
             from cubase_ai_bridge.audiomidi import BANDS, AudioMidiOps
 
@@ -914,6 +919,33 @@ class AutomationOps:
             hits = sorted({round(n["start"]) for n in content["notes"]
                            if start <= n["start"] < end and (keys is None or n["key"] in want)})
         return duck_points(hits, spec, tempo, start, end)
+
+    def _trigger_envelope(self, ops: Any, trig: dict[str, Any], start: int, end: int) -> list[tuple[int, float]]:
+        """The trigger's level over [start, end) every 50 ms as (tick, dB): an audio track's 10 ms RMS (the louder
+        channel) smoothed 20 ms up / 200 ms down; a note track's notes as 0 dB while one sounds, -100 between."""
+        from cubase_ai_bridge.analysis import _libs
+
+        np = _libs()[0]
+        tempo, _ = self.arr.tempo_map(ops)
+        s0, s1 = tempo.ticks_to_seconds(start), tempo.ticks_to_seconds(end)
+        grid = np.arange(s0, s1, 0.05)
+        if trig["type"] == "audio":
+            from cubase_ai_bridge.audiomidi import AudioMidiOps
+
+            found = AudioMidiOps(self.pm)._clip_onsets(ops, trig["name"], start, end, level_envelope)
+            if not found:
+                raise AutomationError(f"duck trigger {trig['name']!r} has no audio in the range")
+            secs = np.array([tempo.ticks_to_seconds(t) for t, _ in found])
+            vals = np.array([v for _, v in found])
+            order = np.argsort(secs)
+            env = np.interp(grid, secs[order], vals[order], left=-100.0, right=-100.0)
+        else:
+            content = self.arr.track_content(ops, trig["name"], with_parts=False)
+            env = np.full(len(grid), -100.0)
+            for n in content["notes"]:
+                a, b = tempo.ticks_to_seconds(n["start"]), tempo.ticks_to_seconds(n["end"])
+                env[(grid >= a) & (grid < b)] = 0.0
+        return [(round(tempo.seconds_to_ticks(float(t))), float(v)) for t, v in zip(grid, env)]
 
     def clear(self, track: str, confirm: bool = False) -> dict[str, Any]:
         """Delete all automation of one track (every parameter): the project logical editor preset 'Delete All
@@ -1000,6 +1032,56 @@ def duck_points(hits: list[int], spec: dict[str, Any], tempo: TempoMap, start: i
             recovering = (r0, rel)
     pts.append((end - 1, value_at(end - 1)))
     return [[tempo.position(t), round(v, 3)] for t, v in sorted(dict(pts).items())]
+
+
+def level_envelope(x: Any, rate: int) -> list[tuple[float, float]]:
+    """(seconds, dB) every 10 ms: the louder channel's RMS, smoothed 20 ms up and 200 ms down."""
+    from cubase_ai_bridge.analysis import _libs
+
+    np = _libs()[0]
+    hop = max(1, int(rate * 0.01))
+    m = np.abs(x).max(axis=1) if x.ndim == 2 else np.abs(x)
+    n = len(m) // hop
+    db = 20 * np.log10(np.sqrt(np.mean(m[: n * hop].reshape(n, hop) ** 2, axis=1)) + 1e-9)
+    up, down = math.exp(-0.01 / 0.02), math.exp(-0.01 / 0.2)
+    out, cur = [], -100.0
+    for k, v in enumerate(db):
+        c = up if v > cur else down
+        cur = c * cur + (1 - c) * float(v)
+        out.append((k * 0.01, cur))
+    return out
+
+
+def follow_points(env: list[tuple[int, float]], spec: dict[str, Any], tempo: TempoMap, start: int,
+                  end: int) -> list[list[Any]]:
+    """A curve following the trigger's level: at quiet_db and below the value is `from`, at loud_db and above `to`,
+    straight in between (defaults: loud = the trigger's 90th percentile, quiet = 20 dB under it). Points that change
+    the value by less than 0.2 are dropped."""
+    if not env:
+        raise AutomationError(f"no level of {spec.get('trigger')!r} in the range to follow")
+    try:
+        hi, lo = float(spec["from"]), float(spec["to"])
+    except (TypeError, ValueError):
+        raise AutomationError("duck from / to are numbers in the parameter's unit") from None
+    levels = sorted(v for _, v in env if v > -99)
+    if not levels:
+        raise AutomationError(f"{spec.get('trigger')!r} is silent in the range")
+    loud = float(spec["loud_db"]) if spec.get("loud_db") is not None else levels[int(0.9 * (len(levels) - 1))]
+    quiet = float(spec["quiet_db"]) if spec.get("quiet_db") is not None else loud - 20.0
+    if loud <= quiet:
+        raise AutomationError("duck loud_db must be above quiet_db")
+    pts: list[tuple[int, float]] = []
+    for t, v in env:
+        if not start <= t < end:
+            continue
+        frac = min(1.0, max(0.0, (v - quiet) / (loud - quiet)))
+        val = hi + (lo - hi) * frac
+        if not pts or abs(val - pts[-1][1]) >= 0.2:
+            pts.append((t, val))
+    if not pts or pts[0][0] > start:
+        pts.insert(0, (start, pts[0][1] if pts else hi))
+    pts.append((end - 1, pts[-1][1]))
+    return [[tempo.position(t), round(v, 2)] for t, v in sorted(dict(pts).items())]
 
 
 def _version(text: Any) -> tuple[int, ...]:
