@@ -3691,6 +3691,22 @@ def test_round5() -> None:
     assert info["notes"] == 7 and info["shifted"] == 7 and info["mean_cents_off"][0] > 25 and info["mean_cents_off"][1] < 5, info
     assert tuned.shape == (len(line), 2)
 
+    # volume riding: gains toward the median, limited, held through rests; the spread they leave
+    from cubase_ai_bridge.rider import ride_gains, spread, step_loudness
+
+    loud = [-10.0, -20.0, None, -14.0, -30.0, -12.0]
+    g, goal = ride_gains(loud, None, 6.0)
+    assert goal == -14.0 and len(g) == 6 and max(g) <= 6 and min(g) >= -6, (g, goal)
+    raw_hold = ride_gains([-10.0, None, None], -14.0, 6.0)[0]
+    assert raw_hold == [-4.0, -4.0, -4.0]  # held through the rest
+    assert ride_gains([None, None], None, 6.0) == ([0.0, 0.0], None)
+    assert spread([-10.0, -20.0]) == 5.0 and spread([-10.0, None]) is None
+    sr = 48000
+    tt = np.arange(sr) / sr
+    two = np.concatenate([0.5 * np.sin(2 * np.pi * 440 * tt), 0.05 * np.sin(2 * np.pi * 440 * tt)])
+    lv = step_loudness(np.stack([two, two], 1), sr, [0.5, 1.5])
+    assert abs((lv[0] - lv[1]) - 20.0) < 0.5, lv
+
     # delivery README
     from cubase_ai_bridge.deliver import readme
 
@@ -3706,7 +3722,7 @@ def test_round5() -> None:
                  "1:Am 2:F", "- `Song_mix.wav`：混音", "达到（2 轮）", "旁通了总输出上的插件"):
         assert want in text, (want, text)
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
-          "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin; tune; delivery README)")
+          "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin; tune; volume riding; delivery README)")
 
 def main() -> int:
     print("ai_bridge selftest")

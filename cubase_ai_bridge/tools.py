@@ -863,6 +863,26 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_ride_volume",
+        description=(
+            "Rides a track's level like an engineer on the fader (a vocal rider): the track exported solo over bars "
+            "start..end (its inserts kept, sends and automation read off), its loudness measured every `step` of a "
+            "bar (400 ms windows), and volume automation written around the current fader that brings each step to "
+            "target_lufs (default: the median of the passages where it plays) - within +-max_db, held through rests, "
+            "smoothed. Then exported again with the automation to report how much the level spread shrank. Writes in "
+            "real time (as long as the range plays). dry_run=true only measures and plans. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1},
+            "target_lufs": {"type": "number", "minimum": -60, "maximum": 0},
+            "max_db": {"type": "number", "minimum": 0.5, "maximum": 12, "default": 6},
+            "step": {"type": "number", "enum": [0.0625, 0.125, 0.25, 0.5], "default": 0.125},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track", "start", "end"]),
+    ),
+    Tool(
         name="cubase_read_automation",
         description=(
             "Reads the automated values of one track parameter over from_bar..to_bar (to_bar whole, default "
@@ -1436,7 +1456,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_deliver", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_deliver", "cubase_ride_volume", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1649,6 +1669,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_ride_volume":
+            from cubase_ai_bridge.rider import RiderOps
+
+            return RiderOps(pm).run(str(args["track"]), int(args["start"]), int(args["end"]), args.get("target_lufs"),
+                                    float(args.get("max_db", 6.0)), float(args.get("step", 0.125)),
+                                    bool(args.get("verify", True)), bool(args.get("dry_run", False)))
         if name == "cubase_deliver":
             from cubase_ai_bridge.deliver import DeliverOps
 
