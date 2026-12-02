@@ -1578,7 +1578,14 @@ BRIDGE_TOOLS: list[Tool] = [
             "from_bar, 'chord_track', or {chords, on: 'beats' (default: the notes on the beat) | 'all'}: notes moved to "
             "the nearest tone of the chord sounding), fold_range ([low, high] like ['E0', 'G3'] (C3 = 60) / MIDI numbers, or an "
             "instrument or voice: 'bass', 'cello', 'violin', 'flute', 'trumpet', 'guitar', 'soprano', 'tenor' ...: "
-            "notes outside moved by octaves into it, last), strum (ticks) / "
+            "notes outside moved by octaves into it, last), revoice ('smooth' | 'drop2' | 'drop3' | 'open', or {style, "
+            "keep_bass (true), keep_top, range}: the chords already there - 3+ notes starting together - laid out "
+            "again: smooth = the inversions nearest each other (a root-position block part becomes voice-led), drop2 "
+            "/ drop3 / open = the jazz-guitar / big-band / pad spreads; the bass (and with keep_top the top note) "
+            "stays), cleanup (true or {min_ticks 30, max_quarters}: first of all - doubled notes of one pitch "
+            "removed, a note still sounding when its pitch starts again cut short, blips under min_ticks dropped, "
+            "notes longer than max_quarters cut: MIDI played in or from cubase_audio_to_midi made clean), "
+            "velocity_compress (1..100 %: every velocity pulled that far toward the mean), strum (ticks) / "
             "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
             "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
             "cubase_write_midi (chords, bass, drums, notes ...). controllers / sustain (as in cubase_write_midi) "
@@ -1629,6 +1636,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "double": {"type": "array", "items": {"type": "integer", "minimum": -36, "maximum": 36}},
             "fit_chords": {"type": ["string", "object"]},
             "fold_range": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}},
+            "revoice": {"type": ["string", "object"]},
+            "cleanup": {"type": ["boolean", "object"]},
+            "velocity_compress": {"type": "number", "minimum": 1, "maximum": 100},
             "thin": {"type": "object", "properties": {"keep": {"type": "string", "enum": ["beats", "offbeats", "every"]},
                                                       "n": {"type": "integer", "minimum": 2},
                                                       "min_velocity": {"type": "integer", "minimum": 1, "maximum": 127}}},
@@ -2000,7 +2010,8 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
                     "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing",
                     "groove_from", "groove_bars", "groove_velocity", "scale", "harmonize", "velocity_ramp", "arpeggiate",
-                    "strum", "strum_direction", "double", "thin", "fit_chords", "fold_range")
+                    "strum", "strum_direction", "double", "thin", "fit_chords", "fold_range", "revoice",
+                    "cleanup", "velocity_compress")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_clear_automation":

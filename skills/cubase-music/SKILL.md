@@ -52,7 +52,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 5. **Structure.** A whole song from sections already written: `cubase_song_form` (`drop` thins an entry - an
    intro without drums). Bars: `cubase_edit_arrangement`. Single parts: `cubase_edit_event` (mute, duplicate a loop,
    move). Seams: `cubase_drum_fill` and `cubase_transition_fx` (risers into, impacts on the section starts); a
-   thinner or fuller part: `cubase_edit_midi thin` / `double`. Then `cubase_energy_map` (and
+   thinner or fuller part: `cubase_edit_midi thin` / `double`; a block-chord part in root position:
+   `revoice='smooth'` (or `drop2`); MIDI played in or converted from audio: `cleanup=true` first. Then `cubase_energy_map` (and
    `cubase_compare_song` against the reference): every section should move against the one before - fix the
    ones flagged. Done: verified, and the flags addressed or explained.
 6. **Mix.** `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a

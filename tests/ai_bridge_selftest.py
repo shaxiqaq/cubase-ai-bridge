@@ -5001,11 +5001,98 @@ def test_round20() -> None:
     print("  round 20 OK (plosive pops high-passed, the voice left alone; stereo spread plan)")
 
 
+
+def test_round21() -> None:
+    from cubase_ai_bridge.compose import ComposeError
+    from cubase_ai_bridge.midiedit import transform
+    from cubase_ai_bridge.voicing import VoicingError, chords_of, revoice
+
+    def block(chords: list[tuple[int, ...]]) -> list[dict[str, Any]]:
+        return [{"start": i * 1920, "end": (i + 1) * 1920 - 10, "key": k, "vel": 90 + j, "channel": 1}
+                for i, keys in enumerate(chords) for j, k in enumerate(keys)]
+
+    def laid(out: list[dict[str, Any]]) -> list[list[int]]:
+        return [sorted(out[i]["key"] for i in g) for g in chords_of(out)]
+
+    # root-position C Am F G over a bass: smooth keeps the bass, the pitch classes, and moves the voices far less
+    prog = [(36, 60, 64, 67), (45, 69, 72, 76), (41, 65, 69, 72), (43, 67, 71, 74)] * 2
+    src = block(prog)
+    out, info = revoice(src, "smooth")
+    got = laid(out)
+    assert [c[0] for c in got] == [p[0] for p in prog]  # the bass stays
+    assert all({k % 12 for k in c} == {k % 12 for k in p} for c, p in zip(got, prog))
+    assert info["voice_movement"][1] < info["voice_movement"][0] / 2, info
+    assert all(max(abs(a - b) for a, b in zip(x[1:], y[1:])) <= 3 for x, y in zip(got, got[1:])), got  # steps, no leaps
+    assert sorted(n["vel"] for n in out) == sorted(n["vel"] for n in src)  # velocities stay with the voices
+    # drop2 on seventh chords: the second voice from the top an octave down - Cmaj7 as C G B E over the bass
+    sev = [(36, 60, 64, 67, 71), (45, 69, 72, 76, 79), (38, 62, 65, 69, 72), (43, 67, 71, 74, 77)]
+    out, _ = revoice(block(sev), "drop2")
+    got = laid(out)
+    assert all({k % 12 for k in c} == {k % 12 for k in p} for c, p in zip(got, sev))
+    assert all(c[-1] - c[1] > 12 for c in got), got  # spread over more than an octave
+    assert got[0][1:] == [60, 67, 71, 76], got[0]  # C3 G3 B3 E4
+    for part in (src, revoice(src, "smooth")[0]):  # triads, also already close together: open triads, an octave+ wide
+        out, _ = revoice(part, "drop2")
+        assert all(c[-1] - c[1] > 12 and {k % 12 for k in c} == {k % 12 for k in p} for c, p in zip(laid(out), prog)), laid(out)
+    # keep_top: the melody note on top stays; two-note intervals and single notes are left alone
+    tops = block([(60, 64, 67, 72), (57, 60, 64, 69), (53, 57, 60, 65), (55, 59, 62, 67)])
+    out, _ = revoice(tops, "smooth", keep_bass=False, keep_top=True)
+    assert [c[-1] for c in laid(out)] == [72, 69, 65, 67]
+    line = [{"start": i * 480, "end": i * 480 + 400, "key": k, "vel": 80, "channel": 1} for i, k in enumerate((60, 62, 64))]
+    try:
+        revoice(line, "smooth")
+        raise AssertionError("no chords")
+    except VoicingError:
+        pass
+    # through transform (as cubase_edit_midi runs it), with a range
+    t = transform(src, revoice={"style": "smooth", "range": [55, 79]})
+    assert all(55 <= k <= 79 for c in laid(t) for k in c[1:]), laid(t)
+    try:
+        transform(src, revoice="bebop")
+        raise AssertionError("bad style")
+    except ComposeError:
+        pass
+    print("  round 21 OK (chords re-voiced: smooth voice leading, drop2, keep bass / top)")
+
+
+
+def test_round22() -> None:
+    from cubase_ai_bridge.compose import ComposeError
+    from cubase_ai_bridge.midiclean import cleanup, velocity_compress
+    from cubase_ai_bridge.midiedit import transform
+
+    def n(s: int, e: int, k: int, v: int = 90) -> dict[str, Any]:
+        return {"start": s, "end": e, "key": k, "vel": v, "channel": 1}
+
+    notes = [n(0, 480, 60), n(4, 300, 60, 70),  # a double: the first (longer) stays
+             n(480, 1200, 62), n(960, 1400, 62),  # an overlap: the first cut short
+             n(1500, 1510, 64),  # a blip
+             n(1920, 1920 + 480 * 40, 65),  # a stuck note
+             n(0, 480, 67), n(0, 480, 64)]  # a chord: left alone
+    out, info = cleanup(notes, max_quarters=16)
+    assert info == {"doubles": 1, "overlaps_cut": 1, "blips": 1, "stuck_cut": 1, "notes": [8, 6]}, info
+    assert [(x["start"], x["end"], x["key"]) for x in out] == [(0, 480, 60), (0, 480, 64), (0, 480, 67), (480, 959, 62),
+                                                                (960, 1400, 62), (1920, 9600, 65)], out
+    out, _ = cleanup([n(0, 245, 60, 40), n(5, 480, 60, 90)])  # a double trigger: the stronger, longer one stays
+    assert [(x["start"], x["end"], x["vel"]) for x in out] == [(5, 480, 90)], out
+    out, info = velocity_compress([n(0, 1, 60, v) for v in (30, 60, 90, 120)], 50)
+    assert [x["vel"] for x in out] == [52, 68, 82, 98] and info["range"] == [[30, 120], [52, 98]], info
+    # through transform: cleanup first (before a transpose), the compression after the velocity changes
+    t = transform(notes, transpose=12, cleanup=True, velocity_compress=100)
+    assert len(t) == 6 and {x["key"] for x in t} == {72, 74, 76, 77, 79} and len({x["vel"] for x in t}) == 1, t
+    try:
+        transform(notes, velocity_compress=0)
+        raise AssertionError("0 %")
+    except ComposeError:
+        pass
+    print("  round 22 OK (MIDI cleanup: doubles, overlaps, blips, stuck notes; velocity compression)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
