@@ -25,7 +25,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 
 1. **Frame.** `cubase_read_arrangement` (tracks, parts, tempo, signatures, markers) unless the project is empty;
    `cubase_analyze_harmony` for the key and chords already there. A reference track to follow:
-   `cubase_analyze_song chords=true` (its form, section lengths, energy and progressions) - plan from it. An empty
+   `cubase_analyze_song chords=true` (its form, section lengths, energy and progressions) - plan from it. A
+   recorded guitar / piano whose chords the MIDI should follow: `cubase_chords_from_audio` (onto the chord track). An empty
    project: `cubase_setup_song` lays tempo, tracks, named sections and a reverb bus in one call. Set tempo and time signatures first with
    `cubase_set_tempo_map`: later bar positions count with them, and audio already on linear-time tracks keeps its
    seconds when the tempo changes. Name sections with `cubase_edit_arrangement action='add_marker'`. Done: the
@@ -59,7 +60,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    onto others: `cubase_fx_chain`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
    `cubase_create_bus`, routing to existing ones with `cubase_set_routing`. A vocal that jumps in level:
    `cubase_ride_volume`. Pumping:
-   `cubase_write_automation duck={trigger: kick track}` (a plug-in side-chain needs its switch clicked once in the
+   `cubase_write_automation duck={trigger: kick track}`; a pad that should step back while the vocal sings:
+   `duck={trigger: vocal, mode: 'follow', from: 0, to: -4}` on its volume (a plug-in side-chain needs its switch clicked once in the
    plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking; masking it
    finds: `cubase_unmask` (EQ cuts on the track that yields, `pan=true` to spread pairs); before delivering:
    `cubase_mono_check stems=true` (phones, mono speakers). A harsh ring in a vocal or

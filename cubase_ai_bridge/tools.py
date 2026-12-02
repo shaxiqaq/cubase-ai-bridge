@@ -66,7 +66,13 @@ _DUCK = {"duck": {"type": "object", "properties": {
     "hold": {"type": ["string", "number"]}, "release": {"type": ["string", "number"], "description": "'1/8' default."},
     "keys": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Only these trigger pitches."},
     "band": {"type": "string", "enum": ["low", "mid", "high", "all"],
-             "description": "Audio trigger tracks: the band whose hits count (low = kick, default)."}},
+             "description": "Audio trigger tracks: the band whose hits count (low = kick, default)."},
+    "mode": {"type": "string", "enum": ["hits", "follow"],
+             "description": "hits (default): a dip at every hit / note. follow: the value follows the trigger's level "
+                            "- `from` while it is quiet, `to` while it is loud (e.g. a pad's EQ band dipping under the "
+                            "vocal: parameter eq_gain, from 0, to -4)."},
+    "loud_db": {"type": "number", "description": "follow: the trigger level that gives `to` (default its 90th percentile)."},
+    "quiet_db": {"type": "number", "description": "follow: the level that gives `from` (default 20 dB under loud)."}},
     "required": ["trigger", "from", "to"], "additionalProperties": False,
     "description": "Side-chain-style ducking without a side-chain: a dip from `from` to `to` at every trigger note."}}
 _CONTROLLERS = {
@@ -742,6 +748,24 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_chords_from_audio",
+        description=(
+            "Writes the chords of a recording onto Cubase's chord track: an audio track (a guitar, a piano, a whole "
+            "mix) exported solo over from_bar..to_bar (default: its events), each bar's chord found from the harmonic "
+            "part of the spectrum (drums filtered out), bars without a clear chord carrying the one before, names "
+            "the chord track cannot take simplified (Fadd9 -> F); then cubase_write_chords at from_bar (MIDI set to "
+            "follow the chord track plays along). Returns the chord per bar and the progression. write=false or "
+            "dry_run=true: find only. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": _CHANNEL,
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "write": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track"]),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1239,7 +1263,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "(n or {bars, mode: 'stretch' | 'speed'}), fit_bpm (the audio's tempo, or {from, mode}: to the project "
             "tempo), tape_stop / tape_start (a length like '1/2'), quantize (a grid like '1/16', or {grid, strength %, "
             "window: how far off an onset may be, 0-0.5 of a step}: slices at the onsets moved onto the project grid, "
-            "the mean distance to the grid before / after reported), to_key ('A minor': the audio's key is detected "
+            "the mean distance to the grid before / after reported; or {to_track, band, strength, window_ms (40)}: "
+            "onto another track's onsets - a bass onto the kick - instead of the grid), to_key ('A minor': the "
+            "audio's key is detected "
             "and shifted onto it, -6..+5 semitones, across modes through the relative major), tune ('A minor' or "
             "{scale, strength %}: pitch correction of one voice - each note moved toward the nearest scale pitch, "
             "the mean distance in cents before / after reported), denoise (true, amount_db, or {amount_db 3-40, "
@@ -1747,6 +1773,7 @@ PROJECT_TOOLS = {
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
+    "cubase_chords_from_audio",
 }
 
 
@@ -1892,6 +1919,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_chords_from_audio":
+            from cubase_ai_bridge.audiochords import AudioChordsOps
+
+            return AudioChordsOps(pm).run(str(args["track"]), args.get("from_bar"), args.get("to_bar"),
+                                          bool(args.get("write", True)), bool(args.get("dry_run", False)))
         if name == "cubase_export_loop":
             from cubase_ai_bridge.loops import LoopOps
             from cubase_ai_bridge.mixcheck import MixCheckOps

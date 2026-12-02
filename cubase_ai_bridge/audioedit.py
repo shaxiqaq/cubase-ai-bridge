@@ -457,6 +457,20 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             bpm = need("bpm", "fit_bpm")
             y, text = refit(y, src / bpm, str(spec.get("mode", "stretch")), f"{src:g} -> {bpm:g} BPM")
             done.append(text)
+        elif name == "quantize" and isinstance(value, dict) and value.get("to_track"):
+            strength = float(value.get("strength", 100))
+            window_ms = float(value.get("window_ms", 40))
+            if not 0 < strength <= 100 or not 1 <= window_ms <= 200:
+                raise AudioEditError("quantize to a track is {to_track, band: low | mid | high | all, strength 1-100, "
+                                     "window_ms 1-200}")
+            grid = need("onsets_of", "quantize to a track")(str(value["to_track"]), str(value.get("band", "all")))
+            if len(grid) < 2:
+                raise AudioEditError(f"quantize: {value['to_track']!r} has fewer than two onsets over this event")
+            step = float(np.median(np.diff(grid)))
+            y, info = quantize_slices(y, rate, grid, strength, min(0.5, window_ms / 1000 / max(step, 1e-6)))
+            e0, e1 = info["grid_error_ms"]
+            done.append(f"quantized to {value['to_track']}'s onsets at {strength:g} %: {info['moved']} of "
+                        f"{info['onsets']} onsets moved, mean distance to them {e0} -> {e1} ms")
         elif name == "quantize":
             spec = value if isinstance(value, dict) else {"grid": value}
             strength = float(spec.get("strength", 100))
@@ -1064,6 +1078,23 @@ class AudioEditOps:
 
     # ------------------------------------------------------------ process --
 
+    def _onsets_of(self, ops: Any, name: str, band: str, s: int, e: int, tempo: TempoMap, sec0: float) -> list[float]:
+        """Another track's onsets over [s, e) in seconds from sec0: an audio track's hits in `band`, a note track's
+        note starts."""
+        ch = self.compose._find(self.compose._mixer(ops), name)
+        if ch is None:
+            raise AudioEditError(f"quantize: no track {name!r}")
+        if ch["type"] == "audio":
+            from cubase_ai_bridge.audiomidi import BANDS, AudioMidiOps
+
+            if band not in BANDS:
+                raise AudioEditError(f"quantize band is one of {', '.join(BANDS)}")
+            ticks = AudioMidiOps(self.pm).hits(ops, ch["name"], s, e, band)
+        else:
+            content = self.arr.track_content(ops, ch["name"], with_parts=False)
+            ticks = sorted({n["start"] for n in content["notes"] if s <= n["start"] < e})
+        return [tempo.ticks_to_seconds(t) - sec0 for t in ticks]
+
     def _event_audio(self, exp: dict[str, Any], ev: dict[str, Any]) -> tuple[Any, int]:
         """The audio an event plays (its source file from the DAWproject export, from its offset, its length)."""
         from cubase_ai_bridge.analysis import read_wav
@@ -1155,6 +1186,7 @@ class AudioEditOps:
             "length_s": lambda v: tempo.ticks_to_seconds(s + self._length(tempo, v, s)) - sec0,
             "bpm": round(tempo.bpm_at(s), 3),
             "grid_s": lambda v, dur: self._grid_s(tempo, v, s, sec0, dur),
+            "onsets_of": lambda name, band: self._onsets_of(ops, name, band, s, e, tempo, sec0),
         }
         try:
             y, done = process(seg, rate, operations, slice_bounds, timing)

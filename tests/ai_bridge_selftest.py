@@ -4511,11 +4511,59 @@ def test_round13() -> None:
     print("  round 13 OK (seamless loops, harmony check)")
 
 
+
+def test_round14() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge.arrangement import TempoMap
+    from cubase_ai_bridge.audiochords import to_progression
+    from cubase_ai_bridge.audioedit import process
+    from cubase_ai_bridge.automation import AutomationError, follow_points, level_envelope
+
+    sr = 48000
+    tm = TempoMap([(0, 120)])
+
+    # follow: a vocal's level mapped onto an EQ band's gain - 0 dB while quiet, -4 dB while loud
+    env = [(t * 240, -60.0) for t in range(8)] + [(t * 240, -10.0) for t in range(8, 16)] + [(t * 240, -25.0) for t in range(16, 24)]
+    pts = follow_points(env, {"trigger": "Vox", "from": 0, "to": -4}, tm, 0, 24 * 240)
+    vals = dict((tm.parse_position(p), v) for p, v in pts)
+    assert vals[0] == 0.0 and vals[8 * 240] == -4.0 and vals[16 * 240] == -1.0, pts  # -25 dB: a quarter of the way from quiet (-30) to loud (-10)
+    assert len(pts) <= 6, "unchanged stretches are not repeated"
+    pts = follow_points(env, {"trigger": "Vox", "from": 0, "to": -4, "loud_db": -40, "quiet_db": -50}, tm, 0, 24 * 240)
+    assert pts[-1][1] == -4.0 and len(pts) == 3, pts  # -25 dB is loud now: it stays at -4
+    for bad in ({"trigger": "Vox", "from": 0, "to": -4, "loud_db": -50, "quiet_db": -40}, {"trigger": "Vox", "from": "x", "to": 1}):
+        try:
+            follow_points(env, bad, tm, 0, 24 * 240)
+            raise AssertionError(bad)
+        except AutomationError:
+            pass
+    t = np.arange(sr * 2) / sr
+    x = np.stack([0.5 * np.sin(2 * np.pi * 200 * t) * (t > 1.0)] * 2, axis=1)
+    lv = level_envelope(x, sr)
+    at = dict(lv)
+    assert at[0.5] < -80 and at[1.5] > -12 and abs(lv[1][0] - 0.01) < 1e-9, (at[0.5], at[1.5])
+
+    # chords per bar to a chord-track progression: unclear bars carry the one before, unknown names simplified
+    assert to_progression(["Am", None, "F", "Gsus4", None]) == ("Am | Am | F | Gsus4 | Gsus4", 2)
+    assert to_progression(["Fadd9", "C/E"])[0] in ("F | C/E", "Fadd9 | C/E")
+
+    # quantize onto another track's onsets (the onsets given as the Cubase side would)
+    clicks = np.zeros((sr * 2, 2))
+    late = [0.212, 0.708, 1.236, 1.69]
+    for s0 in late:
+        a = int(s0 * sr)
+        clicks[a:a + 2400] += (np.exp(-np.arange(2400) / 300) * np.sin(2 * np.pi * 300 * np.arange(2400) / sr))[:, None]
+    timing = {"onsets_of": lambda name, band: [0.2, 0.7, 1.2, 1.7]}
+    y, done = process(clicks, sr, [{"quantize": {"to_track": "Kick"}}], timing=timing)
+    assert done[0].startswith("quantized to Kick's onsets") and "4 of 4" in done[0], done
+    print("  round 14 OK (follow ducking, chord progression from bars, quantize to a track)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0
