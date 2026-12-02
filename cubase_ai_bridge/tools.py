@@ -683,6 +683,29 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_drum_fill",
+        description=(
+            "Drum fills into section changes on a drum track (instrument / MIDI; GM notes unless drum_notes={kick, "
+            "snare, crash, tom_high, tom_mid, tom_low, tom_floor}): the last `beats` (0.5-4) of the bar before each "
+            "section start become a fill - style 'snare' (16ths rising), 'toms' (16ths down the toms), 'build' (8ths "
+            "then 16ths, rising), 'stop' (the drums drop out) - with velocity [from, to]; the groove before the fill "
+            "and the next bar stay, and crash=true (default) adds a crash on the new section's downbeat. at = bars "
+            "where sections start, or 'markers' (default: the cycle and position markers, e.g. from cubase_song_form). "
+            "Each fill is a cubase_edit_midi replace over two bars, read back note by note; dry_run=true plans only. "
+            "~25 s per fill. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": {"type": "string"},
+            "at": {"type": ["string", "array", "integer"], "items": {"type": "integer"}, "default": "markers"},
+            "style": {"type": "string", "enum": ["snare", "toms", "build", "stop"], "default": "snare"},
+            "beats": {"type": "number", "enum": [0.5, 1, 1.5, 2, 3, 4], "default": 1},
+            "crash": {"type": "boolean", "default": True},
+            "velocity": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 127}, "minItems": 2, "maxItems": 2},
+            "drum_notes": {"type": "object", "additionalProperties": {"type": ["string", "integer"]}},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track"]),
+    ),
+    Tool(
         name="cubase_edit_arrangement",
         description=(
             "Song structure on all tracks at once: action='insert_bars' (bar, bars: empty bars before `bar`, the "
@@ -1347,7 +1370,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1560,6 +1583,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_drum_fill":
+            from cubase_ai_bridge.fills import FillOps
+
+            return FillOps(pm).run(str(args["track"]), args.get("at", "markers"), str(args.get("style", "snare")),
+                                   float(args.get("beats", 1)), bool(args.get("crash", True)), args.get("velocity"),
+                                   args.get("drum_notes"), bool(args.get("dry_run", False)))
         if name == "cubase_energy_map":
             from cubase_ai_bridge.energy import EnergyOps
 

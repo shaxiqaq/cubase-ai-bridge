@@ -3574,7 +3574,18 @@ def test_round5() -> None:
         raise AssertionError("no pulse, no bars")
     except ValueError:
         pass
-    print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank)")
+
+    # drum fills: the patterns
+    from cubase_ai_bridge.fills import GM, fill_notes
+
+    sn = fill_notes("snare", 1.0, GM)
+    assert [(t, k) for t, _, k, _ in sn] == [(0.0, 38), (0.25, 38), (0.5, 38), (0.75, 38)] and [v for *_, v in sn] == [70, 87, 103, 120]
+    assert [k for _, _, k, _ in fill_notes("toms", 1.0, GM)] == [50, 47, 45, 43]
+    assert [k for _, _, k, _ in fill_notes("toms", 2.0, GM)] == [50, 50, 47, 47, 45, 45, 43, 43]
+    b = fill_notes("build", 2.0, GM, 60, 127)
+    assert [t for t, *_ in b] == [0.0, 0.5, 1.0, 1.25, 1.5, 1.75] and b[0][3] == 60 and b[-1][3] == 127
+    assert all(t + ln <= 2.0 + 1e-9 for t, ln, _, _ in b) and fill_notes("stop", 2.0, GM) == []
+    print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns)")
 
 def main() -> int:
     print("ai_bridge selftest")
