@@ -670,6 +670,25 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_comp_takes",
+        description=(
+            "Comps takes: audio tracks each holding a take of the same part (their first events, lined up by time) "
+            "are cut into phrases (where any take sounds; cuts in the middle of the gaps), each phrase scored in "
+            "every take - mean cents off `scale` (or the nearest semitone), + 100 per % clipped, a take 15 dB under "
+            "the loudest there counts as missing - and the best take of each phrase joined (20 ms crossfades in the "
+            "gaps) onto a new track ('<first take> Comp', or name). Returns per phrase its bars, the take chosen and "
+            "every take's score, and the mean score of the comp and of each take. mute_takes=true mutes the take "
+            "tracks. dry_run=true scores only. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+            "scale": {"type": "string", "description": "e.g. 'A minor' (default: the nearest semitone)."},
+            "name": {"type": "string"},
+            "mute_takes": {"type": "boolean", "default": False},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["tracks"]),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1670,6 +1689,7 @@ PROJECT_TOOLS = {
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
+    "cubase_comp_takes",
 }
 
 
@@ -1815,6 +1835,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_comp_takes":
+            from cubase_ai_bridge.comping import CompOps
+
+            keys = ("scale", "name", "mute_takes", "dry_run")
+            return CompOps(pm).run([str(t) for t in args["tracks"]], **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_drum_replace":
             from cubase_ai_bridge.drumreplace import DrumReplaceOps
 

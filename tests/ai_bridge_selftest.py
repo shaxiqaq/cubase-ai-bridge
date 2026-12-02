@@ -4359,11 +4359,45 @@ def test_round10_batch() -> None:
     print("  round 10 OK (batch of tool calls)")
 
 
+
+def test_round11() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import comping as CP
+
+    sr = 48000
+
+    def take(detune: list[float], seed: int, missing: tuple[int, ...] = ()) -> Any:
+        """Three phrases of two notes each; every phrase sung `detune` cents sharp; some missing."""
+        rng = np.random.default_rng(seed)
+        x = rng.normal(0, 0.002, int(sr * 6.6))
+        for p, (k1, k2) in enumerate(((57, 60), (64, 62), (60, 57))):
+            if p in missing:
+                continue
+            for j, k in enumerate((k1, k2)):
+                a, n = int((0.4 + p * 2.1 + j * 0.8) * sr), int(0.7 * sr)
+                tt = np.arange(n) / sr
+                f = 440 * 2 ** ((k - 69 + detune[p] / 100) / 12)
+                env = np.minimum(1, tt / 0.03) * np.minimum(1, (tt[-1] - tt) / 0.05)
+                x[a:a + n] += 0.25 * env * sum(np.sin(2 * np.pi * f * h * tt + 0.2 * np.sin(2 * np.pi * 5 * tt)) / h for h in (1, 2, 3))
+        return np.stack([x, x], axis=1)
+
+    a, b, c = take([5, 45, 8], 1), take([40, 4, 35], 2), take([20, 22, 0], 3, missing=(2,))
+    assert [(round(s / sr, 1), round(e / sr, 1)) for s, e in CP.phrases([a, b, c], sr)] == [(0.4, 1.9), (2.5, 4.0), (4.6, 6.1)]
+    y, rows = CP.comp([a, b, c], sr, "A minor")
+    assert [r["take"] for r in rows] == [0, 1, 0], rows
+    assert not math.isfinite(rows[2]["scores"][2]["score"]), "a missing phrase is never chosen"
+    assert all(abs(r["scores"][r["take"]]["cents_off"] - d) < 3 for r, d in zip(rows, (5, 4, 8))), rows
+    got = [CP.score(y[int(r["from_s"] * sr):int(r["to_s"] * sr)], sr, -100, "A minor")["cents_off"] for r in rows]
+    assert max(got) < 10, got  # the comp is as good as the best take of every phrase
+    print("  round 11 OK (comping takes)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

@@ -69,7 +69,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 8. **Audio.** `cubase_render` freezes a part or track to audio (the source gets muted); `cubase_edit_audio` fades,
    splits, deletes, or processes an event (pitch, tape speed, stretch, fit to bars / tempo, tape stop, filters,
    bit-crush, chops; `quantize` a loose loop, `to_key` a loop into the song's key, `tune` one voice). A recording
-   to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deess`, `breaths`. A vocal to thicken: `harmony` (a third up / down in the
+   to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deess`, `breaths`. Several takes of one part:
+   `cubase_comp_takes` (best take per phrase onto a comp track). A vocal to thicken: `harmony` (a third up / down in the
    key) and `double`, each onto a new track. Tone: `width`, `mono_bass`, `transient`, `saturate`, `reverse_reverb`
    (a swell into a phrase), `pitch {semitones, formant: true}` for voices. A recording played without a click:
    `cubase_follow_tempo` first, then the MIDI around it lines up. A sample tuned off 440: `concert_pitch`.
