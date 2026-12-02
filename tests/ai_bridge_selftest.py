@@ -5297,11 +5297,72 @@ def test_round25() -> None:
     print("  round 25 OK (reverb depth layers by name, overrides, reverb plug-ins recognised)")
 
 
+
+def test_round26() -> None:
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import loopfind as LF
+
+    sr, bar, beat = 48000, 2.0, 0.5
+    rng = np.random.default_rng(26)
+    x = np.zeros(int(sr * bar * 16))
+
+    def put(t0: float, y: Any) -> None:
+        a = int(t0 * sr)
+        b = min(len(x), a + len(y))
+        x[a:b] += y[:b - a]
+
+    tt = np.arange(int(0.3 * sr)) / sr
+    kick = np.sin(2 * np.pi * (50 + 90 * np.exp(-tt * 30)) * tt) * np.exp(-tt * 9) * 0.6
+    sn = sg.sosfilt(sg.butter(2, [800, 6000], "bandpass", fs=sr, output="sos"), rng.normal(0, 0.35, len(tt))) * np.exp(-tt * 18)
+    m = int(0.04 * sr)
+    hat = sg.sosfilt(sg.butter(4, 7000, "highpass", fs=sr, output="sos"), rng.normal(0, 0.15, m)) * np.exp(-np.arange(m) / sr * 80)
+
+    def note(f: float) -> Any:
+        u = np.arange(int(0.45 * sr)) / sr
+        return 0.25 * (np.sin(2 * np.pi * f * u) + 0.3 * np.sin(4 * np.pi * f * u)) * np.minimum(1, u / 0.005) * np.exp(-u * 2)
+
+    for b in range(4):  # a quiet held chord: loops perfectly, but it is not the groove
+        u = np.arange(int(bar * sr)) / sr
+        put(b * bar, 0.05 * sum(np.sin(2 * np.pi * f * u) for f in (220, 277, 330)))
+    pattern = [[55, 55, 65.4, 73.4], [87.3, 87.3, 98, 82.4]]  # a 2-bar bass pattern
+    for b in list(range(4, 12)) + [14, 15]:
+        for i in range(4):
+            put(b * bar + i * beat, kick if i in (0, 2) else sn)
+            put(b * bar + i * beat, note(pattern[(b - 4) % 2][i]))
+        for i in range(8):
+            put(b * bar + i * beat / 2, hat)
+    for b in (12, 13):  # a snare roll building
+        for i in range(16):
+            put(b * bar + i * beat / 4, sn * (0.3 + 0.7 * ((b - 12) * 16 + i) / 32))
+    feats = LF.bar_features(np.stack([x, x], axis=1), sr, [i * bar for i in range(17)])
+    assert LF.section_starts(feats) == [0, 4, 12, 14], LF.section_starts(feats)
+    best = LF.best_distinct(LF.candidates(feats, [1, 2, 4, 8]), 4, feats)
+    assert (best[0]["start"], best[0]["bars"]) == (4, 4) and (best[1]["start"], best[1]["bars"]) == (4, 2), best[:2]
+    assert best[0]["repeat"] > 0.95 and best[0]["seam"] > 0.95 and best[0]["on_phrase"]
+    assert all(c["presence"] < 0.5 for c in best[2:] if c["start"] < 4)  # the intro comes after the groove
+    assert not any(c["bars"] == 2 and c["start"] != 4 and 4 <= c["start"] < 12 for c in best)  # no second copy of the groove
+    cands = LF.candidates(feats, [1])
+    assert all(c["start"] not in (12, 13) or c["score"] < best[0]["score"] - 0.1 for c in cands)  # the build is no loop
+    # the seam check: a loop starting on its downbeat kick wraps like its other kicks; a pad cut mid-wave clicks
+    from cubase_ai_bridge import loops as LP
+
+    groove = np.stack([x[int(6 * bar * sr):int(8 * bar * sr)]] * 2, axis=1)
+    assert LP.seam(groove, sr)["jump_vs_attacks"] <= 1.0
+    u = np.arange(int(1.3 * sr)) / sr
+    pad = np.stack([0.3 * np.sin(2 * np.pi * 220.5 * u)] * 2, axis=1)
+    assert LP.seam(pad, sr)["jump_vs_attacks"] > 1.0 and LP.seam(pad, sr)["jump_vs_median_step"] > 20
+    whole = np.stack([x[:int(4 * bar * sr)]] * 2, axis=1)
+    assert np.allclose(LP.fold_tail(whole, int(2 * bar * sr), sr, fade_in=False)[:100], whole[:100] + whole[int(2 * bar * sr):][:100])
+    print("  round 26 OK (best loop: the groove on its phrase, not the intro chord or the build, no repeated suggestions; seam)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_round25, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_round25, test_round26, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0

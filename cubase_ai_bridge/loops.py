@@ -27,14 +27,16 @@ def _np() -> Any:
     return _libs()[0]
 
 
-def fold_tail(x: Any, loop_len: int, rate: int) -> Any:
+def fold_tail(x: Any, loop_len: int, rate: int, fade_in: bool = True) -> Any:
     """x (the loop and its tail) -> loop_len samples: the loop's own start faded in over 1 ms (what came before it
     in the song is not in the file), then the tail added onto the start - the end runs on into the tail as in the
-    song, so the wrap is continuous."""
+    song, so the wrap is continuous. fade_in=False keeps the start as it is: bars cut from the middle of a groove
+    already begin with the ringing of the bars before, which are like the loop's own end."""
     np = _np()
     body = x[:loop_len].copy()
-    f = max(1, int(0.001 * rate))
-    body[:f] *= np.linspace(0.0, 1.0, f)[:, None]
+    if fade_in:
+        f = max(1, int(0.001 * rate))
+        body[:f] *= np.linspace(0.0, 1.0, f)[:, None]
     tail = x[loop_len:]
     if len(tail):
         k = min(len(tail), loop_len)
@@ -56,19 +58,22 @@ def tail_has_new_sound(x: Any, loop_len: int, rate: int) -> bool:
 
 
 def seam(x: Any, rate: int) -> dict[str, Any]:
-    """How the wrap point compares: the jump from the last sample to the first against the median step, and the
-    levels around it."""
+    """How the wrap point compares: the jump from the last sample to the first against the median step and against
+    the loop's own attacks (the 99.5th percentile step: a loop starting on a kick jumps like its other kicks), and
+    the levels around it."""
     np = _np()
     mono = x.mean(axis=1)
     steps = np.abs(np.diff(mono))
     med = float(np.median(steps)) or 1e-9
+    attack = float(np.percentile(steps, 99.5)) or 1e-9
     jump = abs(float(mono[0] - mono[-1]))
     n = int(0.05 * rate)
 
     def lvl(z: Any) -> float:
         return round(20 * math.log10(float(np.sqrt(np.mean(z ** 2))) + 1e-12), 1)
 
-    return {"jump_vs_median_step": round(jump / med, 1), "last_50ms_db": lvl(mono[-n:]), "first_50ms_db": lvl(mono[:n])}
+    return {"jump_vs_median_step": round(jump / med, 1), "jump_vs_attacks": round(jump / attack, 2),
+            "last_50ms_db": lvl(mono[-n:]), "first_50ms_db": lvl(mono[:n])}
 
 
 def write_loop_wav(path: Path, x: Any, rate: int) -> None:
@@ -107,7 +112,7 @@ class LoopOps:
         self.Error = mc.Error
 
     def run(self, start: int, end: int, tail_bars: int = 1, name: str | None = None, folder: str | None = None,
-            track: str | None = None) -> dict[str, Any]:
+            track: str | None = None, fade_in: bool = True) -> dict[str, Any]:
         from cubase_ai_bridge.analysis import read_wav
 
         if int(end) <= int(start):
@@ -151,7 +156,7 @@ class LoopOps:
         if len(x) < n:
             raise self.Error("the export is shorter than the loop")
         warn = tail_has_new_sound(x, n, rate) if tail_bars else False
-        y = fold_tail(x, n, rate)
+        y = fold_tail(x, n, rate, fade_in)
         label = re.sub(r"[^\w\-]+", "_", name or f"{self.pm.desk.project_windows()[0]}_bars{start}-{int(end) - 1}")
         path = out_dir / f"{label}_{bpm:g}bpm_{bars}bars.wav"
         write_loop_wav(path, y, rate)
@@ -162,5 +167,5 @@ class LoopOps:
                             "or export a loop that ends the song (or mute what follows)"} if warn else {}
         return {"ok": True, **extra, "file": str(path), "bars": bars, "bpm": bpm, "seconds": round(n / rate, 3),
                 "tail_bars": int(tail_bars), "loop_points": pts, "seam": s, "seam_without_folding": before,
-                "verified": bool(pts == (0, n - 1) and s["jump_vs_median_step"] < 20),
+                "verified": bool(pts == (0, n - 1) and (s["jump_vs_median_step"] < 20 or s["jump_vs_attacks"] <= 1.0)),
                 "took_s": round(time.monotonic() - t0, 1)}
