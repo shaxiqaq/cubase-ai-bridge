@@ -5274,11 +5274,34 @@ def test_round24() -> None:
     print("  round 24 OK (tracks named by content: drums, bass, vocal, lead, pad, keys, FX; MIDI parts)")
 
 
+
+def test_round25() -> None:
+    from cubase_ai_bridge import depth as DP
+
+    names = ["Kick", "Bass", "808", "Lead Vox", "Snare", "Hats", "Keys", "Gtr L", "BV", "Pad", "Strings", "Riser FX", "底鼓", "人声"]
+    p = DP.plan(names)
+    layers = {n: r["layer"] for n, r in p.items()}
+    assert layers == {"Kick": "dry", "Bass": "dry", "808": "dry", "Lead Vox": "front", "Snare": "front", "Hats": "front",
+                      "Keys": "middle", "Gtr L": "middle", "BV": "middle", "Pad": "back", "Strings": "back", "Riser FX": "back",
+                      "底鼓": "dry", "人声": "front"}, layers
+    assert p["Kick"]["level_db"] is None and p["Lead Vox"]["level_db"] == -24 and p["Pad"]["level_db"] == -9
+    q = DP.plan(["Keys", "Pad"], {"Keys": "back"}, {"back": -6.0})
+    assert q["Keys"] == {"layer": "back", "level_db": -6.0, "why": "as asked"} and q["Pad"]["level_db"] == -6.0
+    try:
+        DP.plan(["Keys"], {"Keys": "far"})
+        raise AssertionError("bad layer")
+    except ValueError:
+        pass
+    assert DP.REVERB_PLUGINS.search("REVerence") and DP.REVERB_PLUGINS.search("ValhallaRoom") and DP.REVERB_PLUGINS.search("RoomWorks SE")
+    assert not DP.REVERB_PLUGINS.search("ValhallaDelay") and not DP.REVERB_PLUGINS.search("Compressor")
+    print("  round 25 OK (reverb depth layers by name, overrides, reverb plug-ins recognised)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_round25, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0

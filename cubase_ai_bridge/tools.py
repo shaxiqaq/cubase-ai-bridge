@@ -956,6 +956,27 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_reverb_depth",
+        description=(
+            "Front to back with one reverb: every audio / instrument track (or `tracks`) sent to it by its layer - "
+            "dry (kick, bass, sub, 808: no send), front (lead vocal, snare, hats: -24 dB), middle (the rest: -16 "
+            "dB), back (pads, strings, choirs, ambiences, FX: -9 dB); `layers` {track: dry | front | middle | back} "
+            "and `levels` {layer: dB} override. The reverb is the FX channel already holding a reverb (or `reverb`), "
+            "else a new FX channel 'Reverb' (`plugin`, or Cubase's default). Existing sends get their level; the "
+            "others are routed in one go (project saved and reopened). Its pre-delay set to `predelay` ('1/64') at "
+            "the song's tempo. Every send read back; dry_run=true plans only. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "layers": {"type": "object", "additionalProperties": {"type": "string", "enum": ["dry", "front", "middle", "back"]}},
+            "levels": {"type": "object", "additionalProperties": {"type": "number"}},
+            "reverb": {"type": "string"},
+            "plugin": {"type": "string"},
+            "predelay": {"type": "string", "default": "1/64"},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1993,7 +2014,7 @@ PROJECT_TOOLS = {
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
     "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track", "cubase_clean_lows", "cubase_gain_match",
-    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate", "cubase_timing_check", "cubase_name_tracks",
+    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate", "cubase_timing_check", "cubase_name_tracks", "cubase_reverb_depth",
 }
 
 
@@ -2140,6 +2161,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_reverb_depth":
+            from cubase_ai_bridge.depth import DepthOps
+
+            return DepthOps(pm).run(args.get("tracks"), args.get("layers"), args.get("levels"), args.get("reverb"),
+                                    args.get("plugin"), args.get("predelay", "1/64"), bool(args.get("dry_run", False)))
         if name == "cubase_name_tracks":
             from cubase_ai_bridge.naming import NamingOps
 
