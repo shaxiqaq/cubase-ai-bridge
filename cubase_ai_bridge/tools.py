@@ -1676,7 +1676,10 @@ BRIDGE_TOOLS: list[Tool] = [
             "stays), cleanup (true or {min_ticks 30, max_quarters}: first of all - doubled notes of one pitch "
             "removed, a note still sounding when its pitch starts again cut short, blips under min_ticks dropped, "
             "notes longer than max_quarters cut: MIDI played in or from cubase_audio_to_midi made clean), "
-            "velocity_compress (1..100 %: every velocity pulled that far toward the mean), strum (ticks) / "
+            "velocity_compress (1..100 %: every velocity pulled that far toward the mean), nudge_ms (-200..200: the "
+            "notes moved that far - with pitch_low / pitch_high the snare laid back, the hats pushed), ghosts (true or "
+            "{key 38, velocity 28, density 0.6, grid '1/16', seed}: soft ghost notes on the 16th before, the 16th after "
+            "and the 8th after each main hit of that drum, where it does not play yet), strum (ticks) / "
             "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
             "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
             "cubase_write_midi (chords, bass, drums, notes ...). controllers / sustain (as in cubase_write_midi) "
@@ -1730,6 +1733,8 @@ BRIDGE_TOOLS: list[Tool] = [
             "revoice": {"type": ["string", "object"]},
             "cleanup": {"type": ["boolean", "object"]},
             "velocity_compress": {"type": "number", "minimum": 1, "maximum": 100},
+            "nudge_ms": {"type": "number", "minimum": -200, "maximum": 200},
+            "ghosts": {"type": ["boolean", "object"]},
             "thin": {"type": "object", "properties": {"keep": {"type": "string", "enum": ["beats", "offbeats", "every"]},
                                                       "n": {"type": "integer", "minimum": 2},
                                                       "min_velocity": {"type": "integer", "minimum": 1, "maximum": 127}}},
@@ -2102,7 +2107,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing",
                     "groove_from", "groove_bars", "groove_velocity", "scale", "harmonize", "velocity_ramp", "arpeggiate",
                     "strum", "strum_direction", "double", "thin", "fit_chords", "fold_range", "revoice",
-                    "cleanup", "velocity_compress")
+                    "cleanup", "velocity_compress", "nudge_ms", "ghosts")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_clear_automation":

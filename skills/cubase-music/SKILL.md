@@ -53,7 +53,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    intro without drums). Bars: `cubase_edit_arrangement`. Single parts: `cubase_edit_event` (mute, duplicate a loop,
    move). Seams: `cubase_drum_fill` and `cubase_transition_fx` (risers into, impacts on the section starts); a
    thinner or fuller part: `cubase_edit_midi thin` / `double`; a block-chord part in root position:
-   `revoice='smooth'` (or `drop2`); MIDI played in or converted from audio: `cleanup=true` first. Then `cubase_energy_map` (and
+   `revoice='smooth'` (or `drop2`); MIDI played in or converted from audio: `cleanup=true` first. A lazy, human
+   drum feel: the snare laid back (`nudge_ms=15..30` with pitch_low = pitch_high = 38) and `ghosts=true`. Then `cubase_energy_map` (and
    `cubase_compare_song` against the reference): every section should move against the one before - fix the
    ones flagged. A lift for the last chorus: `cubase_modulate from_bar=.. semitones=2`. Done: verified, and
    the flags addressed or explained.

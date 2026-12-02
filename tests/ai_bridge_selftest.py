@@ -5358,11 +5358,49 @@ def test_round26() -> None:
     print("  round 26 OK (best loop: the groove on its phrase, not the intro chord or the build, no repeated suggestions; seam)")
 
 
+
+def test_round27() -> None:
+    from cubase_ai_bridge.compose import ComposeError
+    from cubase_ai_bridge.harmonycheck import check
+    from cubase_ai_bridge.midiedit import add_ghosts, transform
+
+    def n(s0: int, k: int, v: int = 100, length: int = 100) -> dict[str, Any]:
+        return {"start": s0, "end": s0 + length, "key": k, "vel": v, "channel": 9}
+
+    # a laid-back snare: every note moved by the ticks asked, never before the start
+    snare = [n(480, 38), n(1440, 38), n(2400, 38), n(3360, 38)]
+    moved = transform(snare, nudge=40)
+    assert [x["start"] for x in moved] == [520, 1480, 2440, 3400] and all(x["end"] - x["start"] == 100 for x in moved)
+    assert transform([n(10, 38)], nudge=-40)[0]["start"] == 0
+    # ghost notes around the backbeats: soft, on free 16ths next to them, the same again with the same seed
+    part = snare + [n(0, 36), n(960, 36), n(1920, 36), n(2880, 36)] + [n(i * 240, 42, 70, 60) for i in range(16)]
+    g1 = add_ghosts(part, {"density": 1.0, "seed": 3})
+    ghosts = [x for x in g1 if x["key"] == 38 and x["vel"] < 40]
+    assert len(ghosts) == 12 and all(24 <= x["vel"] <= 32 for x in ghosts), ghosts
+    assert {x["start"] % 960 for x in ghosts} == {360, 600, 720}, sorted({x["start"] % 960 for x in ghosts})
+    assert add_ghosts(part, {"density": 0.5, "seed": 3}) == add_ghosts(part, {"density": 0.5, "seed": 3})
+    assert len([x for x in add_ghosts(part, {"density": 0.5, "seed": 3}) if x["key"] == 38]) < len(snare) + 12
+    for bad in ({"density": 0}, {"key": 99}):
+        try:
+            add_ghosts(part, bad)
+            raise AssertionError(bad)
+        except ComposeError:
+            pass
+    assert len(transform(part, ghosts=True)) > len(part)
+    # low interval limits: a third low down is mud, a fifth there is fine, the same third an octave up is fine
+    low = {"Keys": [(0, 1920, 40), (0, 1920, 44)]}  # E2-G#2 (MIDI 40-44): a major 3rd under its limit (46)
+    r = check(low, 0, 1920, 480, 1920)
+    assert len(r["low_intervals"]) == 1 and r["low_intervals"][0]["interval"] == "major 3rd", r["low_intervals"]
+    assert check({"Keys": [(0, 1920, 36), (0, 1920, 43)]}, 0, 1920, 480, 1920)["low_intervals"] == []  # C2-G2 fifth
+    assert check({"Keys": [(0, 1920, 52), (0, 1920, 56)]}, 0, 1920, 480, 1920)["low_intervals"] == []
+    print("  round 27 OK (nudge, ghost notes, low interval limits)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_round25, test_round26, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_round25, test_round26, test_round27, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
