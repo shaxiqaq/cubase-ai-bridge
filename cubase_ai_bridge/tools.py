@@ -630,8 +630,9 @@ BRIDGE_TOOLS: list[Tool] = [
     Tool(
         name="cubase_follow_tempo",
         description=(
-            "Makes the project follow a recording played without a click: the beats of the track's audio event (the "
-            "first, or the one at `at`) are tracked (bpm: about its tempo when the estimate is off; folded into "
+            "Makes the project follow a recording played without a click - an audio track (its first event, or the "
+            "one at `at`) or a MIDI / instrument track (a performance recorded without the click: its notes are "
+            "moved onto the new grid keeping the time they were played at; controllers stay): the beats are tracked (bpm: about its tempo when the estimate is off; folded into "
             "70-140), the downbeat chosen by the kick (or downbeat = which beat of the first bar, 0-based), and the "
             "tempo track written so every bar line (resolution='beat': every beat) falls on the recording's; the "
             "event is moved so its first downbeat lands on a bar line (bars before it at the first tempo). Read back: "
@@ -687,6 +688,21 @@ BRIDGE_TOOLS: list[Tool] = [
             "mute_takes": {"type": "boolean", "default": False},
             "dry_run": {"type": "boolean", "default": False},
         }, ["tracks"]),
+    ),
+    Tool(
+        name="cubase_mono_check",
+        description=(
+            "Mono compatibility: the mix over start..end exported and summed to mono ((L+R)/2) against the channels' "
+            "average per 1/3 octave - 0 dB = nothing lost, -3 dB = wide uncorrelated sound (a reverb: normal), lower "
+            "= cancelling. Ranges losing more than 4.5 dB are flagged with the overall loss and the correlation. "
+            "stems=true (or track names) exports every track solo too and names the culprits, each with a fix "
+            "(mono_bass for the low end, width for a too-wide top, polarity / align_phase when it cancels). "
+            "Read-only apart from the exports. Zone=green."
+        ),
+        inputSchema=_schema({
+            "start": _POSITION, "end": _POSITION,
+            "stems": {"type": ["boolean", "array"], "items": {"type": "string"}, "default": False},
+        }),
     ),
     Tool(
         name="cubase_batch",
@@ -1174,7 +1190,9 @@ BRIDGE_TOOLS: list[Tool] = [
     Tool(
         name="cubase_edit_audio",
         description=(
-            "Edits one audio event: the event of `track` under position `at`. action='fade' (fade_in / fade_out "
+            "Edits one audio event: the event of `track` under position `at`. action='split_silence' cuts it at "
+            "every silence of min_silence_s or more (and removes the silent pieces with delete=true), like Detect "
+            "Silence. action='fade' (fade_in / fade_out "
             "lengths like '1/8', '1/2', '1 bar'; remove_fades=true; Cubase's own fades, read back), 'split' "
             "(positions inside the event), 'delete', or 'process': operations applied in order to the event's audio "
             "and imported in its place (replace=false puts it on a new track) - gain_db, normalize_db (peak), "
@@ -1214,7 +1232,9 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({
             "track": {"type": "string"},
             "at": _POSITION,
-            "action": {"type": "string", "enum": ["fade", "split", "delete", "process"]},
+            "action": {"type": "string", "enum": ["fade", "split", "delete", "process", "split_silence"]},
+            "silence": {"type": "object", "description": "split_silence: {threshold_db (default: between the floor "
+                        "and the material), min_silence_s (0.3), pad_s (0.05: kept inside each silence), delete}"},
             "fade_in": {"type": ["string", "number"]},
             "fade_out": {"type": ["string", "number"]},
             "remove_fades": {"type": "boolean", "default": False},
@@ -1689,7 +1709,7 @@ PROJECT_TOOLS = {
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
-    "cubase_comp_takes",
+    "cubase_comp_takes", "cubase_mono_check",
 }
 
 
@@ -1787,7 +1807,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             if name == "cubase_edit_event":
                 return AudioEditOps(pm).event(str(args["track"]), args["at"], str(args["action"]), args.get("to"),
                                               int(args.get("count", 1)), bool(args.get("dry_run", False)))
-            keys = ("fade_in", "fade_out", "remove_fades", "positions", "operations", "replace", "dry_run")
+            keys = ("fade_in", "fade_out", "remove_fades", "positions", "operations", "replace", "dry_run", "silence")
             return AudioEditOps(pm).edit(str(args["track"]), args["at"], str(args["action"]),
                                          **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_set_routing":
@@ -1835,6 +1855,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_mono_check":
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+            from cubase_ai_bridge.monocheck import MonoCheckOps
+
+            return MonoCheckOps(MixCheckOps(pm)).run(args.get("start"), args.get("end"), args.get("stems") or False)
         if name == "cubase_comp_takes":
             from cubase_ai_bridge.comping import CompOps
 
