@@ -3216,6 +3216,12 @@ def test_round3() -> None:
     except ComposeError:
         pass
 
+    # effect chains: which parameters travel
+    from cubase_ai_bridge.chains import writable
+
+    assert writable("Threshold") and writable("FreqLFL") and writable("Output Volume")
+    assert not any(writable(t) for t in ("Gain Reduction", "InVu 3", "Output Vu 1", "Gain Red Max", "Input Max", "Gain Red Reset"))
+
     # project check findings
     from cubase_ai_bridge.health import findings_for
 
@@ -3236,11 +3242,258 @@ def test_round3() -> None:
           "audio -> MIDI, ducking, drum loops, project check)")
 
 
+
+def test_round4() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge.chains import HOST_TAGS, ChainOps, safe
+    from cubase_ai_bridge.mixcheck import active_rms_db
+
+    # gain staging measures where the track plays: rests and silent bars do not lower the level
+    rate = 48000
+    t = np.arange(rate * 2) / rate
+    tone = 0.5 * np.sin(2 * np.pi * 110 * t)  # rms -9.03 dBFS
+    playing = np.stack([tone, tone], axis=1)
+    gappy = np.concatenate([np.zeros((rate * 6, 2)), playing, np.zeros((rate * 8, 2))])
+    for x in (playing, gappy):
+        assert abs(active_rms_db(x, rate) - (-9.03)) < 0.1, active_rms_db(x, rate)
+    quiet = np.concatenate([playing, 0.01 * playing])  # a 34 dB quieter tail is out of the 20 dB window
+    assert abs(active_rms_db(quiet, rate) - (-9.03)) < 0.1
+    louder_left = np.stack([tone, 0.5 * tone], axis=1)  # the louder channel counts
+    assert abs(active_rms_db(louder_left, rate) - (-9.03)) < 0.1
+    assert active_rms_db(np.zeros((rate, 2)), rate) is None
+    assert abs(active_rms_db(playing[:4000], rate) - (-9.03)) < 0.3  # shorter than one block
+
+    # effect chains: file names, and which parameters are written
+    assert safe(' Bass: "Warm" ') == "Bass_ _Warm_"
+    try:
+        safe("..")
+        raise AssertionError("empty chain name")
+    except ValueError:
+        pass
+
+    class FakeDirect:
+        def __init__(self) -> None:
+            self.values = {1: 0.0, 2: 0.5, 3: 0.2, HOST_TAGS + 1: 0.0}
+            self.writes: list[int] = []
+
+        def pack(self, objs, titles=False):
+            return {objs[0]: [{"tag": k, "p": v} for k, v in self.values.items()]}
+
+        def call(self, name, obj, tag, value):
+            self.writes.append(tag)
+            self.values[tag] = 0.9 if tag == 3 else value  # tag 3 never takes the value
+
+    fake = FakeDirect()
+    res = ChainOps._write(None, fake, 7, {"1": [0.75, "Threshold"], "2": [0.5, "Ratio"], "3": [0.4, "Attack"],
+                                         "4": [0.3, "Gain Reduction"], str(HOST_TAGS + 1): [1.0, "Internal"]})
+    assert fake.values[1] == 0.75 and HOST_TAGS + 1 not in fake.writes and 2 not in fake.writes and 4 not in fake.writes
+    assert res["parameters"] == 3 and res["differ"] == 1 and res["first_differences"][0]["tag"] == 3, res
+    assert fake.writes.count(3) == 2  # written, read back, written again
+
+    # choice options are written at k/(n-1): Cubase's EQ type shows floor(v*7) but plays round(v*7)
+    from cubase_ai_bridge.direct import DirectOps
+
+    eq_types = [("Parametric I", 0.0), ("Low Shelf I", 0.1484), ("High Pass I", 0.2891), ("High Pass II", 0.4297),
+                ("Parametric II", 0.5781), ("Low Shelf II", 0.7188), ("Low Shelf III", 0.8594), ("Low Shelf IV", 1.0)]
+    ranges = [(d, lo, hi) for (d, lo), hi in zip(eq_types, [p for _, p in eq_types[1:]] + [1.0])]
+    for k, (d, lo, hi) in enumerate(ranges):
+        v = DirectOps._step_value(ranges, lo, hi)[0]
+        assert abs(v - k / 7) < 1e-9 and round(v * 7) == k, (d, v)
+        assert int(v * 7 + 1e-9) == k  # and the display shows the same option
+    sparse = [("a", 0.0, 0.3), ("b", 0.3, 0.4), ("c", 0.4, 1.0)]  # 1/2 lies in 'c': the scan missed options
+    assert DirectOps._step_value(sparse, 0.3, 0.4) == [0.3]
+
+    # reference EQ match: a known tilt is found again and fitted with Cubase's band types
+    from cubase_ai_bridge import eqmatch as EM
+
+    tilt = [{"kind": "low_shelf", "freq_hz": 160.0, "gain_db": -4.0, "q": 0.7},
+            {"kind": "peak", "freq_hz": 2500.0, "gain_db": 3.0, "q": 1.4}]
+    diff = EM.total_db(tilt)
+    target, w = EM.target_curve(diff, 1.0, 6.0)
+    assert abs(sum(t * x for t, x in zip(target, w))) < 1e-6  # centred: a level offset is not tonal
+    plan = EM.assign_slots(EM.fit(target, w, 4, 6.0))
+    after = [d + c for d, c in zip(diff, EM.total_db(plan))]
+    assert EM.tonal_error(diff) > 1.5 and EM.tonal_error(after) < 0.4, (EM.tonal_error(diff), EM.tonal_error(after), plan)
+    low = next(b for b in plan if b["band"] == 1)
+    assert low["kind"] == "low_shelf" and low["gain_db"] > 2, plan  # the cut bass is lifted on band 1
+    assert [b["band"] for b in plan] == sorted({b["band"] for b in plan}) and all(1 <= b["band"] <= 4 for b in plan)
+    assert all(EM.type_name(b["kind"]) in ("Low Shelf II", "High Shelf I", "Parametric I", "Parametric II") for b in plan)
+    assert all(b["q"] >= 1.0 for b in plan if b["kind"] == "peak")  # Parametric II does nothing below Q 1
+    assert EM.fit([0.0] * len(target), w) == []  # nothing to correct, no band
+    half, _ = EM.target_curve(diff, 0.5, 6.0)
+    assert all(abs(h - t / 2) < 1e-9 for h, t in zip(half, target))
+    clipped, _ = EM.target_curve([None if i % 2 else 20.0 * (i < 10) for i in range(len(diff))], 1.0, 3.0)
+    assert max(abs(c) for c in clipped) <= 3.0
+    peak = EM.band_db("peak", 1000.0, 6.0, 1.0)
+    assert 4.5 < peak[EM.CENTERS.index(1000)] < 6.0 and abs(peak[0]) < 0.1  # band-averaged: under the peak gain
+
+    # MIDI files: a range of one track in, looped exactly; a range of a file cut out with tempo / signature / CC carried
+    import io
+    import tempfile
+
+    import mido
+
+    from cubase_ai_bridge.arrangement import read_midi_file
+    from cubase_ai_bridge.compose import build
+    from cubase_ai_bridge.midifile import MidiFileError, crop, load
+
+    mf = mido.MidiFile(type=1, ticks_per_beat=96)
+    mf.tracks.append(mido.MidiTrack([mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(90)),
+                                     mido.MetaMessage("time_signature", numerator=3, denominator=4)]))
+
+    def midi_track(name, notes, ccs=()):
+        ev = [(0, 0, mido.MetaMessage("track_name", name=name))]
+        for t, k, ln, v in notes:
+            ev += [(t, 1, mido.Message("note_on", note=k, velocity=v, channel=2)),
+                   (t + ln, 0, mido.Message("note_off", note=k, velocity=0, channel=2))]
+        ev += [(t, 1, mido.Message("control_change", control=c, value=v, channel=2)) for t, c, v in ccs]
+        tr, last = mido.MidiTrack(), 0
+        for t, _, m in sorted(ev, key=lambda e: (e[0], e[1])):
+            tr.append(m.copy(time=t - last))
+            last = t
+        return tr
+
+    bar = 3 * 96
+    mf.tracks.append(midi_track("Piano", [(0, 60, 96, 100), (bar, 64, 96, 90), (2 * bar + 48, 67, 300, 80)],
+                                [(10, 64, 127), (bar - 5, 1, 40), (2 * bar + 10, 1, 90)]))
+    mf.tracks.append(midi_track("Bass", [(0, 36, 192, 110), (bar, 38, 192, 100)]))
+    path = Path(tempfile.mkdtemp()) / "in.mid"
+    mf.save(str(path))
+    whole = load(path)
+    assert whole["taken"]["tracks"] == ["Piano", "Bass"] and len(whole["notes"]) == 5 and whole["length_q"] is None
+    assert whole["taken"]["signature"] == "3/4" and whole["taken"]["file_tempo_bpm"] == 90.0
+    part = load(path, "pia", [2, 3])
+    assert part["notes"] == [[64, 0.0, 1.0, 90], [67, 3.5, 2.5, 80]], part["notes"]  # the last note ends at the range end
+    assert [(q, m.control, m.value, m.channel) for q, m in part["events"]] == [(0.0, 64, 127, 0), (0.0, 1, 40, 0), (3.104167, 1, 90, 0)]
+    assert part["length_q"] == 6.0
+    assert load(path, 2)["notes"] == [[36, 0.0, 2.0, 110], [38, 3.0, 2.0, 100]]
+    for bad in (("Drums", None), (3, None), (None, [5, 4])):
+        try:
+            load(path, *bad)
+            raise AssertionError(bad)
+        except MidiFileError:
+            pass
+    looped = build(notes=part["notes"], length_q=part["length_q"], repeat=2, bar_q=4.0)
+    assert [n[0] for n in looped["notes"]] == [0.0, 3.5, 6.0, 9.5] and looped["length_q"] == 12.0
+    buf = io.BytesIO()
+    crop(mf, {0, 1}, bar, 3 * bar).save(file=buf)
+    cut = read_midi_file(buf.getvalue())
+    assert [(n["start"], n["end"], n["key"]) for n in cut["tracks"][0]["notes"]] == [(0.0, 480.0, 64), (1680.0, 2880.0, 67)]
+    assert [(t, m.value) for t, m in cut["tracks"][0]["events"]] == [(0.0, 127), (0.0, 40), (1490.0, 90)]
+    assert round(cut["tempo"].bpm_at(0)) == 90 and cut["tempo"].bars[0][2:] == (3, 4) and len(cut["tracks"]) == 1
+
+    # structure checks: lane entries of one track merge, the marker scan's stops at cycle markers are not markers,
+    # every source range is split before a song form's copies
+    from cubase_ai_bridge.arrangement import TempoMap
+    from cubase_ai_bridge.structure import _state, expect_copy, expect_split
+
+    tm = TempoMap([(0, 120)])
+    read = {"tracks": [{"name": "Hats", "type": "instrument", "notes": [["1. 1. 1.  0", 42, "F#1", 0.25, 100]]},
+                       {"name": "Hats", "type": "instrument", "notes": [["3. 1. 1.  0", 42, "F#1", 0.25, 100]]},
+                       {"name": "Pad", "type": "audio", "clips": [{"start": "1. 1. 1.  0", "end": "5. 1. 1.  0", "file": "p.wav"}]}],
+            "markers": [{"position": "2. 1. 1.  0"}, {"position": "5. 1. 1.  0"}, {"position": "9. 1. 1.  0"}],
+            "cycle_markers": [{"start": "5. 1. 1.  0", "end": "7. 1. 1.  0"}]}
+    st = _state(read, tm)
+    assert [n[0] for n in st["tracks"]["Hats"]["notes"]] == [0, 3840], st["tracks"]["Hats"]
+    assert st["markers"] == [1920, 15360] and st["cycles"] == [(7680, 11520)], st
+    split = expect_split(st, [1920, 3840])
+    assert [(s, e) for s, e, _ in split["tracks"]["Pad"]["clips"]] == [(0, 1920), (1920, 3840), (3840, 7680)]
+    copied = expect_copy(split, 1920, 3840, 19200)
+    assert [(s, e) for s, e, _ in copied["tracks"]["Pad"]["clips"]][-1] == (19200, 21120)
+
+    # musical analysis: tempo and loop length of a drum loop, no tempo for pads, key only with harmony, drum hits
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import musical as MU
+
+    sr = 48000
+    rng = np.random.default_rng(5)
+
+    def drum_loop(bpm, bars):
+        beat = 60 / bpm
+        total = int(round(bars * 4 * beat * sr))
+        y = np.zeros(total)
+        truth = []
+        for step in range(bars * 16):
+            t = step * beat / 4
+            i = int(round(t * sr))
+            for name, on in (("kick", step % 16 in (0, 8, 10)), ("snare", step % 16 in (4, 12)), ("hat", step % 2 == 0)):
+                if not on:
+                    continue
+                n = int(0.3 * sr)
+                tt = np.arange(n) / sr
+                if name == "kick":
+                    sig = np.sin(2 * np.pi * (50 + 100 * np.exp(-tt * 30)) * tt) * np.exp(-tt * 12)
+                elif name == "snare":
+                    noise = sg.sosfilt(sg.butter(2, [800, 8000], btype="bandpass", fs=sr, output="sos"), rng.standard_normal(n))
+                    sig = (0.5 * np.sin(2 * np.pi * 190 * tt) + 0.6 * noise) * np.exp(-tt * 18)
+                else:
+                    noise = sg.sosfilt(sg.butter(4, 7000, btype="highpass", fs=sr, output="sos"), rng.standard_normal(n))
+                    sig = 0.35 * noise * np.exp(-tt * 60)
+                m = min(n, total - i)
+                y[i:i + m] += sig[:m]
+                truth.append((t, name))
+        return np.stack([y, y], 1) * 0.5, truth
+
+    def pads(bpm, prog):
+        out = []
+        for keys in prog:
+            tt = np.arange(int(round(4 * 60 / bpm * sr))) / sr
+            sig = sum((0.5 ** h) * np.sin(2 * np.pi * (h + 1) * 440 * 2 ** ((k - 69) / 12) * tt) for k in keys for h in range(4))
+            out.append(sig * np.minimum(1, tt * 40) * np.exp(-tt * 0.8))
+        y = np.concatenate(out)
+        return np.stack([y, y], 1) * 0.2 / np.abs(y).max()
+
+    loop, truth = drum_loop(97, 2)
+    d = MU.describe(loop, sr)
+    assert abs(d["tempo"]["bpm"] - 97) < 0.5 and d["loop"] == {"bars": 2, "bpm": 97.0, "beats_per_bar": 4}, d
+    assert d["key"]["key"] is None and d["beats"] == 8.0, d  # drums have no key
+    amfcg = pads(100, [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]])
+    d = MU.describe(amfcg, sr)
+    assert d["tempo"]["bpm"] is None and d["key"]["key"] == "C major", d  # pads: no pulse, a key
+    d = MU.describe(np.concatenate([loop[:len(amfcg)], np.zeros((max(0, len(amfcg) - len(loop)), 2))]) + amfcg, sr)
+    assert d["tempo"]["bpm"] is not None and d["key"]["key"] == "C major", d
+    assert MU.loop_fit(4 * 4 * 60 / 128.0, 127.4) == {"bars": 4, "bpm": 128.0, "beats_per_bar": 4}
+    assert MU.loop_fit(5.3, 97.0) is None  # 2.14 bars (1.07 at half, 4.28 at double): not a loop
+    hits = MU.drum_hits(loop, sr)
+    for drum in ("kick", "snare", "hat"):
+        want = [t for t, n in truth if n == drum]
+        got = [h["t"] for h in hits if h["drum"] == drum]
+        found = sum(1 for t in want if any(abs(g - t) < 0.02 for g in got))
+        extra = sum(1 for g in got if not any(abs(g - t) < 0.02 for t in want))
+        assert found >= len(want) - (2 if drum == "hat" else 0) and extra == 0, (drum, found, len(want), extra)
+    assert all(30 <= h["velocity"] <= 127 for h in hits)
+
+    # energy map: per-bar loudness / brightness / width / low end, and the section flags
+    from cubase_ai_bridge.energy import bar_metrics, sections_of
+
+    tt = np.arange(sr * 2) / sr
+    quiet_low = 0.05 * np.sin(2 * np.pi * 80 * tt)
+    loud_bright = 0.4 * np.sin(2 * np.pi * 3000 * tt)
+    wide = np.stack([loud_bright, -loud_bright * 0.5], 1)
+    x = np.concatenate([np.stack([quiet_low, quiet_low], 1), np.stack([loud_bright, loud_bright], 1), wide, np.zeros((sr * 2, 2))])
+    m = bar_metrics(x, sr, [0.0, 2.0, 4.0, 6.0, 8.0])
+    assert m[0]["lufs"] < m[1]["lufs"] - 15 and m[0]["low_pct"] > 95 and m[1]["low_pct"] < 1, m
+    assert abs(m[0]["centroid_hz"] - 80) < 10 and abs(m[1]["centroid_hz"] - 3000) < 50, m
+    assert m[1]["side_db"] is None and m[2]["side_db"] > -1, m  # mono has no side; out of phase is wide
+    assert m[3]["lufs"] is None
+    rows = [{"bar": b, "lufs": v, "centroid_hz": c, "side_db": -10.0, "low_pct": 20.0, "tracks": n, "notes": 8}
+            for b, v, c, n in ((1, -20.0, 1500, 3), (2, -20.0, 1500, 3), (3, -19.6, 1550, 3), (4, -19.6, 1550, 3),
+                               (5, -12.0, 2500, 6), (6, -12.0, 2500, 6), (7, -18.0, 1500, 2), (8, -18.0, 1500, 2))]
+    sec = sections_of(rows, [(1, 2, "intro"), (3, 4, "verse"), (5, 6, "chorus"), (7, 8, "break")])
+    assert [x.get("flag") for x in sec] == [None, "no lift: about as loud, as full and as bright as the section before",
+                                           "jumps 7.6 LU", "drops 6.0 LU"], sec
+    assert sec[2]["vs_previous"] == {"lu": 7.6, "tracks": 3, "brightness_hz": 950} and sec[0]["lufs"] == -20.0
+    print("  round 4 OK (gain staging level over active passages, effect chain names and parameter writes, choice "
+          "values at k/(n-1), reference EQ fit, MIDI file ranges in and out, structure read-back, tempo / loop / key, "
+          "drum hits, energy map)")
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

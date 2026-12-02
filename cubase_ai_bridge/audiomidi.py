@@ -244,15 +244,16 @@ class AudioMidiOps:
         self.arr = self.edit.arr
         self.Error = self.edit.Error
 
-    def hits(self, ops: Any, track: str, start: int, end: int, band: str = "low") -> list[int]:
-        """Onset ticks of an audio track's events within [start, end) (the band's energy rises)."""
+    def _clip_onsets(self, ops: Any, track: str, start: int, end: int, find: Any) -> list[tuple[int, Any]]:
+        """find(x, rate) -> [(seconds, payload)] over every audio event of `track` overlapping [start, end); the
+        hits as (tick, payload) inside the range."""
         from cubase_ai_bridge.analysis import read_wav
 
         exp = self.arr._exports(ops, keep_files=True)
         try:
             tempo = exp["tempo"]
             clips = [c for c in self.edit._clips(exp["dp"]).get(track, []) if c["end"] > start and c["start"] < end]
-            out: list[int] = []
+            out: list[tuple[int, Any]] = []
             with zipfile.ZipFile(exp["files"][0]) as z:
                 names = z.namelist()
                 for c in clips:
@@ -271,11 +272,11 @@ class AudioMidiOps:
                     sec0 = tempo.ticks_to_seconds(c["start"])
                     a = max(0, round(float(c.get("source_offset_s") or 0) * rate))
                     length = float(c.get("audio_s") or (tempo.ticks_to_seconds(c["end"]) - sec0))
-                    for t in onsets(x[a:a + round(length * rate)], rate, band):
+                    for t, payload in find(x[a:a + round(length * rate)], rate):
                         tick = round(tempo.seconds_to_ticks(sec0 + t))
                         if start <= tick < end:
-                            out.append(tick)
-            return sorted(set(out))
+                            out.append((tick, payload))
+            return sorted(out, key=lambda h: h[0])
         finally:
             for f in exp["files"]:
                 try:
@@ -283,13 +284,45 @@ class AudioMidiOps:
                 except OSError:
                     pass
 
+    def hits(self, ops: Any, track: str, start: int, end: int, band: str = "low") -> list[int]:
+        """Onset ticks of an audio track's events within [start, end) (the band's energy rises)."""
+        found = self._clip_onsets(ops, track, start, end, lambda x, rate: [(t, None) for t in onsets(x, rate, band)])
+        return sorted({t for t, _ in found})
+
+    def hit_notes(self, ops: Any, track: str, start: int, end: int) -> list[dict[str, Any]]:
+        """The drum hits of an audio track as notes {start, vel} (hits at one moment merged, the loudest kept):
+        a groove source."""
+        from cubase_ai_bridge.musical import drum_hits
+
+        found = self._clip_onsets(ops, track, start, end,
+                                  lambda x, rate: [(h["t"], h["velocity"]) for h in drum_hits(x, rate)])
+        merged: list[dict[str, Any]] = []
+        for tick, vel in found:
+            if merged and tick - merged[-1]["start"] <= 30:
+                merged[-1]["vel"] = max(merged[-1]["vel"], vel)
+            else:
+                merged.append({"start": tick, "vel": vel})
+        return merged
+
     def run(self, track: str, at: Any, mode: str = "melody", per: str = "bar", write_to: str | None = None,
-            new_track: str | None = None, instrument: str | None = None, quantize: Any = None) -> dict[str, Any]:
+            new_track: str | None = None, instrument: str | None = None, quantize: Any = None,
+            drum_notes: dict[str, Any] | None = None) -> dict[str, Any]:
         from cubase_ai_bridge.analysis import read_wav
         from cubase_ai_bridge.harmony import key_of, roman
+        from cubase_ai_bridge.musical import DRUM_NOTES
 
-        if mode not in ("melody", "chords"):
-            raise self.Error("mode is 'melody' (one voice) or 'chords'")
+        if mode not in ("melody", "chords", "drums"):
+            raise self.Error("mode is 'melody' (one voice), 'chords' or 'drums' (kick / snare / hat hits)")
+        mapping = dict(DRUM_NOTES)
+        if drum_notes:
+            from cubase_ai_bridge.compose import ComposeError, pitch
+
+            if set(drum_notes) - set(DRUM_NOTES):
+                raise self.Error(f"drum_notes keys are {', '.join(DRUM_NOTES)}")
+            try:
+                mapping.update({k: pitch(v) for k, v in drum_notes.items()})
+            except ComposeError as e:
+                raise self.Error(str(e)) from None
         if per not in ("bar", "half"):
             raise self.Error("per is 'bar' or 'half'")
         self.pm.guard_single_project()
@@ -331,7 +364,28 @@ class AudioMidiOps:
         result: dict[str, Any] = {"track": ch["name"], "event": [tempo.position(s), tempo.position(e)], "mode": mode}
         key = None
         notes: list[dict[str, Any]] = []
-        if mode == "melody":
+        if mode == "drums":
+            from cubase_ai_bridge.musical import drum_hits
+
+            for h in drum_hits(seg, rate):
+                t_on = round(tempo.seconds_to_ticks(sec0 + h["t"]))
+                notes.append({"start": t_on, "end": t_on + PPQ // 4, "key": mapping[h["drum"]], "vel": h["velocity"],
+                              "drum": h["drum"]})
+            if quantize is not None:
+                from cubase_ai_bridge.midiedit import grid_ticks
+
+                g = grid_ticks(quantize)
+                for n in notes:
+                    n["start"] = round(n["start"] / g) * g
+                    n["end"] = n["start"] + PPQ // 4
+            result["hits"] = {d: {"count": sum(1 for n in notes if n["drum"] == d), "note": _name(mapping[d])}
+                              for d in DRUM_NOTES}
+            result["notes"] = [[tempo.position(n["start"]), n["key"], n["drum"], n["vel"]] for n in notes][:300]
+            result["note_columns"] = ["position", "key", "drum", "velocity"]
+            result["notes_found"] = len(notes)
+            result["how"] = ("onsets per band, each labelled by the band that rose most (kick < 150 Hz, snare 150 Hz - "
+                             "4 kHz, hats > 9 kHz); a hat on a snare hit is usually heard as the snare")
+        elif mode == "melody":
             found = melody(seg, rate)
             key = key_of(weights_of_notes(found)) if found else None
             result["key"] = key
@@ -380,7 +434,7 @@ class AudioMidiOps:
         if write_to:
             from cubase_ai_bridge.compose import ComposeOps
 
-            if mode == "melody":
+            if mode in ("melody", "drums"):
                 if not notes:
                     raise self.Error("no notes were found to write")
                 bar = int(tempo.position(notes[0]["start"]).split(".")[0])

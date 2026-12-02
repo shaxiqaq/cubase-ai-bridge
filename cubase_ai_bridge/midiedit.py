@@ -409,10 +409,18 @@ class MidiEditOps:
         target = content["channel"]
         groove_info = None
         if groove_from and mods is not None:
-            src = self.arr.track_content(ops, groove_from, with_parts=False)
             lo_t = tempo.bar_start(groove_bars[0]) if groove_bars else 0
             hi_t = tempo.bar_start(groove_bars[1] + 1) if groove_bars and len(groove_bars) > 1 else float("inf")
-            notes_src = [n for n in src["notes"] if lo_t <= n["start"] < hi_t]
+            source = self.compose._find(self.compose._mixer(ops), groove_from)
+            if source is not None and source["type"] == "audio":  # a drum loop: its hits are the groove
+                from cubase_ai_bridge.audiomidi import AudioMidiOps
+
+                end_t = int(hi_t) if hi_t != float("inf") else 10 ** 9
+                notes_src = AudioMidiOps(self.pm).hit_notes(ops, source["name"], int(lo_t), end_t)
+                src = {"channel": {"name": source["name"]}}
+            else:
+                src = self.arr.track_content(ops, groove_from, with_parts=False)
+                notes_src = [n for n in src["notes"] if lo_t <= n["start"] < hi_t]
 
             def bar_start(t: float) -> int:
                 return tempo.bar_start(int(tempo.position(t).split(".")[0]))

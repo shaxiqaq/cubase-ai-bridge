@@ -564,6 +564,22 @@ class DirectOps:
         self.call("setParameterProcessValue", obj, tag, best[1])
         return self._matches(self._read(obj, tag), str(number), number)
 
+    @staticmethod
+    def _step_value(ranges: list[tuple[Any, float, float]], lo: float, hi: float) -> list[float]:
+        """Values to try for the option shown from lo (scanned) to hi: first option k of n at exactly k/(n-1),
+        the value a discrete parameter stores, then lo. Cubase's display and its audio can round differently (the
+        channel EQ type shows floor(v*7) but plays round(v*7): the middle of 'Low Shelf I' played High Pass I), and
+        k/(n-1) is the same option under both. The scan steps in 1/128, so k/(n-1) may lie just below lo; a value
+        nearer the neighbouring options means the scan missed some, and only lo is tried."""
+        n = len(ranges)
+        k = next(i for i, (_, a, _) in enumerate(ranges) if a == lo)
+        prev = ranges[k - 1][1] if k else 0.0
+        if n > 1:
+            v = k / (n - 1)
+            if (prev < v or k == 0) and v <= hi + 1e-9:
+                return [v, lo] if abs(v - lo) > 1e-9 else [v]
+        return [lo]
+
     def _sweep(self, obj: int, tag: int, text: str, number: float | None) -> bool:
         self._refuse_index_param(obj, tag)
         steps = self.c.rows("dascan", d="mix", obj=obj, tag=tag, timeout=15)
@@ -572,10 +588,10 @@ class DirectOps:
         bounds = [s["p"] for s in steps[1:]] + [1.0]
         ranges = [(s["d"], s["p"], hi) for s, hi in zip(steps, bounds)]
         if number is not None:
-            scored = [(abs(parse_number(d) - number), lo, hi) for d, lo, hi in ranges if parse_number(d) is not None]
+            scored = [(abs(parse_number(d) - number), lo, hi, d) for d, lo, hi in ranges if parse_number(d) is not None]
             if not scored:
                 return False
-            _, lo, hi = min(scored)
+            _, lo, hi, chosen = min(scored)
         else:
             want = text.casefold()
             hits = [(d, lo, hi) for d, lo, hi in ranges if (d or "").strip().casefold() == want] or \
@@ -583,10 +599,14 @@ class DirectOps:
             if not hits:
                 raise self.OpError(f"no value displays {text!r}", {"available": [d for d, _, _ in ranges][:60]})
             chosen, lo, hi = hits[0]  # a part of the name picks the first option that contains it
-        self.call("setParameterProcessValue", obj, tag, (lo + hi) / 2 if hi > lo else lo)
-        if number is not None:
-            return True
-        return self._matches(self._read(obj, tag), (chosen or "").strip(), None)
+        tries = self._step_value(ranges, lo, hi)
+        for n, value in enumerate(tries):
+            self.call("setParameterProcessValue", obj, tag, value)
+            if self._matches(self._read(obj, tag), (chosen or "").strip(), None):
+                return True
+            if number is not None and n == len(tries) - 1:
+                return True  # a number reached as near as the options allow
+        return False
 
     # ------------------------------------------------------------ raw access --
 

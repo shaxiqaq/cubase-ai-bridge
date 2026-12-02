@@ -346,6 +346,23 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"path": {"type": "string"}, "name": {"type": "string"}}, ["path"]),
     ),
     Tool(
+        name="cubase_export_midi",
+        description=(
+            "Exports MIDI to a .mid file: Cubase's own MIDI export (the notes as they play, controllers, the tempo "
+            "track - ramps as steps - and signatures), cut to `tracks` (names; default every MIDI / instrument track) "
+            "and bars start..end (moved to start at 0; controller, tempo and signature values set before start carry "
+            "over), then read back note by note. To bring a .mid in: cubase_write_midi midi_file=... (at any bar of a "
+            "track) or cubase_import_midi (new tracks). ~3 s. Zone=green."
+        ),
+        inputSchema=_schema({
+            "path": {"type": "string", "description": "Where to write the .mid file."},
+            "tracks": {"type": ["string", "array"], "items": {"type": "string"}},
+            "start": {"type": "integer", "minimum": 1, "description": "First bar (default 1)."},
+            "end": {"type": "integer", "minimum": 1, "description": "Last bar, included (default: the end)."},
+            "overwrite": {"type": "boolean", "default": False},
+        }, ["path"]),
+    ),
+    Tool(
         name="cubase_export_mixdown",
         description=(
             "Exports the main mix (File > Export Audio Mixdown + Audio Export > Perform Audio Export) with the "
@@ -437,6 +454,83 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"deep": {"type": "boolean", "default": False}}),
     ),
     Tool(
+        name="cubase_fx_chain",
+        description=(
+            "Effect chains without Cubase's preset browser: action='save' (the channel's insert plug-ins with every "
+            "parameter value -> a named template; strip=true adds the pre-filter and strip modules, instrument=true "
+            "the instrument and its patch), 'apply' (the template's plug-ins loaded into free slots in order and their "
+            "parameters written, then read back; replace=true clears the inserts first), 'copy' (from_channel -> "
+            "channel directly), 'list'. Templates in %LOCALAPPDATA%/CubaseAIBridge/chains. Sound kept outside the "
+            "parameters (samples, loaded files) does not travel. Cubase 15.0.20+. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "action": {"type": "string", "enum": ["save", "apply", "copy", "list"]},
+            "channel": _CHANNEL, "name": {"type": "string"}, "from_channel": _CHANNEL,
+            "strip": {"type": "boolean", "default": False}, "instrument": {"type": "boolean", "default": False},
+            "replace": {"type": "boolean", "default": False}, "overwrite": {"type": "boolean", "default": False},
+        }, ["action"]),
+    ),
+    Tool(
+        name="cubase_gain_stage",
+        description=(
+            "Gain staging: sets each track's input gain so the signal entering its inserts sits at `target` "
+            "(measure='rms' dBFS, default -18 - what analogue-modelled plug-ins expect; 'peak' dBFS; 'lufs'), measured "
+            "from solo exports over start..end with the fader at 0 dB, the inserts bypassed, the sends and automation "
+            "read off (all put back); rms counts only the passages where the track plays. keep_balance (default) "
+            "moves the fader the other way so the mix stays where it was (with automation read on, the result says by "
+            "how much to move the volume automation instead). dry_run=true only measures. One export per track. "
+            "Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": ["string", "array"], "default": "all"},
+            "measure": {"type": "string", "enum": ["rms", "peak", "lufs"], "default": "rms"},
+            "target": {"type": "number", "minimum": -60, "maximum": 0, "default": -18},
+            "start": _POSITION, "end": _POSITION,
+            "keep_balance": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
+        name="cubase_match_eq",
+        description=(
+            "Reference EQ matching: compares start..end of the mix (channel='master', default) or of one soloed track "
+            "with a reference WAV in loudness-matched 1/3-octave bands and fits the channel EQ's four bands (low shelf, "
+            "peaks, high shelf) to `amount` of the smoothed difference (0.7 default: a partial match keeps the mix's "
+            "own character; gains within max_gain_db). Writes them, exports again and corrects the gains by what the "
+            "EQ measurably did (passes=2). Reports the tonal error (dB, weighted RMS of the band differences) before "
+            "and after, per region too, and the EQ as it was. An EQ already in use needs replace=true. dry_run=true "
+            "measures and fits only. Two or three exports. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "reference": {"type": "string", "description": "path of the reference WAV"},
+            "channel": {**_CHANNEL, "default": "master"},
+            "start": _POSITION, "end": _POSITION,
+            "amount": {"type": "number", "minimum": 0.1, "maximum": 1, "default": 0.7},
+            "max_gain_db": {"type": "number", "minimum": 1, "maximum": 12, "default": 6},
+            "bands": {"type": "integer", "minimum": 1, "maximum": 4, "default": 4},
+            "replace": {"type": "boolean", "default": False},
+            "passes": {"type": "integer", "minimum": 1, "maximum": 3, "default": 2},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["reference"]),
+    ),
+    Tool(
+        name="cubase_balance",
+        description=(
+            "Sets faders so each track, soloed, measures its target loudness: targets={track: LUFS} (e.g. {\"Kick\": "
+            "-14, \"Bass\": -16, \"Pad\": -24} - plan the balance in LU, the tool hits it). Each track is exported "
+            "solo over start..end with the main output's inserts bypassed, measured (integrated LUFS), its fader moved "
+            "by the difference and measured again (passes=2: one correction). Tracks reading volume automation are "
+            "left alone with the amount to move their automation; a fader past +6 dB asks for input gain. "
+            "dry_run=true only measures. One export per track and pass. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "targets": {"type": "object", "additionalProperties": {"type": "number"}},
+            "start": _POSITION, "end": _POSITION,
+            "passes": {"type": "integer", "minimum": 1, "maximum": 3, "default": 2},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["targets"]),
+    ),
+    Tool(
         name="cubase_list_sounds",
         description=(
             "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
@@ -493,9 +587,11 @@ BRIDGE_TOOLS: list[Tool] = [
             "Analyses a WAV file (no Cubase needed): integrated loudness (LUFS, ITU-R BS.1770-4 / EBU R128), "
             "momentary and short-term maxima, loudness range (LU), sample peak and true peak (dBTP, 4x oversampled, "
             "±0.1 dB), RMS, crest factor, DC offset, clipped samples, stereo correlation and side level, energy per "
-            "band (sub .. air) and the gain to common loudness targets. Read-only, zone=green."
+            "band (sub .. air) and the gain to common loudness targets; musical=true (default) adds the tempo "
+            "(with half / double alternatives), the loop length when the file is a whole number of bars (and the exact "
+            "tempo for it) and the key. Read-only, zone=green."
         ),
-        inputSchema=_schema({"path": {"type": "string"}}, ["path"]),
+        inputSchema=_schema({"path": {"type": "string"}, "musical": {"type": "boolean", "default": True}}, ["path"]),
     ),
     Tool(
         name="cubase_read_arrangement",
@@ -529,7 +625,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "accent, o soft, g ghost, . rest; GM drum keys); plain notes ([pitch, start, length, velocity] in quarters "
             "from the start bar). Drums and chords loop to the longest part, repeat repeats the block, swing 50-75 "
             "shifts off-beat 16ths (swing_unit=8: 8ths). controllers=[...] adds CC / pitch bend / aftertouch curves "
-            "and sustain='chords' | 'bar' | 'half' | '1/2' | 'hold' pedals (CC64) into the part. The notes are added "
+            "and sustain='chords' | 'bar' | 'half' | '1/2' | 'hold' pedals (CC64) into the part. midi_file=<.mid> "
+            "writes a file's notes and controllers (midi_track: one of its tracks; midi_bars: some of its bars, looped "
+            "exactly by repeat). The notes are added "
             "as a new part (existing ones stay). new_track='instrument' / "
             "'midi' creates the track (+ instrument to load). Reads the track back and checks every note and "
             "controller event (verify). "
@@ -560,6 +658,12 @@ BRIDGE_TOOLS: list[Tool] = [
             "file": {"type": "string", "description": "Also save the generated .mid here."},
             "controllers": _CONTROLLERS,
             "sustain": _SUSTAIN,
+            "midi_file": {"type": "string", "description": "A .mid file whose notes (and CC / pitch bend / program events) "
+                          "are written at bar - musical positions, the file's tempo does not matter."},
+            "midi_track": {"type": ["string", "integer"], "description": "Which track of midi_file (name or 1-based number among "
+                           "the tracks with notes); default all of them."},
+            "midi_bars": {"type": ["integer", "array"], "items": {"type": "integer"},
+                          "description": "[first, last] bars of midi_file (its own signature); repeat then loops exactly that range."},
         }, ["track"]),
     ),
     Tool(
@@ -590,6 +694,46 @@ BRIDGE_TOOLS: list[Tool] = [
             "verify": {"type": "boolean", "default": True},
             "dry_run": {"type": "boolean", "default": False},
         }, ["action"]),
+    ),
+    Tool(
+        name="cubase_song_form",
+        description=(
+            "Builds a song from sections already in the project: sections names bar ranges ({\"A\": [9, 12], "
+            "\"B\": [13, 16]}), form lists them in order - a name, or {section, name, repeat, bars: [first, last] of the "
+            "section, drop: [tracks muted in this entry, e.g. the drums of an intro]} - and each entry is copied (all "
+            "tracks: notes, audio, parts) to the next free bar after the "
+            "project's end (or from bar `at`, laid over what is there), with a named cycle marker per entry "
+            "(markers=false: none). The source ranges are split at their edges first; notes crossing an edge stop "
+            "the build unless allow_split=true. Reads the arrangement once before and once after and checks every "
+            "note, audio event and marker; dry_run=true returns the plan (the bars each entry lands on). ~20 s + ~4 s "
+            "per copy. Zone=yellow (Edit/Undo reverts step by step)."
+        ),
+        inputSchema=_schema({
+            "sections": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "integer"}}},
+            "form": {"type": "array", "items": {"type": ["string", "object"]}},
+            "at": {"type": "integer", "minimum": 1, "description": "First bar of the song (default: after the project's end)."},
+            "markers": {"type": "boolean", "default": True},
+            "allow_split": {"type": "boolean", "default": False},
+            "verify": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["sections", "form"]),
+    ),
+    Tool(
+        name="cubase_energy_map",
+        description=(
+            "How the song moves: one export of bars start..end (default the whole project), per bar loudness "
+            "(K-weighted, LUFS scale), brightness (spectral centroid), width (side vs mid, dB), low end (% below "
+            "120 Hz), tracks playing and notes starting; per section (the cycle markers - e.g. from "
+            "cubase_song_form -, else the position markers, else 8-bar blocks; or sections={name: [first, last]} / "
+            "bars_per_section) the same averaged, the change from the section before, and flags where an ear would "
+            "stop: 'no lift' (under 1 LU and no more tracks or brightness), drops of 4 LU+, jumps of 6 LU+. Plus the "
+            "loudest / quietest section and the span. ~15 s + the export. Read-only, zone=green."
+        ),
+        inputSchema=_schema({
+            "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1},
+            "sections": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "integer"}}},
+            "bars_per_section": {"type": "integer", "minimum": 1, "maximum": 64},
+        }),
     ),
     Tool(
         name="cubase_write_automation",
@@ -783,17 +927,22 @@ BRIDGE_TOOLS: list[Tool] = [
         name="cubase_audio_to_midi",
         description=(
             "Reads the notes out of one audio event (`track` at `at`): mode='melody' (one voice: YIN pitch tracking, "
-            "notes with position, pitch, length, velocity; quantize='1/16' snaps them) or 'chords' (per bar or half "
-            "bar: chord symbol, fit, Roman numeral), plus the key. write_to=<track> writes them there "
+            "notes with position, pitch, length, velocity; quantize='1/16' snaps them), 'chords' (per bar or half "
+            "bar: chord symbol, fit, Roman numeral), plus the key, or 'drums' (kick / snare / hat hits of a drum loop "
+            "with velocities, as GM notes C1 / D1 / F#1 unless drum_notes={kick, snare, hat}). write_to=<track> "
+            "writes them there "
             "(new_track='instrument' / 'midi' + instrument to create it; through cubase_write_midi, read back). "
             "Polyphonic material in melody mode gives the strongest voice at best. WAV sources. ~15 s. Read-only "
             "unless write_to (zone=green / yellow)."
         ),
         inputSchema=_schema({
             "track": {"type": "string"}, "at": _POSITION,
-            "mode": {"type": "string", "enum": ["melody", "chords"], "default": "melody"},
+            "mode": {"type": "string", "enum": ["melody", "chords", "drums"], "default": "melody"},
             "per": {"type": "string", "enum": ["bar", "half"], "default": "bar"},
             "quantize": {"type": "string"},
+            "drum_notes": {"type": "object", "properties": {"kick": {"type": ["string", "integer"]},
+                                                            "snare": {"type": ["string", "integer"]},
+                                                            "hat": {"type": ["string", "integer"]}}},
             "write_to": {"type": "string"},
             "new_track": {"type": "string", "enum": ["instrument", "midi"]},
             "instrument": {"type": "string"},
@@ -861,7 +1010,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "Edits the notes already on an instrument or MIDI track whose start lies in from_bar..to_bar (to_bar "
             "omitted: to the end; pitch_low / pitch_high narrow it): action='modify' with any of transpose "
             "(semitones), quantize ('1/16', '1/8T' ...; strength %, quantize_ends, swing 50-75 delays every second "
-            "grid step, groove_from=<track> takes that track's timing and accents per grid step instead), velocity "
+            "grid step, groove_from=<track> takes that track's timing and accents per grid step instead - an audio track gives its drum hits: the feel of a loop), velocity "
             "(set) / velocity_scale "
             "/ velocity_ramp {from, to}, scale (snap to it) / harmonize (scale degrees added), arpeggiate {rate, "
             "pattern, octaves}, strum (ticks) / "
@@ -1182,12 +1331,13 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
+    "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance",
 }
 
 
@@ -1321,12 +1471,33 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             return AudioMidiOps(pm).run(str(args["track"]), args["at"], str(args.get("mode", "melody")),
                                         str(args.get("per", "bar")), args.get("write_to"), args.get("new_track"),
-                                        args.get("instrument"), args.get("quantize"))
+                                        args.get("instrument"), args.get("quantize"), args.get("drum_notes"))
         if name == "cubase_analyze_harmony":
             from cubase_ai_bridge.harmony import HarmonyOps
 
             return HarmonyOps(pm).analyze(args.get("tracks"), args.get("from_bar"), args.get("to_bar"),
                                           str(args.get("per", "bar")), args.get("exclude"))
+        if name == "cubase_match_eq":
+            from cubase_ai_bridge.eqmatch import EqMatchOps
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
+            return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_balance":
+            from cubase_ai_bridge.balance import BalanceOps
+
+            return BalanceOps(pm).run(args["targets"], args.get("start"), args.get("end"), bool(args.get("dry_run", False)),
+                                      int(args.get("passes", 2)))
+        if name == "cubase_gain_stage":
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            keys = ("tracks", "measure", "target", "start", "end", "keep_balance", "dry_run")
+            return MixCheckOps(pm).gain_stage(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_fx_chain":
+            from cubase_ai_bridge.chains import ChainOps
+
+            keys = ("channel", "name", "from_channel", "strip", "instrument", "replace", "overwrite")
+            return ChainOps(pm).run(str(args["action"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_project_check":
             from cubase_ai_bridge.health import HealthOps
 
@@ -1371,8 +1542,23 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("bar", "chords", "bass", "drums", "notes", "style", "rate", "voicing", "octave", "bass_octave",
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
-                    "verify", "dry_run", "file", "controllers", "sustain")
+                    "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_energy_map":
+            from cubase_ai_bridge.energy import EnergyOps
+
+            return EnergyOps(pm).run(args.get("start"), args.get("end"), args.get("sections"), args.get("bars_per_section"))
+        if name == "cubase_song_form":
+            from cubase_ai_bridge.structure import StructureOps
+
+            return StructureOps(pm).form(args["sections"], args["form"], args.get("at"), bool(args.get("markers", True)),
+                                         bool(args.get("allow_split", False)), bool(args.get("dry_run", False)),
+                                         bool(args.get("verify", True)))
+        if name == "cubase_export_midi":
+            from cubase_ai_bridge.midifile import MidiFileOps
+
+            return MidiFileOps(pm).export(str(args["path"]), args.get("tracks"), args.get("start"), args.get("end"),
+                                          bool(args.get("overwrite", False)))
         if name == "cubase_read_arrangement":
             from cubase_ai_bridge.arrangement import ArrangementOps
 
@@ -1395,11 +1581,17 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
     raise KeyError(name)
 
 
-def _analyze(path: str) -> Any:
+def _analyze(path: str, musical: bool = True) -> Any:
     from cubase_ai_bridge import analysis
 
     try:
-        return analysis.analyze(path)
+        result = analysis.analyze(path)
+        if musical:
+            from cubase_ai_bridge import musical as mus
+
+            x, rate, _ = analysis.read_wav(path)
+            result["musical"] = mus.describe(x, rate)
+        return result
     except (OSError, ValueError, RuntimeError) as e:
         raise OpError(f"cannot analyse {path}: {e}") from None
 
@@ -1421,7 +1613,7 @@ def _run(name: str, args: dict[str, Any]) -> Any:
     if name == "cubase_search_commands":
         return {"commands": command_table.search(str(args["query"]), int(args.get("limit", 25)))}
     if name == "cubase_analyze_audio":
-        return _analyze(str(args["path"]))
+        return _analyze(str(args["path"]), bool(args.get("musical", True)))
     if name in ("cubase_index_samples", "cubase_find_samples"):
         from cubase_ai_bridge import samples
 
