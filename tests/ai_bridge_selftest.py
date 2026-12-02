@@ -3674,8 +3674,24 @@ def test_round5() -> None:
     doubled = transform(chord, double=[12, -12])
     assert sorted(n["key"] for n in doubled) == [45, 48, 52, 57, 60, 64, 69, 72, 76] and min(n["vel"] for n in doubled) == 68
     assert len(transform(chord, double=[12, 0])) == 6
+
+    # tune: a detuned A minor line onto the scale
+    from cubase_ai_bridge.audioedit import nearest_in_scale, tune_notes
+
+    assert nearest_in_scale(60.4, 9, (0, 2, 3, 5, 7, 8, 10)) == 60 and nearest_in_scale(61.4, 9, (0, 2, 3, 5, 7, 8, 10)) == 62
+    sr = 48000
+    parts, ph0 = [], 0.0
+    for k, c in zip([57, 60, 64, 62, 60, 59, 57], [-35, 30, 40, -25, 20, -40, 35]):
+        tt = np.arange(int(0.4 * sr)) / sr
+        ph = ph0 + 2 * np.pi * np.cumsum(440 * 2 ** ((k + c / 100 - 69) / 12) * (1 + 0.003 * np.sin(2 * np.pi * 5 * tt))) / sr
+        ph0 = ph[-1]
+        parts.append(sum((0.6 ** h) * np.sin((h + 1) * ph) for h in range(5)) * np.minimum(1, tt * 30) * np.minimum(1, (0.4 - tt) * 30))
+    line = np.concatenate(parts) * 0.3
+    tuned, info = tune_notes(np.stack([line, line], 1), sr, "A minor", 100)
+    assert info["notes"] == 7 and info["shifted"] == 7 and info["mean_cents_off"][0] > 25 and info["mean_cents_off"][1] < 5, info
+    assert tuned.shape == (len(line), 2)
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
-          "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin)")
+          "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin; tune)")
 
 def main() -> int:
     print("ai_bridge selftest")

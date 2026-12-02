@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from cubase_ai_bridge.project import ProjectOps
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
-               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key")
+               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune")
 ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
@@ -206,6 +206,57 @@ def key_shift(src_tonic: int, src_mode: str, dst_tonic: int, dst_mode: str) -> i
     b = (dst_tonic + 3) % 12 if dst_mode == "minor" else dst_tonic
     d = (b - a) % 12
     return d - 12 if d > 5 else d
+
+
+def nearest_in_scale(pitch: float, root: int, steps: tuple[int, ...]) -> int:
+    pcs = {(root + st) % 12 for st in steps}
+    cands = [k for k in range(int(pitch) - 2, int(pitch) + 3) if k % 12 in pcs]
+    return min(cands, key=lambda k: abs(k - pitch)) if cands else int(round(pitch))
+
+
+def tune_notes(x: Any, rate: int, scale: str, strength: float = 100.0) -> tuple[Any, dict[str, Any]]:
+    """Pitch correction of a monophonic line: each detected note shifted toward the nearest scale pitch by
+    strength %, its segment (with 15 ms either side) pitch-shifted and crossfaded back in; notes within 5 cents
+    are left alone."""
+    np, _ = _libs()
+    from cubase_ai_bridge.audiomidi import melody
+    from cubase_ai_bridge.compose import ComposeError
+    from cubase_ai_bridge.midiedit import parse_scale
+
+    try:
+        root, steps = parse_scale(scale)
+    except ComposeError as e:
+        raise AudioEditError(str(e)) from None
+    notes = melody(x, rate)
+    if not notes:
+        raise AudioEditError("tune: no notes found (tune works on one voice: a vocal or a solo line)")
+    pad, fade = round(0.015 * rate), round(0.010 * rate)
+    out = x.copy()
+    before, shifted = [], 0
+    for n in notes:
+        target = nearest_in_scale(n["pitch"], root, steps)
+        cents = (target - n["pitch"]) * 100
+        before.append(abs(cents))
+        move = cents * strength / 100.0
+        if abs(move) < 5:
+            continue
+        a = max(0, round(n["start_s"] * rate) - pad)
+        b = min(len(x), round(n["end_s"] * rate) + pad)
+        if b - a < round(0.05 * rate):
+            continue
+        seg = pitch_shift(x[a:b], move / 100.0)
+        w = np.ones(b - a)
+        f = min(fade, (b - a) // 4)
+        if f > 0:
+            w[:f] = np.linspace(0.0, 1.0, f)
+            w[-f:] = np.linspace(1.0, 0.0, f)
+        out[a:b] = out[a:b] * (1 - w[:, None]) + seg[:b - a] * w[:, None]
+        shifted += 1
+    after_notes = melody(out, rate)
+    after = [abs((nearest_in_scale(m["pitch"], root, steps) - m["pitch"]) * 100) for m in after_notes]
+    info = {"notes": len(notes), "shifted": shifted,
+            "mean_cents_off": [round(sum(before) / len(before), 1), round(sum(after) / len(after), 1) if after else None]}
+    return out, info
 
 
 def grid_error_ms(times: list[float], grid: list[float], window: float) -> float | None:
@@ -414,6 +465,15 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             if shift:
                 y = pitch_shift(y, float(shift))
             done.append(f"{found['key']} -> {str(value).strip()}: pitch {shift:+d} st (length kept)")
+        elif name == "tune":
+            spec = value if isinstance(value, dict) else {"scale": value}
+            strength = float(spec.get("strength", 100))
+            if not spec.get("scale") or not 0 < strength <= 100:
+                raise AudioEditError("tune is a scale ('A minor'), or {scale, strength 1-100}")
+            y, info = tune_notes(y, rate, str(spec["scale"]), strength)
+            c0, c1 = info["mean_cents_off"]
+            done.append(f"tuned to {spec['scale']} at {strength:g} %: {info['shifted']} of {info['notes']} notes shifted, "
+                        f"mean distance to the scale {c0} -> {c1} cents")
         elif name in ("tape_stop", "tape_start"):
             secs = need("length_s", name)(value if value not in (None, True) else "1/2")
             y = tape(y, round(secs * rate), name == "tape_stop")

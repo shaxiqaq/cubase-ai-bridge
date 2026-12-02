@@ -108,6 +108,7 @@ def melody(x: Any, rate: int) -> list[dict[str, Any]]:
     for n in notes:
         segs.append({"start_s": n["start"] * hop_s + centre, "end_s": n["end"] * hop_s + centre,
                      "key": max(0, min(127, int(round(float(np.median(n["keys"])))))),
+                     "pitch": float(np.median(n["keys"])),
                      "vel": int(max(20, min(127, round(127 + float(np.max(n["dbs"])) * 2.5))))})
     # Pitch changes leave ~0.1 s of unstable frames: short segments, often an octave off. They are dropped, and a
     # dropped stretch right before a kept note becomes that note's attack (its start moves back to it).
