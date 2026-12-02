@@ -3660,8 +3660,22 @@ def test_round5() -> None:
     for want in ("lifts +0.5 LU", "spread 1.0 LU", "changes brightness more"):
         assert want in text, (want, text)
     assert compare(ref, ref)["findings"] == ["no big difference in form or dynamics"]
+
+    # MIDI double / thin
+    from cubase_ai_bridge.midiedit import thin_notes, transform
+
+    hats = [{"start": i * 240, "end": i * 240 + 100, "key": 42, "vel": 100 if i % 2 == 0 else 50, "channel": 0} for i in range(8)]
+    assert [n["start"] for n in thin_notes(hats, {"keep": "beats"})] == [0, 480, 960, 1440]
+    assert [n["start"] for n in thin_notes(hats, {"keep": "offbeats"})] == [240, 720, 1200, 1680]
+    assert [n["start"] for n in thin_notes(hats, {"keep": "every", "n": 4})] == [0, 960]
+    assert len(thin_notes(hats, {"min_velocity": 60})) == 4
+    chord = [{"start": 0, "end": 480, "key": k, "vel": 80, "channel": 0} for k in (57, 60, 64)]
+    assert [n["start"] for n in thin_notes(chord + hats[1:2], {"keep": "every", "n": 2})] == [0, 0, 0]  # a chord counts once
+    doubled = transform(chord, double=[12, -12])
+    assert sorted(n["key"] for n in doubled) == [45, 48, 52, 57, 60, 64, 69, 72, 76] and min(n["vel"] for n in doubled) == 68
+    assert len(transform(chord, double=[12, 0])) == 6
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
-          "audio quantize; to_key; transition effects; song vs reference)")
+          "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin)")
 
 def main() -> int:
     print("ai_bridge selftest")

@@ -89,7 +89,8 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
               length: Any = None, length_scale: float | None = None, swing: float | None = None,
               groove: dict[str, Any] | None = None, scale: str | None = None, harmonize: list[int] | None = None,
               velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
-              strum: int = 0, strum_direction: str = "up") -> list[dict[str, Any]]:
+              strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
+              thin: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """The edited copies of notes ({'start', 'end', 'key', 'vel', 'channel'}, ticks), in this order: transpose,
     quantize (toward the grid by `strength` %; swing 50..75 delays every second grid step like an MPC's swing),
     length (legato / quarters / scale), velocity (set, scale %, add), humanize (random offsets up to the given ticks
@@ -120,6 +121,17 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
                 if 0 <= k <= 127:
                     voices.append({**n, "key": k, "vel": max(1, round(n["vel"] * 0.85))})
         out = sorted(out + voices, key=lambda n: (n["start"], n["key"]))
+    if thin:
+        out = thin_notes(out, thin)
+    if double:
+        copies = []
+        for n in out:
+            for d in double:
+                k = n["key"] + int(d)
+                if int(d) and 0 <= k <= 127:
+                    copies.append({**n, "key": k, "vel": max(1, round(n["vel"] * 0.85))})
+        have = {(n["start"], n["key"]) for n in out}
+        out = sorted(out + [c for c in copies if (c["start"], c["key"]) not in have], key=lambda n: (n["start"], n["key"]))
     if groove is not None:
         # toward the grid step plus the groove's offset there, the velocity scaled by the groove's accent there
         g = groove["grid"]
@@ -226,6 +238,31 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
     for n in out:
         n["vel"] = max(1, min(127, int(n["vel"])))
         n["end"] = max(n["start"] + 1, int(n["end"]))
+    return out
+
+
+def thin_notes(notes: list[dict[str, Any]], spec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fewer notes: keep='beats' (on the beat, +-20 ticks), 'offbeats' (the rest), 'every' (every n-th moment - a
+    chord counts once), and/or min_velocity (softer ones go)."""
+    keep = spec.get("keep")
+    if keep not in (None, "beats", "offbeats", "every"):
+        raise ComposeError("thin keep is 'beats', 'offbeats' or 'every' (with n)")
+    out = list(notes)
+    if keep in ("beats", "offbeats"):
+        on = lambda n: min(n["start"] % PPQ, PPQ - n["start"] % PPQ) <= 20  # noqa: E731
+        out = [n for n in out if on(n) == (keep == "beats")]
+    elif keep == "every":
+        step = int(spec.get("n", 2))
+        if step < 2:
+            raise ComposeError("thin every n: n >= 2")
+        moments: list[int] = []
+        for n in sorted(out, key=lambda n: n["start"]):
+            if not moments or n["start"] - moments[-1] > 5:
+                moments.append(n["start"])
+        kept = set(moments[::step])
+        out = [n for n in out if any(abs(n["start"] - m) <= 5 for m in kept)]
+    if spec.get("min_velocity") is not None:
+        out = [n for n in out if n["vel"] >= int(spec["min_velocity"])]
     return out
 
 
@@ -375,7 +412,8 @@ class MidiEditOps:
              groove_from: str | None = None, groove_bars: list[int] | None = None,
              groove_velocity: bool = True, scale: str | None = None, harmonize: list[int] | None = None,
              velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
-             strum: int = 0, strum_direction: str = "up") -> dict[str, Any]:
+             strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
+             thin: dict[str, Any] | None = None) -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
         if from_bar < 1 or (to_bar is not None and to_bar < from_bar):
@@ -385,10 +423,11 @@ class MidiEditOps:
             velocity_scale=velocity_scale, velocity_add=velocity_add, humanize_timing=humanize_timing,
             humanize_velocity=humanize_velocity, seed=seed, length=length, length_scale=length_scale, swing=swing,
             scale=scale, harmonize=harmonize, velocity_ramp=velocity_ramp, arpeggiate=arpeggiate, strum=strum,
-            strum_direction=strum_direction)
+            strum_direction=strum_direction, double=double, thin=thin)
         note_change = bool(transpose or quantize is not None or velocity is not None or velocity_scale is not None
                            or velocity_add is not None or humanize_timing or humanize_velocity or length is not None
-                           or length_scale is not None or scale or harmonize or velocity_ramp or arpeggiate or strum)
+                           or length_scale is not None or scale or harmonize or velocity_ramp or arpeggiate or strum
+                           or double or thin)
         if action == "modify" and not note_change:
             if not (controllers or sustain):
                 raise self.Error("modify needs at least one change: transpose, quantize, velocity*, humanize_*, length*, "
