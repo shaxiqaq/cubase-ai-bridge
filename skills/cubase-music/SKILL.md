@@ -59,7 +59,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    the flags addressed or explained.
 6. **Mix.** Stems that came in as 'Audio 01', 'Audio 02' ...: `cubase_name_tracks` (names by content). `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a
    plan in LUFS: `cubase_balance`. Pan, filters, EQ, sends with the channel tools; a chain that works on one track
-   onto others: `cubase_fx_chain`; a first stereo picture: `cubase_spread_pan`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
+   onto others: `cubase_fx_chain`; a first stereo picture: `cubase_spread_pan`; front-to-back depth with one
+   reverb: `cubase_reverb_depth`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
    `cubase_create_bus`, routing to existing ones with `cubase_set_routing`; delays and pre-delays in time:
    `cubase_sync_delay note='1/8.'`. A vocal that jumps in level:
    `cubase_ride_volume`. Pumping:

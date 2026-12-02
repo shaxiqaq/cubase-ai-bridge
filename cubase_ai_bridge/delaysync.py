@@ -65,7 +65,7 @@ class DelaySyncOps:
         cid = d.channel_id(ref)
         slots = [s for s in d.insert_slots(cid) if s["plugin"]]
         if insert is None:
-            slot = next((s for s in slots if re.search(r"delay|echo|verb|room|hall|plate", s["plugin"], re.I)), None)
+            slot = next((s for s in slots if re.search(r"delay|echo|verb|rever|room|hall|plate", s["plugin"], re.I)), None)
             if slot is None:
                 raise OpError(f"{ref.name!r} has no delay / reverb insert: load one (cubase_load_plugin) or name it",
                               [s["plugin"] for s in slots])
