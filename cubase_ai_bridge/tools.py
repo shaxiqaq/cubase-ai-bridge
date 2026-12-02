@@ -622,13 +622,16 @@ BRIDGE_TOOLS: list[Tool] = [
             "rank, brightness, low end, onsets per bar; the key; the form as a line ('A A' B A' B A'). Names like "
             "verse / chorus are left to you (the loudest recurring letter is usually the chorus). project=true maps "
             "this project's own mix instead (bars start..end exported once, on the project's grid: sections in "
-            "project bars) - to set the song beside a reference. Read-only, zone=green."
+            "project bars) - to set the song beside a reference. chords=true adds the chord of every bar and each "
+            "section's progression ('Am F C G'). Read-only, zone=green."
         ),
         inputSchema=_schema({"path": {"type": "string"},
                              "bpm": {"type": "number", "minimum": 40, "maximum": 260,
                                      "description": "The tempo when it is known (or the detection gave half / double)."},
                              "project": {"type": "boolean", "default": False,
                                          "description": "Map this project's own mix (exported once) in project bars."},
+                             "chords": {"type": "boolean", "default": False,
+                                        "description": "Also the chord of every bar and each section's progression."},
                              "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1}}),
     ),
     Tool(
@@ -1694,7 +1697,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
         if name == "cubase_analyze_song":
             from cubase_ai_bridge.songmap import analyze_project
 
-            return analyze_project(pm, args.get("start"), args.get("end"))
+            return analyze_project(pm, args.get("start"), args.get("end"), bool(args.get("chords", False)))
         if name == "cubase_transition_fx":
             from cubase_ai_bridge.fxgen import TransitionOps
 
@@ -1783,7 +1786,7 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         if not args.get("path"):
             raise OpError("give path (a WAV) or project=true (this project's mix)")
         try:
-            return songmap.analyze(str(args["path"]), args.get("bpm"))
+            return songmap.analyze(str(args["path"]), args.get("bpm"), None, bool(args.get("chords", False)))
         except (OSError, ValueError, RuntimeError) as e:
             raise OpError(f"cannot map {args['path']}: {e}") from None
     if name == "cubase_analyze_audio":

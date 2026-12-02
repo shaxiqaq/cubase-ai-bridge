@@ -3724,11 +3724,34 @@ def test_round5() -> None:
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
           "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin; tune; volume riding; delivery README)")
 
+
+def test_round6() -> None:
+    import tempfile
+
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import songmap
+
+    # the chords of a song: per bar from the harmonic part of the spectrum, per section as a progression
+    folder = Path(tempfile.mkdtemp())
+    y, sr = _synth_song(110.0, 0)
+    path = folder / "song.wav"
+    wavfile.write(str(path), sr, y.astype("float32"))
+    m = songmap.analyze(path, chords=True)
+    prog = {sec["label"]: sec["chords"] for sec in m["sections"]}
+    assert prog["A"] == "Am F C G" and prog["A'"] == "Am F C G Am F C G", prog
+    assert prog["B"].startswith("Dm") and "F C" in prog["B"], prog
+    assert len(m["chords_per_bar"]) == m["bars"]
+    assert [songmap.simple_chord(c) for c in ("Am7", "Fadd9", "C/E", "Bdim", "F#m7b5", "Gsus4", "Cmaj7", None)] == [
+        "Am", "F", "C", "Bdim", "F#dim", "Gsus4", "C", None]
+    assert songmap.progression(["Am", "Am", None, "F", "F"]) == "Am ? F"
+    print("  round 6 OK (song chords)")
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

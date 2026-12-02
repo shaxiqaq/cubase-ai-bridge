@@ -20,6 +20,7 @@ from typing import Any
 MIN_SECTION = 4
 SAME_HARMONY, SAME_TIMBRE = 0.93, 0.9
 HARMONY_BARS = 4
+CHORD_FIT = 0.5
 BANDS_HZ = (40, 80, 160, 320, 640, 1280, 2560, 5120, 10240, 16000)
 
 
@@ -200,7 +201,89 @@ def letters(sections: list[dict[str, Any]]) -> list[str]:
     return names
 
 
-def analyze(path: str | Path, bpm: float | None = None, downbeat_s: float | None = None) -> dict[str, Any]:
+def harmonic_chroma(x: Any, rate: int, bounds: list[float], lo: float = 55.0, hi: float = 5000.0) -> list[Any]:
+    """Pitch-class weights of each [a, b) in seconds from the harmonic part of the spectrum only: harmonic /
+    percussive separation by median filters along time and along frequency (Fitzgerald 2010) - drums smear across
+    frequency, notes hold across time - so a snare's noise does not add pitch classes."""
+    np = _np()
+    from scipy.ndimage import median_filter
+
+    mono = x.mean(axis=1) if x.ndim == 2 else x
+    n, hop = 16384, 4096  # 2.9 Hz bins at 48 kHz: semitones apart even low down; frames every 85 ms
+    if len(mono) < n:
+        mono = np.concatenate([mono, np.zeros(n - len(mono))])
+    frames = np.lib.stride_tricks.sliding_window_view(mono, n)[::hop] * np.hanning(n)
+    mag = np.abs(np.fft.rfft(frames, axis=1))
+    harm = median_filter(mag, size=(9, 1))   # ~0.75 s along time
+    perc = median_filter(mag, size=(1, 31))  # ~90 Hz along frequency
+    mask = harm ** 2 / (harm ** 2 + perc ** 2 + 1e-12)
+    h = (mag * mask) ** 2
+    freqs = np.fft.rfftfreq(n, 1 / rate)
+    sel = (freqs >= lo) & (freqs <= hi)
+    pcs = (np.round(12 * np.log2(freqs[sel] / 440.0)).astype(int) + 9) % 12
+    centres = (np.arange(len(frames)) * hop + n / 2) / rate
+    out = []
+    for a, b in zip(bounds, bounds[1:]):
+        rows = (centres >= a) & (centres < b)
+        w = np.zeros(12)
+        if rows.any():
+            np.add.at(w, pcs, h[rows][:, sel].sum(axis=0))
+        out.append(w)
+    return out
+
+
+def simple_chord(name: str | None) -> str | None:
+    """Root and kind only - 'Am7' -> 'Am', 'Fadd9' -> 'F', 'C/E' -> 'C', 'Bdim' stays: a progression to read."""
+    if not name:
+        return None
+    import re as _re
+
+    m = _re.match(r"^([A-G][b#]?)(.*?)(/.*)?$", name)
+    if not m:
+        return name
+    root, q = m.group(1), m.group(2)
+    if q.startswith(("dim", "m7b5")):
+        return root + "dim"
+    if q.startswith("aug"):
+        return root + "aug"
+    if q.startswith("sus"):
+        return root + q[:4]
+    if q.startswith("m") and not q.startswith("maj"):
+        return root + "m"
+    return root
+
+
+def bar_chords(x: Any, rate: int, bounds: list[float]) -> list[str | None]:
+    """The chord of each bar from its harmonic pitch classes (the bass from below 260 Hz), None where unclear."""
+    from cubase_ai_bridge.harmony import chord_of
+
+    full = harmonic_chroma(x, rate, bounds)
+    low = harmonic_chroma(x, rate, bounds, 40.0, 260.0)
+    out: list[str | None] = []
+    for w, b in zip(full, low):
+        top = float(w.max())
+        if top <= 0:
+            out.append(None)
+            continue
+        ww = [float(v / top) if v / top >= 0.12 else 0.0 for v in w]
+        bass = int(b.argmax()) if float(b.max()) > 0 else None
+        name, fit = chord_of(ww, bass)
+        out.append(name if fit >= CHORD_FIT else None)
+    return out
+
+
+def progression(names: list[str | None]) -> str:
+    """'Am F C G' - repeats of a chord across bars collapsed into one, unclear bars as '?'."""
+    out: list[str] = []
+    for n in names:
+        n = n or "?"
+        if not out or out[-1] != n:
+            out.append(n)
+    return " ".join(out)
+
+
+def analyze(path: str | Path, bpm: float | None = None, downbeat_s: float | None = None,
+            chords: bool = False) -> dict[str, Any]:
     np = _np()
     from cubase_ai_bridge.analysis import read_wav
     from cubase_ai_bridge.energy import _mean_lufs
@@ -235,6 +318,7 @@ def analyze(path: str | Path, bpm: float | None = None, downbeat_s: float | None
     if duration - bounds[-1] > 2 * beat:
         bounds.append(min(duration, bounds[-1] + 4 * beat))
     feats = bar_features(x, rate, bounds)
+    per_bar = bar_chords(x, rate, bounds) if chords else None
     nov = novelty(feats)
     starts = boundaries(nov, len(feats))
     spans = list(zip(starts, starts[1:] + [len(feats)]))
@@ -260,10 +344,13 @@ def analyze(path: str | Path, bpm: float | None = None, downbeat_s: float | None
         if s["lufs"] is not None and len(louds) > 1:
             s["energy_rank"] = 1 + sum(1 for v in louds if v > s["lufs"])  # 1 = loudest
         del s["chroma"], s["timbre"]
+        if per_bar is not None:
+            s["chords"] = progression([simple_chord(c) for c in per_bar[s["bars"][0] - 1:s["bars"][1]]])
     result.update(
         bar_s=round(4 * beat, 4), first_downbeat_s=round(d0, 3), bars=len(feats),
         pickup_s=round(d0, 3) if d0 > 0.05 else 0.0,
         form=" ".join(names), sections=sections, song_lufs=song,
+        **({"chords_per_bar": [c or "?" for c in per_bar]} if per_bar is not None else {}),
         key=key_of_audio(x, rate, bpm),
         how="bars from the beat phase and the downbeat (kick + harmony change); sections where the bars before and "
             "after differ most (self-similarity novelty), at least 4 bars; equal letters = the same harmony, timbre and "
@@ -272,7 +359,7 @@ def analyze(path: str | Path, bpm: float | None = None, downbeat_s: float | None
     return result
 
 
-def analyze_project(pm: Any, start: int | None = None, end: int | None = None) -> dict[str, Any]:
+def analyze_project(pm: Any, start: int | None = None, end: int | None = None, chords: bool = False) -> dict[str, Any]:
     """The song map of this project's own mix: bars start..end (default all) exported once and mapped on the
     project's bar grid, so the sections come out in project bars."""
     import time
@@ -302,7 +389,7 @@ def analyze_project(pm: Any, start: int | None = None, end: int | None = None) -
         raise mc.Error("the export failed", exp)
     bpm = tempo.bpm_at(tempo.bar_start(first))
     try:
-        result = analyze(exp["file"], bpm, 0.0)
+        result = analyze(exp["file"], bpm, 0.0, chords)
     except ValueError as e:
         raise mc.Error(str(e)) from None
     finally:
