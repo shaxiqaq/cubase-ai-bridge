@@ -514,6 +514,23 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["reference"]),
     ),
     Tool(
+        name="cubase_balance",
+        description=(
+            "Sets faders so each track, soloed, measures its target loudness: targets={track: LUFS} (e.g. {\"Kick\": "
+            "-14, \"Bass\": -16, \"Pad\": -24} - plan the balance in LU, the tool hits it). Each track is exported "
+            "solo over start..end with the main output's inserts bypassed, measured (integrated LUFS), its fader moved "
+            "by the difference and measured again (passes=2: one correction). Tracks reading volume automation are "
+            "left alone with the amount to move their automation; a fader past +6 dB asks for input gain. "
+            "dry_run=true only measures. One export per track and pass. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "targets": {"type": "object", "additionalProperties": {"type": "number"}},
+            "start": _POSITION, "end": _POSITION,
+            "passes": {"type": "integer", "minimum": 1, "maximum": 3, "default": 2},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["targets"]),
+    ),
+    Tool(
         name="cubase_list_sounds",
         description=(
             "Lists the sound choices a plug-in exposes as named parameters (kit, style, preset, program, patch, bank "
@@ -1320,7 +1337,7 @@ PROJECT_TOOLS = {
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
-    "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq",
+    "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance",
 }
 
 
@@ -1466,6 +1483,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_balance":
+            from cubase_ai_bridge.balance import BalanceOps
+
+            return BalanceOps(pm).run(args["targets"], args.get("start"), args.get("end"), bool(args.get("dry_run", False)),
+                                      int(args.get("passes", 2)))
         if name == "cubase_gain_stage":
             from cubase_ai_bridge.mixcheck import MixCheckOps
 
