@@ -92,8 +92,13 @@ class SetupOps:
             self.pm.add_track(t["type"], t["name"])
             row = {"name": t["name"], "type": t["type"]}
             if t["instrument"]:
-                loaded = ops.load_plugin(t["name"], t["instrument"], "instrument")
-                row["instrument"] = loaded.get("plugin") if loaded.get("ok") else f"not loaded: {loaded.get('error')}"
+                try:  # an instrument that is not there leaves the track empty; the rest of the song still gets set up
+                    loaded = ops.load_plugin(t["name"], t["instrument"], "instrument")
+                    row["instrument"] = loaded.get("plugin") if loaded.get("ok") else f"not loaded: {loaded.get('error')}"
+                except Exception as e:  # noqa: BLE001
+                    row["instrument"] = f"not loaded: {e}"
+                if str(row["instrument"]).startswith("not loaded"):
+                    result.setdefault("warnings", []).append(f"{t['name']}: instrument {row['instrument']}")
             made.append(row)
         if made:
             steps.append(f"{len(made)} track(s) added")

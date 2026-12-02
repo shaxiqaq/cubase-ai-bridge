@@ -1152,10 +1152,12 @@ class FakeArrangementDesk(FakeMediaDesk):
             spots = sorted({*self.markers, *(p for c in self.cycles for p in c)}, key=_pos_key)
             if spots:
                 t["pos"] = next((p for p in spots if _pos_key(p) > _pos_key(t["pos"]) + 1e-9), spots[0])
-        elif name.startswith("Transport/To Marker "):
+        elif name.startswith("Transport/To Marker "):  # no position marker n: Cubase goes to cycle marker n's start
             n = int(name.rsplit(" ", 1)[1])
             if n <= len(self.markers):
                 t["pos"] = self.markers[n - 1]
+            elif n <= len(self.cycles):
+                t["pos"] = self.cycles[n - 1][0]
         elif name.startswith("Transport/Recall Cycle Marker "):
             n = int(name.rsplit(" ", 1)[1])
             if n <= len(self.cycles):
@@ -2072,6 +2074,12 @@ def test_arrangement() -> None:
         assert r["cycle_markers"] == [{"id": 1, "start": "5. 1. 1.  0", "end": "6. 1. 1.  0"}] and "other_marker_positions" not in r, r
         assert r["dialogs_answered"] == ["导出选项: OK"] and "0.0 MB of audio" in r["source"], r
         assert (fake.times["pos"], fake.times["cycL"], fake.times["cycR"]) == ("4. 2. 1.  0", "2. 1. 1.  0", "3. 1. 1.  0")
+        # sections as cycle markers only (as cubase_setup_song lays them): 'To Marker n' lands on their starts
+        desk.markers, desk.cycles = [], [("1. 1. 1.  0", "5. 1. 1.  0"), ("5. 1. 1.  0", "13. 1. 1.  0"), ("13. 1. 1.  0", "21. 1. 1.  0")]
+        desk.end = "1. 1. 1.  0"
+        r = AR.ArrangementOps(pm).read(notes="none")
+        assert r["markers"] == [] and [c["start"] for c in r["cycle_markers"]] == ["1. 1. 1.  0", "5. 1. 1.  0", "13. 1. 1.  0"], r
+        desk.markers, desk.cycles, desk.end = ["3. 1. 1.  0", "7. 1. 1.  0"], [("5. 1. 1.  0", "6. 1. 1.  0")], "7. 1. 1.  0"
         left = glob.glob(os.path.join(tempfile.gettempdir(), "cubase_ai_bridge", f"read_{os.getpid()}_*"))
         assert not left, left
         r = AR.ArrangementOps(pm).read(tracks="Drums", markers=False, notes="none")
@@ -3396,7 +3404,7 @@ def test_round4() -> None:
             "cycle_markers": [{"start": "5. 1. 1.  0", "end": "7. 1. 1.  0"}]}
     st = _state(read, tm)
     assert [n[0] for n in st["tracks"]["Hats"]["notes"]] == [0, 3840], st["tracks"]["Hats"]
-    assert st["markers"] == [1920, 15360] and st["cycles"] == [(7680, 11520)], st
+    assert st["markers"] == [1920, 7680, 15360] and st["cycles"] == [(7680, 11520)], st  # a marker may sit on a cycle start
     split = expect_split(st, [1920, 3840])
     assert [(s, e) for s, e, _ in split["tracks"]["Pad"]["clips"]] == [(0, 1920), (1920, 3840), (3840, 7680)]
     copied = expect_copy(split, 1920, 3840, 19200)

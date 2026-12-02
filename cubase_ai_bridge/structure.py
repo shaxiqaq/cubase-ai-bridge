@@ -57,16 +57,8 @@ def _state(read: dict[str, Any], tempo: TempoMap) -> dict[str, Any]:
         row["notes"] += notes
         row["clips"] += clips
     cycles = [(tempo.parse_position(c["start"]), tempo.parse_position(c["end"])) for c in read.get("cycle_markers", [])]
-    starts = Counter(a for a, _ in cycles)
-    markers = []
-    for m in read.get("markers", []):  # the marker scan's 'To Marker n' also stops at cycle markers: drop those
-        at = tempo.parse_position(m["position"]) if m.get("position") else None
-        if at is None:
-            continue
-        if starts[at]:
-            starts[at] -= 1
-        else:
-            markers.append(at)
+    # the marker scan already leaves out its stops at cycle markers (ArrangementOps.scan_markers)
+    markers = [tempo.parse_position(m["position"]) for m in read.get("markers", []) if m.get("position")]
     return {"tracks": tracks, "markers": markers, "cycles": cycles}
 
 
