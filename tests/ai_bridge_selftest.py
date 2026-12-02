@@ -1611,8 +1611,16 @@ def test_plugin_params() -> None:
     assert r["ok"] and abs(float(r["after"].split()[0]) - 1200) <= 12, r
     r = ops.set_plugin_param("Bass", 1, "Type 1", display="High Shelf")
     assert r["after"] == "High Shelf", r
-    r = ops.set_plugin_param("Bass", 1, "Type 1", value="Peak")  # a text value is a display value
-    assert r["after"] == "Peak", r
+    from types import SimpleNamespace
+
+    class _Direct:  # what the direct path is handed: a text value as a display value, a number text as a number
+        def set_plugin_param(self, *a: Any) -> Any:
+            return a
+
+    got = BridgeOps.set_plugin_param(SimpleNamespace(direct=_Direct()), "Bass", 1, "Type 1", value="Off")
+    assert got[3:] == (None, "Off"), got
+    got = BridgeOps.set_plugin_param(SimpleNamespace(direct=_Direct()), "Bass", 1, "Gain 1", value="0.5")
+    assert got[3:] == (0.5, None), got
     r = ops.set_plugin_param("Bass", 1, 70, value=1.0)
     assert r["parameter"] == "Aux 65" and r["after"] == "24.00 dB", r
     r = ops.set_plugin_param("master", "Maximizer", "Output", display=-1)
@@ -4728,11 +4736,64 @@ def test_round16() -> None:
     print("  round 16 OK (low cuts, gain-match parameter, formant shift, master QC, saw edges no clicks)")
 
 
+
+def test_round17() -> None:
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import chops as CH
+    from cubase_ai_bridge import report as RP
+    from cubase_ai_bridge.silence import find_silences
+
+    # chops: the stretches between silences, cut to their attack, named by their main note (C3 = 60)
+    assert CH.slices([(0.0, 0.2), (0.65, 1.0)], 2.0, 0.12) == [(0.2, 0.65), (1.0, 2.0)]
+    assert CH.slices([(0.3, 0.35)], 0.4, 0.12) == [(0.0, 0.3)]
+    sr = 48000
+    rng = np.random.default_rng(17)
+
+    def note(f: float, dur: float) -> Any:
+        t = np.arange(int(sr * dur)) / sr
+        env = np.minimum(1, np.minimum(t / 0.03, (dur - t) / 0.06))
+        return 0.25 * sg.sawtooth(2 * np.pi * f * t) * env
+
+    parts = [np.zeros(int(sr * 0.2))]
+    for f, d in ((220.0, 0.45), (261.63, 0.5), (196.0, 0.6)):
+        parts += [note(f, d), np.zeros(int(sr * 0.35))]
+    x = np.concatenate(parts) + 0.0005 * rng.normal(0, 1, sum(len(p) for p in parts))
+    x = np.stack([x, x], axis=1)
+    found = find_silences(x, sr, None, 0.25, 0.01)
+    cut = [CH.trim(x, sr, a, b, found["threshold_db"]) for a, b in CH.slices(found["silences"], len(x) / sr, 0.12)]
+    assert len(cut) == 3, cut
+    assert abs(cut[0][0] - 0.2) < 0.012 and abs((cut[0][1] - cut[0][0]) - 0.47) < 0.03, cut
+    names = [CH.main_note(x[int(a * sr):int(b * sr)], sr) for a, b in cut]
+    assert names == ["A2", "C3", "G2"], names
+    assert CH.main_note(rng.normal(0, 0.1, (sr // 2, 2)), sr) is None
+
+    # the report: tracks with their inserts (bypassed shown), sends, EQ and cuts; sections, chords and the mix
+    info = {"project": "Song", "when": "2026-12-03 10:00", "tempo": 120.0, "signature": "4/4",
+            "tempo_changes": [{"position": "9. 1. 1.  0", "bpm": 100.0}],
+            "sections": [{"id": 1, "start": "1. 1. 1.  0", "end": "9. 1. 1.  0"}],
+            "chords": [{"position": "1. 1. 1.  0", "chord": "Am"}, {"position": "2. 1. 1.  0", "chord": "F"}],
+            "tracks": [{"name": "Vox", "type": "audio", "events": "3 (bar 1-8)", "volume": "-3.00", "pan": "C",
+                        "mute": False, "solo": True, "inserts": [{"plugin": "Compressor"}, {"plugin": "DeEsser", "bypass": True}],
+                        "sends": [{"destination": "Reverb", "level": "-12.0 dB"}],
+                        "eq": [{"band": 2, "type": "Parametric", "freq": "3000 Hz", "gain": "-2.0 dB"}], "cuts": "low cut 120Hz"}],
+            "outputs": [{"name": "Stereo Out", "volume": "0.00", "inserts": [{"plugin": "Limiter"}]}],
+            "mix": {"lufs": -14.1, "true_peak_dbtp": -1.2, "lra_lu": 5.0, "range": "bar 1 to bar 8", "regions": {"sub": 10.0}}}
+    md = RP.render(info)
+    assert md.startswith("# Song") and "bar 9: 100.0" in md and "| Vox | audio | 3 (bar 1-8) | -3.00 | C | S |" in md, md
+    assert "DeEsser (bypassed)" in md and "Reverb -12.0 dB" in md and "low cut 120Hz" in md and "1: Am | 2: F" in md
+    assert "- Stereo Out: 0.00 (Limiter)" in md and "-14.1 LUFS" in md
+    quiet = RP.render({**info, "mix": {"lufs": None, "range": "bar 1 to bar 4"}})
+    assert "- Silent over bar 1 to bar 4" in quiet and "None" not in quiet.split("## Mix")[1]
+    print("  round 17 OK (chops: slices, attack trim, note names; project report)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
