@@ -649,6 +649,42 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_drum_replace",
+        description=(
+            "Replaces or reinforces recorded drums with samples: the kick / snare / hat hits of an audio drum track "
+            "(its first event, or the one at `at`) found, and each drum played again with a one-shot onto a new audio "
+            "track ('<track> Kick' ...): kit={kick: file, ...}, or from the sample index - match='similar' (default: "
+            "the one-shot closest to the recording's own loudest hit, among files named after the drum) or 'name'. "
+            "Each hit's gain follows its strength; each is moved (+-6 ms) to where the sample's attack lines up with "
+            "the recording in the drum's band, so blending adds instead of cancelling. Lower the original to replace, "
+            "keep it to reinforce. dry_run=true finds hits and samples only. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": _CHANNEL,
+            "drums": {"type": "array", "items": {"type": "string", "enum": ["kick", "snare", "hat"]}},
+            "kit": {"type": "object", "additionalProperties": {"type": "string"}},
+            "at": _POSITION,
+            "match": {"type": "string", "enum": ["similar", "name"], "default": "similar"},
+            "align": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track"]),
+    ),
+    Tool(
+        name="cubase_batch",
+        description=(
+            "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
+            "that fails (stop_on_error=false runs them all); each step's ok / verified / error and its result "
+            "(brief=true: without the results). For a sequence whose steps do not depend on reading each other's "
+            "results - e.g. setting several channels, writing several parts. No nesting. Zone: that of its steps."
+        ),
+        inputSchema=_schema({
+            "steps": {"type": "array", "items": {"type": "object", "properties": {
+                "tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}},
+            "stop_on_error": {"type": "boolean", "default": True},
+            "brief": {"type": "boolean", "default": False},
+        }, ["steps"]),
+    ),
+    Tool(
         name="cubase_balance",
         description=(
             "Sets faders so each track, soloed, measures its target loudness: targets={track: LUFS} (e.g. {\"Kick\": "
@@ -1147,7 +1183,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "mono .. 1 as is .. 3), mono_bass (Hz, default 120: the low end summed to mono), transient "
             "({attack_db, sustain_db}, each -12..12), saturate (drive_db, or {drive_db, type: tape | tube | hard}: "
             "level kept), reverse_reverb (seconds, default 1.5: a swell that ends where the sound starts - placed "
-            "that much earlier). pitch also takes {semitones, formant: true} (the voice's colour kept); harmony keeps "
+            "that much earlier), concert_pitch (A4 to tune to, default 440: the audio's own tuning found from its "
+            "spectral peaks and shifted onto it, e.g. a sample at A = 432). pitch also takes {semitones, formant: "
+            "true} (the voice's colour kept); harmony keeps "
             "the formants unless formant=false. harmony, double and reverse_reverb go to a new track unless "
             "replace=true. The "
             "processed WAV goes to the project's Audio folder; fades come along. Split and delete check that no other "
@@ -1631,7 +1669,7 @@ PROJECT_TOOLS = {
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
-    "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo",
+    "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
 }
 
 
@@ -1777,6 +1815,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_drum_replace":
+            from cubase_ai_bridge.drumreplace import DrumReplaceOps
+
+            keys = ("drums", "kit", "at", "match", "align", "dry_run")
+            return DrumReplaceOps(pm).run(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_follow_tempo":
             from cubase_ai_bridge.beats import FollowOps
 
@@ -2087,8 +2130,46 @@ def _verified(observed: Any) -> bool:
     return bool(observed.get("ok", True)) and not observed.get("sent")
 
 
+async def _batch(env: dict[str, Any], args: dict[str, Any], run: Callable[[str, dict[str, Any]], Any]) -> list[TextContent]:
+    """cubase_batch: the steps one after another, each as its own tool call would run."""
+    steps = args.get("steps") or []
+    stop = bool(args.get("stop_on_error", True))
+    brief = bool(args.get("brief", False))
+    rows: list[dict[str, Any]] = []
+    stopped = None
+    if any(isinstance(s, dict) and s.get("tool") == "cubase_batch" for s in steps):
+        env.update(ok=False, verified=False, error="cubase_batch steps cannot be nested batches")
+    elif not steps or not all(isinstance(s, dict) and s.get("tool") for s in steps):
+        env.update(ok=False, verified=False, error="steps is a list of {tool, args}")
+    else:
+        for i, step in enumerate(steps, 1):
+            row: dict[str, Any] = {"step": i, "tool": step["tool"]}
+            try:
+                observed = await asyncio.to_thread(run, str(step["tool"]), dict(step.get("args") or {}))
+                row.update(ok=True, verified=_verified(observed))
+                if not brief:
+                    row["observed"] = observed
+            except (OpError, BridgeNotConnected, BridgeTimeout, BridgeError) as e:
+                row.update(ok=False, verified=False, error=str(e))
+                if getattr(e, "details", None) is not None and not brief:
+                    row["details"] = e.details
+            rows.append(row)
+            if not row["ok"] and stop:
+                stopped = i
+                break
+        all_ok = all(r["ok"] for r in rows) and len(rows) == len(steps)
+        observed_all = {"ok": all_ok, "steps": rows, "done": len(rows), "of": len(steps)}
+        if stopped is not None:
+            observed_all["stopped_at"] = stopped
+        env.update(ok=True, verified=all_ok and all(r["verified"] for r in rows), observed=observed_all)
+    env["timestamp"] = _timestamp()
+    return [TextContent(type="text", text=json.dumps(env, ensure_ascii=False, indent=2))]
+
+
 async def handle_bridge_tool(name: str, args: dict[str, Any], run: Callable[[str, dict[str, Any]], Any] = _run) -> list[TextContent]:
     env: dict[str, Any] = {"tool": name, "target_daw": "cubase", "source": "ai_bridge", "requested": args or None}
+    if name == "cubase_batch":
+        return await _batch(env, args or {}, run)
     try:
         observed = await asyncio.to_thread(run, name, args)
         env.update(ok=True, verified=_verified(observed), observed=observed)

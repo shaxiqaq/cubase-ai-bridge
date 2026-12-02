@@ -4281,11 +4281,89 @@ def test_round9() -> None:
     print("  round 9 OK (width, mono bass, transients, saturation, reverse reverb, formant pitch, tempo following)")
 
 
+
+def test_round10() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import drumreplace as DR
+    from cubase_ai_bridge.audioedit import process
+    from cubase_ai_bridge.musical import drum_hits
+    from cubase_ai_bridge.shaping import detect_tuning
+
+    sr = 48000
+
+    # drum replacement: the recording's kicks found, a sample's attack aligned to each within a fraction of a ms
+    x, truth = _drummer(sr, 100, 100, 32, np.random.default_rng(1))
+    kicks = [h for h in drum_hits(x, sr) if h["drum"] == "kick"]
+    assert len(kicks) >= 14, len(kicks)
+    k = np.arange(int(sr * 0.3))
+    smp = np.sin(2 * np.pi * np.cumsum(60 * (1 + 2 * np.exp(-k / (sr * 0.015)))) / sr) * np.exp(-k / (sr * 0.1))
+    rb, sb = DR.band(x, sr, "kick"), DR.band(smp[:, None], sr, "kick")
+    lags = [DR.align_lag(rb, sb, sr, h["t"]) for h in kicks]
+    true_k = truth[0::2]
+    before = np.mean([min(abs(h["t"] - b) for b in true_k) for h in kicks])
+    after = np.mean([min(abs(h["t"] + lag - b) for b in true_k) for h, lag in zip(kicks, lags)])
+    assert after < 0.6e-3 and after < before, (before, after)
+    g = DR.gains(kicks)
+    assert max(g) <= 1 and min(g) < 0.8 * max(g), g  # the accented downbeat louder than beat 3
+
+    # concert pitch: a chord progression at A = 432 found within a cent, corrected to 440
+    def chords(a4: float) -> Any:
+        rng = np.random.default_rng(0)
+        t = np.arange(int(4 * sr)) / sr
+        out = np.zeros_like(t)
+        seg = len(t) // 3
+        for i, c in enumerate(((57, 60, 64), (53, 57, 60), (55, 59, 62))):
+            for key in c:
+                f = a4 * 2 ** ((key - 69) / 12)
+                for h in range(1, 7):
+                    out[i * seg:(i + 1) * seg] += (0.1 / h) * np.sin(2 * np.pi * f * h * t[i * seg:(i + 1) * seg] + rng.uniform(0, 6))
+        return np.stack([out, out], axis=1)
+
+    for a4 in (432.0, 445.0):
+        found = detect_tuning(chords(a4), sr)
+        assert abs(found["a4_hz"] - a4) < 0.5 and found["agreement"] > 0.8, (a4, found)
+    y, done = process(chords(432.0), sr, [{"concert_pitch": 440}])
+    assert abs(detect_tuning(y, sr)["a4_hz"] - 440) < 0.6 and "A4 = 431" in done[0], done
+    y, done = process(chords(440.0), sr, [{"concert_pitch": True}])
+    assert "already" in done[0], done
+    print("  round 10 OK (drum hit alignment and gains, concert pitch)")
+
+
+async def _batch_check() -> None:
+    from cubase_ai_bridge.tools import handle_bridge_tool
+
+    calls = []
+
+    def run(name: str, args: dict) -> Any:
+        calls.append(name)
+        if name == "cubase_fail":
+            raise OpError("no such thing")
+        return {"ok": True, "echo": args}
+
+    env = json.loads((await handle_bridge_tool("cubase_batch", {"steps": [
+        {"tool": "cubase_get_transport", "args": {}}, {"tool": "cubase_fail", "args": {"x": 1}},
+        {"tool": "cubase_list_channels"}]}, run))[0].text)
+    obs = env["observed"]
+    assert calls == ["cubase_get_transport", "cubase_fail"] and obs["stopped_at"] == 2, obs  # stops on the error
+    assert obs["steps"][0]["ok"] and obs["steps"][1]["error"] == "no such thing" and not env["verified"], obs
+    env = json.loads((await handle_bridge_tool("cubase_batch", {"steps": [
+        {"tool": "cubase_fail"}, {"tool": "cubase_get_transport"}], "stop_on_error": False, "brief": True}, run))[0].text)
+    assert [s["ok"] for s in env["observed"]["steps"]] == [False, True] and "observed" not in env["observed"]["steps"][1]
+    env = json.loads((await handle_bridge_tool("cubase_batch", {"steps": [{"tool": "cubase_batch"}]}, run))[0].text)
+    assert not env["ok"] and "nested" in env["error"], env
+
+
+def test_round10_batch() -> None:
+    asyncio.run(_batch_check())
+    print("  round 10 OK (batch of tool calls)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

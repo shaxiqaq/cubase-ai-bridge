@@ -62,7 +62,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking; masking it
    finds: `cubase_unmask` (EQ cuts on the track that yields, `pan=true` to spread pairs); a harsh ring in a vocal or
    guitar: `cubase_tame_resonances`. Dynamics: `cubase_compress target_gr_db=.. style=..` (measured, not guessed).
-   Several mics on one source (kick in / out, DI + amp): `cubase_align_phase` before any EQ. Done: the check's findings are addressed or reported.
+   Several mics on one source (kick in / out, DI + amp): `cubase_align_phase` before any EQ. A weak recorded kick
+   or snare: `cubase_drum_replace` (reinforce, or replace by lowering the original). Done: the check's findings are addressed or reported.
 7. **Automation.** Once the arrangement stands: `cubase_write_automation` (several lanes of a track in one pass),
    `cubase_clear_automation` to start a track over. Done: every lane verified.
 8. **Audio.** `cubase_render` freezes a part or track to audio (the source gets muted); `cubase_edit_audio` fades,
@@ -71,12 +72,15 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deess`, `breaths`. A vocal to thicken: `harmony` (a third up / down in the
    key) and `double`, each onto a new track. Tone: `width`, `mono_bass`, `transient`, `saturate`, `reverse_reverb`
    (a swell into a phrase), `pitch {semitones, formant: true}` for voices. A recording played without a click:
-   `cubase_follow_tempo` first, then the MIDI around it lines up. Done: verified.
+   `cubase_follow_tempo` first, then the MIDI around it lines up. A sample tuned off 440: `concert_pitch`.
+   Done: verified.
 9. **Deliver.** Everything at once: `cubase_deliver` (master, mix, stems, MIDI, summary). Single pieces:
    `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`. Save
    with `cubase_save_project` when the user wants it kept.
 
 ## What the descriptions do not say
+
+- Several independent calls in a row (channel settings, parts): one `cubase_batch` instead of many round trips.
 
 - Tracks set to follow the chord track play (and read back) mapped notes: `cubase_read_arrangement` shows what
   plays, not what was written.

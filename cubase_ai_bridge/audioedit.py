@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
                "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
                "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms",
-               "width", "mono_bass", "transient", "saturate", "reverse_reverb")
+               "width", "mono_bass", "transient", "saturate", "reverse_reverb", "concert_pitch")
 NEW_TRACK_OPS = ("harmony", "double", "reverse_reverb")  # a part to go beside the original: a new track unless replace=true
 ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
@@ -598,6 +598,23 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                     done.append(f"reverse reverb: a {secs:g} s swell into the sound, starting {info['lead_s']} s earlier")
             except SH.ShapingError as e:
                 raise AudioEditError(str(e)) from None
+        elif name == "concert_pitch":
+            from cubase_ai_bridge.shaping import detect_tuning
+
+            target = 440.0 if (value is True or value is None) else float(value)
+            if not 415 <= target <= 466:
+                raise AudioEditError("concert_pitch is the A4 to tune to, 415..466 Hz (440 default)")
+            found = detect_tuning(y, rate)
+            if not found or found["agreement"] < 0.5:
+                raise AudioEditError("concert_pitch: no clear tuning in this audio (drums, noise, or out-of-tune "
+                                     "parts disagree): give pitch in semitones instead")
+            move = 1200 * math.log2(target / found["a4_hz"])
+            if abs(move) < 1.0:
+                done.append(f"tuned already: A4 = {found['a4_hz']} Hz ({move:+.1f} cents from {target:g})")
+            else:
+                y = pitch_shift(y, move / 100)
+                done.append(f"A4 = {found['a4_hz']} Hz -> {target:g} Hz: {move:+.1f} cents (length kept; "
+                            f"{found['peaks']} spectral peaks, agreement {found['agreement']})")
         elif name in ("tape_stop", "tape_start"):
             secs = need("length_s", name)(value if value not in (None, True) else "1/2")
             y = tape(y, round(secs * rate), name == "tape_stop")
