@@ -91,7 +91,8 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
               velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
               strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
               thin: dict[str, Any] | None = None, chord_tones: list[tuple[int, int, set[int]]] | None = None,
-              chords_on: str = "beats", fold_range: Any = None) -> list[dict[str, Any]]:
+              chords_on: str = "beats", fold_range: Any = None, revoice: Any = None, cleanup: Any = None,
+              velocity_compress: float | None = None) -> list[dict[str, Any]]:
     """The edited copies of notes ({'start', 'end', 'key', 'vel', 'channel'}, ticks), in this order: transpose,
     quantize (toward the grid by `strength` %; swing 50..75 delays every second grid step like an MPC's swing),
     length (legato / quarters / scale), velocity (set, scale %, add), humanize (random offsets up to the given ticks
@@ -101,6 +102,15 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
     if swing is not None and not 50 <= float(swing) <= 75:
         raise ComposeError("swing is 50 (straight) .. 75 (hard)")
     out = [dict(n) for n in sorted(notes, key=lambda n: (n["start"], n["key"]))]
+    if cleanup:
+        from cubase_ai_bridge.midiclean import CleanError
+        from cubase_ai_bridge.midiclean import cleanup as clean
+
+        spec = cleanup if isinstance(cleanup, dict) else {}
+        try:
+            out = clean(out, int(spec.get("min_ticks", 30)), spec.get("max_quarters"))[0]
+        except CleanError as e:
+            raise ComposeError(str(e)) from None
     for n in out:
         n["key"] += int(transpose)
         if not 0 <= n["key"] <= 127:
@@ -241,6 +251,27 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
     for n in out:
         n["vel"] = max(1, min(127, int(n["vel"])))
         n["end"] = max(n["start"] + 1, int(n["end"]))
+    if velocity_compress is not None:
+        from cubase_ai_bridge.midiclean import CleanError
+        from cubase_ai_bridge.midiclean import velocity_compress as squeeze
+
+        try:
+            out = squeeze(out, float(velocity_compress))[0]
+        except CleanError as e:
+            raise ComposeError(str(e)) from None
+    if revoice is not None:
+        from cubase_ai_bridge.voicing import VoicingError
+        from cubase_ai_bridge.voicing import revoice as lay_out
+
+        spec = revoice if isinstance(revoice, dict) else {"style": revoice}
+        lo = hi = None
+        if spec.get("range") is not None:
+            lo, hi, _ = parse_range(spec["range"])
+        try:
+            out = lay_out(out, str(spec.get("style", "smooth")), bool(spec.get("keep_bass", True)),
+                          bool(spec.get("keep_top", False)), lo, hi)[0]
+        except VoicingError as e:
+            raise ComposeError(str(e)) from None
     if fold_range is not None:
         lo, hi, _ = parse_range(fold_range)
         out = fold_into(out, lo, hi)[0]
@@ -503,7 +534,8 @@ class MidiEditOps:
              groove_velocity: bool = True, scale: str | None = None, harmonize: list[int] | None = None,
              velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
              strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
-             thin: dict[str, Any] | None = None, fit_chords: Any = None, fold_range: Any = None) -> dict[str, Any]:
+             thin: dict[str, Any] | None = None, fit_chords: Any = None, fold_range: Any = None,
+             revoice: Any = None, cleanup: Any = None, velocity_compress: float | None = None) -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
         if from_bar < 1 or (to_bar is not None and to_bar < from_bar):
@@ -513,7 +545,8 @@ class MidiEditOps:
             velocity_scale=velocity_scale, velocity_add=velocity_add, humanize_timing=humanize_timing,
             humanize_velocity=humanize_velocity, seed=seed, length=length, length_scale=length_scale, swing=swing,
             scale=scale, harmonize=harmonize, velocity_ramp=velocity_ramp, arpeggiate=arpeggiate, strum=strum,
-            strum_direction=strum_direction, double=double, thin=thin, fold_range=fold_range)
+            strum_direction=strum_direction, double=double, thin=thin, fold_range=fold_range, revoice=revoice,
+            cleanup=cleanup, velocity_compress=velocity_compress)
         if fold_range is not None:
             try:
                 parse_range(fold_range)
@@ -522,7 +555,8 @@ class MidiEditOps:
         note_change = bool(transpose or quantize is not None or velocity is not None or velocity_scale is not None
                            or velocity_add is not None or humanize_timing or humanize_velocity or length is not None
                            or length_scale is not None or scale or harmonize or velocity_ramp or arpeggiate or strum
-                           or double or thin or fit_chords or fold_range is not None)
+                           or double or thin or fit_chords or fold_range is not None or revoice is not None
+                           or bool(cleanup) or velocity_compress is not None)
         if action == "modify" and not note_change:
             if not (controllers or sustain):
                 raise self.Error("modify needs at least one change: transpose, quantize, velocity*, humanize_*, length*, "
