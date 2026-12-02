@@ -55,7 +55,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    thinner or fuller part: `cubase_edit_midi thin` / `double`; a block-chord part in root position:
    `revoice='smooth'` (or `drop2`); MIDI played in or converted from audio: `cleanup=true` first. Then `cubase_energy_map` (and
    `cubase_compare_song` against the reference): every section should move against the one before - fix the
-   ones flagged. Done: verified, and the flags addressed or explained.
+   ones flagged. A lift for the last chorus: `cubase_modulate from_bar=.. semitones=2`. Done: verified, and
+   the flags addressed or explained.
 6. **Mix.** `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a
    plan in LUFS: `cubase_balance`. Pan, filters, EQ, sends with the channel tools; a chain that works on one track
    onto others: `cubase_fx_chain`; a first stereo picture: `cubase_spread_pan`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
