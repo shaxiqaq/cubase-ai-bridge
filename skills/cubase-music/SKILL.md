@@ -34,16 +34,22 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 3. **Parts.** One `cubase_write_midi` per track (chords / bass / drums / notes, `controllers` and `sustain` for
    expression and pedal); `new_track` + `instrument` creates the track. It adds a part and never replaces: change
    existing notes with `cubase_edit_midi` (replace a range, quantize with swing or `groove_from`, `scale` +
-   `harmonize`, `arpeggiate`, `strum`, `velocity_ramp`, pedal an existing part with `sustain`). Drums from the
-   user's samples: `cubase_drum_loop`. A melody or chords in audio: `cubase_audio_to_midi`. Done: each part verified.
+   `harmonize`, `arpeggiate`, `strum`, `velocity_ramp`, pedal an existing part with `sustain`). A .mid file (or some
+   of its bars) at any bar: `cubase_write_midi midi_file=...`. Drums from the user's samples: `cubase_drum_loop`.
+   A melody, chords or a drum groove in audio: `cubase_audio_to_midi` (`mode='drums'` for loops); a loop's tempo
+   and key first: `cubase_analyze_audio`. Done: each part verified.
 4. **Sounds.** `cubase_list_sounds` for kit / style / program parameters, `cubase_list_presets` +
    `cubase_load_preset` for .vstpreset files, otherwise `cubase_get_plugin_params` / `cubase_set_plugin_param`.
    Sample players that miss their content (Addictive Drums 2, Kontakt, Play, Battery) can stop Cubase with a
    dialog while loading: load them only when the user asks. Done: the slot shows the intended plug-in and setting.
-5. **Structure.** Bars: `cubase_edit_arrangement` (checks every note, audio event and marker). Single parts:
-   `cubase_edit_event` (mute for drops, duplicate a loop, move). Done: verified.
-6. **Mix.** `cubase_project_check` first. Levels, pan, filters, EQ, input gain, sends with the channel tools; new
-   FX / group with `cubase_create_bus`, routing to existing ones with `cubase_set_routing`. Pumping:
+5. **Structure.** A whole song from sections already written: `cubase_song_form` (`drop` thins an entry - an
+   intro without drums). Bars: `cubase_edit_arrangement`. Single parts: `cubase_edit_event` (mute, duplicate a loop,
+   move). Then `cubase_energy_map`: every section should move against the one before - fix the ones flagged 'no
+   lift'. Done: verified, and the flags addressed or explained.
+6. **Mix.** `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a
+   plan in LUFS: `cubase_balance`. Pan, filters, EQ, sends with the channel tools; a chain that works on one track
+   onto others: `cubase_fx_chain`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
+   `cubase_create_bus`, routing to existing ones with `cubase_set_routing`. Pumping:
    `cubase_write_automation duck={trigger: kick track}` (a plug-in side-chain needs its switch clicked once in the
    plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking. Done: the
    check's findings are addressed or reported.
@@ -53,7 +59,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    splits, deletes, or processes an event (pitch, tape speed, stretch, fit to bars / tempo, tape stop, filters,
    bit-crush, chops). Done: verified.
 9. **Deliver.** `cubase_master_loudness` (target LUFS, true-peak ceiling) or `cubase_export_mixdown analyze=true`;
-   `cubase_export_stems` when stems are wanted; save with `cubase_save_project` when the user wants it kept.
+   `cubase_export_stems` / `cubase_export_midi` when stems or MIDI are wanted; save with `cubase_save_project`
+   when the user wants it kept.
 
 ## What the descriptions do not say
 
@@ -66,3 +73,7 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
   tell the user to load it in Cubase's preset browser.
 - Automation ranges cannot be deleted, only overwritten (a flat line) or cleared per track.
 - Sample picks (`cubase_drum_loop`) go by file name: name the files used and offer to swap them.
+- Copy, paste and mute through the bridge's tools, not `cubase_run_command`: Cubase pastes a multi-track copy
+  starting on the selected track (and adds tracks where they do not fit), and `Edit/Unmute All` clears track mutes,
+  not muted events.
+- Tempo from audio can come out at half or double: the result lists both - pick the one the music means.
