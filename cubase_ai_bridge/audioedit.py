@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from cubase_ai_bridge.project import ProjectOps
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
-               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
+               "bitcrush", "downsample_hz", "chop", "break_edit", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
                "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms",
                "width", "mono_bass", "transient", "saturate", "reverse_reverb", "concert_pitch", "loudness", "formant", "dehum",
                "wobble", "pattern_gate", "autopan", "deplosive")
@@ -154,12 +154,14 @@ def declick(seg: Any, rate: int) -> Any:
     return out
 
 
-TOKEN = re.compile(r"^(r?)(\d+)$|^[-.]$", re.I)
+TOKEN = re.compile(r"^(r?)(\d+)(?:\*(\d+))?(?:\^([+-]?\d+))?$|^[-.]$", re.I)
 
 
 def chop(x: Any, rate: int, bounds: list[int], pattern: Any) -> tuple[Any, list[str]]:
     """Slices between sample bounds, played in the order of pattern: '1 2 3 3 - r4' (slice numbers from 1; '-'
-    or '.' a slice of silence; r = reversed). Every slice edge gets a 2 ms fade against clicks."""
+    or '.' a slice of silence; r = reversed); '3*4' slice 3 fired 4 times inside its step (a roll, a stutter),
+    '3^-12' slice 3 an octave down tape-style (cut or padded to its step), together 'r5*2^-7'. Every slice edge gets
+    a 2 ms fade against clicks."""
     np, _ = _libs()
     tokens = pattern.split() if isinstance(pattern, str) else [str(t) for t in pattern]
     if not tokens:
@@ -171,7 +173,8 @@ def chop(x: Any, rate: int, bounds: list[int], pattern: Any) -> tuple[Any, list[
     for tok in tokens:
         m = TOKEN.match(tok)
         if not m:
-            raise AudioEditError(f"chop pattern token {tok!r}: slice number (1..{len(slices)}), r<n> reversed, '-' silence")
+            raise AudioEditError(f"chop pattern token {tok!r}: slice number (1..{len(slices)}), r<n> reversed, "
+                                 "<n>*<k> a roll of k (2..16), <n>^<st> pitched (-24..24), '-' silence")
         if tok in ("-", "."):
             parts.append(np.zeros((len(slices[0]), x.shape[1])))
             used.append("-")
@@ -180,9 +183,78 @@ def chop(x: Any, rate: int, bounds: list[int], pattern: Any) -> tuple[Any, list[
         if not 1 <= n <= len(slices):
             raise AudioEditError(f"chop slice {n}: the event has {len(slices)} slices")
         seg = slices[n - 1][::-1] if m.group(1) else slices[n - 1]
+        step = len(slices[n - 1])
+        if m.group(4):
+            st = int(m.group(4))
+            if not -24 <= st <= 24:
+                raise AudioEditError(f"chop {tok!r}: pitch -24..24 semitones")
+            seg = resample(seg, 2 ** (-st / 12))[:step]  # tape-style: down is longer (cut), up is shorter (padded)
+            if len(seg) < step:
+                seg = np.concatenate([seg, np.zeros((step - len(seg), x.shape[1]))])
+        if m.group(3):
+            k = int(m.group(3))
+            if not 2 <= k <= 16:
+                raise AudioEditError(f"chop {tok!r}: a roll of 2..16")
+            sub = step // k
+            piece = declick(seg[:sub], rate)
+            seg = np.concatenate([piece] * k + [np.zeros((step - sub * k, x.shape[1]))])
         parts.append(declick(seg, rate))
         used.append(tok)
     return np.concatenate(parts, axis=0), used
+
+
+def break_pattern(n: int, steps_per_bar: int, intensity: float = 0.5, seed: int = 1,
+                  keep_downbeats: bool = True) -> tuple[list[str], dict[str, int]]:
+    """A breakcore edit of n slices (steps_per_bar to a bar) as a chop pattern: each step its own slice, or - with
+    chances growing with intensity 0..1 - the slice at the same place in another bar (the groove kept) or another
+    slice of its bar, reversed, pitched (-12 / -7 / -5 / +5), or a gap; the bar's downbeat kept (keep_downbeats);
+    every second bar ending in a roll on its backbeat (fired 2, 3, 4, 8 times: a snare roll rising). Seeded."""
+    import random
+
+    if not 0 <= intensity <= 1:
+        raise AudioEditError("break_edit intensity is 0..1")
+    rng = random.Random(int(seed))
+    spb = max(1, int(steps_per_bar))
+    bars = -(-n // spb)
+    counts = {"swapped": 0, "reversed": 0, "pitched": 0, "gaps": 0, "rolls": 0}
+    out: list[str] = []
+    for i in range(n):
+        pos, bar = i % spb, i // spb
+        if keep_downbeats and pos == 0:
+            out.append(str(i + 1))
+            continue
+        src = i
+        if rng.random() < 0.35 * intensity:
+            if bars > 1 and rng.random() < 0.5:
+                other = rng.randrange(bars) * spb + pos
+                src = other if other < n else i
+            else:
+                src = min(n - 1, bar * spb + rng.randrange(spb))
+            counts["swapped"] += src != i
+        if rng.random() < 0.08 * intensity:
+            out.append("-")
+            counts["gaps"] += 1
+            continue
+        tok = ("r" if rng.random() < 0.12 * intensity else "") + str(src + 1)
+        counts["reversed"] += tok.startswith("r")
+        if rng.random() < 0.1 * intensity:
+            tok += "^" + str(rng.choice((-12, -7, -5, 5)))
+            counts["pitched"] += 1
+        out.append(tok)
+    if intensity > 0 and spb >= 8:
+        back = spb // 4  # beat 2: the backbeat snare
+        for bar in range(1, bars, 2):
+            if rng.random() > intensity:
+                continue
+            snare = bar * spb + back
+            if snare >= n:
+                continue
+            for j, k in enumerate((2, 3, 4, 8)):
+                i = bar * spb + spb - 4 + j
+                if 0 <= i < n:
+                    out[i] = f"{snare + 1}*{k}"
+            counts["rolls"] += 1
+    return out, counts
 
 
 KEY_ALIASES = {"DB": "C#", "D#": "EB", "GB": "F#", "G#": "AB", "A#": "BB", "CB": "B", "FB": "E", "E#": "F", "B#": "C"}
@@ -484,6 +556,22 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             bounds = slice_bounds(value.get("grid", "1/8"), len(y))
             y, used = chop(y, rate, bounds, value["pattern"])
             done.append(f"chopped into {len(bounds) - 1} x {value.get('grid', '1/8')}: {' '.join(used)}")
+        elif name == "break_edit":
+            spec = value if isinstance(value, dict) else ({} if value is None or value is True else {"intensity": value})
+            if slice_bounds is None:
+                raise AudioEditError("break_edit needs the tempo (its slice grid)")
+            grid = spec.get("grid", "1/16")
+            bounds = slice_bounds(grid, len(y))
+            bar = slice_bounds("1 bar", len(y))
+            step = bounds[1] - bounds[0] if len(bounds) > 1 else len(y)
+            spb = max(1, round((bar[1] - bar[0]) / step)) if len(bar) > 1 else len(bounds) - 1
+            tokens, counts = break_pattern(len(bounds) - 1, spb, float(spec.get("intensity", 0.5)),
+                                           int(spec.get("seed", 1)), bool(spec.get("keep_downbeats", True)))
+            y, _ = chop(y, rate, bounds, tokens)
+            done.append(f"break edit on {grid} (intensity {float(spec.get('intensity', 0.5)):g}, seed "
+                        f"{int(spec.get('seed', 1))}): {counts['swapped']} slices swapped, {counts['reversed']} reversed, "
+                        f"{counts['pitched']} pitched, {counts['gaps']} gaps, {counts['rolls']} roll fills - as a chop "
+                        f"pattern to change by hand: {' '.join(tokens)}")
         elif name == "fit_bars":
             spec = value if isinstance(value, dict) else {"bars": value}
             bars = float(spec.get("bars", 0))
