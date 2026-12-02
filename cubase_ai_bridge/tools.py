@@ -613,6 +613,21 @@ BRIDGE_TOOLS: list[Tool] = [
                              "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1}}),
     ),
     Tool(
+        name="cubase_compare_song",
+        description=(
+            "This song against a reference WAV, as an arranger compares them: both mapped like cubase_analyze_song "
+            "(the project's mix exported once, bars start..end), then side by side - form, section lengths, how far "
+            "the sections spread in loudness, how much the main section (the loudest recurring letter) lifts over "
+            "the one before it, how much the brightness moves, when the main section first arrives, overall level, "
+            "tempo, key - with the differences worth acting on spelled out. reference_bpm when the reference's "
+            "tempo is known. ~15 s + the export. Read-only, zone=green."
+        ),
+        inputSchema=_schema({"reference": {"type": "string"},
+                             "reference_bpm": {"type": "number", "minimum": 40, "maximum": 260},
+                             "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1}},
+                            ["reference"]),
+    ),
+    Tool(
         name="cubase_read_arrangement",
         description=(
             "Reads what is on the timeline: tempo (and changes), time signature, every audio / instrument / MIDI "
@@ -1395,7 +1410,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1608,6 +1623,16 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_compare_song":
+            from cubase_ai_bridge import songmap
+            from cubase_ai_bridge.songcompare import compare
+
+            try:
+                ref = songmap.analyze(str(args["reference"]), args.get("reference_bpm"))
+            except (OSError, ValueError, RuntimeError) as e:
+                raise OpError(f"cannot map the reference: {e}") from None
+            mine = songmap.analyze_project(pm, args.get("start"), args.get("end"))
+            return {**compare(mine, ref), "ok": True, "reference_form": ref["form"], "this_form": mine["form"]}
         if name == "cubase_analyze_song":
             from cubase_ai_bridge.songmap import analyze_project
 

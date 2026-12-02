@@ -3641,8 +3641,27 @@ def test_round5() -> None:
         assert (rms[3] > 3 * rms[0]) if kind in ("riser", "reverse_cymbal") else (rms[0] > 3 * rms[3]), (kind, rms)
     tail = np.abs(make("riser", 1.0)[-240:]).max(axis=1)
     assert tail[-1] < 1e-3 and tail[-1] <= tail[0]  # faded to silence on the downbeat: no click
+
+    # song against a reference: the main section, its lift, the spread, the findings
+    from cubase_ai_bridge.songcompare import compare, main_letter
+
+    def sec(label, bars, lufs, cent=1000):
+        return {"label": label, "bars": bars, "length_bars": bars[1] - bars[0] + 1, "lufs": lufs, "centroid_hz": cent}
+
+    ref = {"form": "A B C B", "bars": 32, "tempo": {"bpm": 120}, "key": {"key": "A minor"}, "song_lufs": -14.0,
+           "sections": [sec("A", [1, 8], -24.0, 600), sec("B", [9, 16], -17.0, 900), sec("C", [17, 24], -11.0, 1800),
+                        sec("C", [25, 32], -11.0, 1800)]}
+    flat = {**ref, "song_lufs": -14.0, "sections": [sec("A", [1, 8], -15.0), sec("B", [9, 16], -14.5),
+                                                    sec("C", [17, 24], -14.0), sec("C", [25, 32], -14.0)]}
+    assert main_letter(ref["sections"]) == "C" and main_letter([sec("A", [1, 4], None), sec("B'", [5, 8], -9.0)]) == "B"
+    out = compare(flat, ref)
+    assert out["reference"]["lift_lu"] == 6.0 and out["this_song"]["lift_lu"] == 0.5 and out["reference"]["span_lu"] == 13.0
+    text = " | ".join(out["findings"])
+    for want in ("lifts +0.5 LU", "spread 1.0 LU", "changes brightness more"):
+        assert want in text, (want, text)
+    assert compare(ref, ref)["findings"] == ["no big difference in form or dynamics"]
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
-          "audio quantize)")
+          "audio quantize; to_key; transition effects; song vs reference)")
 
 def main() -> int:
     print("ai_bridge selftest")
