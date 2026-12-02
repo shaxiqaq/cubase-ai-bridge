@@ -24,7 +24,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 ## Steps
 
 1. **Frame.** `cubase_read_arrangement` (tracks, parts, tempo, signatures, markers) unless the project is empty;
-   `cubase_analyze_harmony` for the key and chords already there. Set tempo and time signatures first with
+   `cubase_analyze_harmony` for the key and chords already there. A reference track to follow:
+   `cubase_analyze_song` (its form, section lengths and energy) - plan the sections from it. Set tempo and time signatures first with
    `cubase_set_tempo_map`: later bar positions count with them, and audio already on linear-time tracks keeps its
    seconds when the tempo changes. Name sections with `cubase_edit_arrangement action='add_marker'`. Done: the
    tempo map reads back as planned.
@@ -44,12 +45,15 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    dialog while loading: load them only when the user asks. Done: the slot shows the intended plug-in and setting.
 5. **Structure.** A whole song from sections already written: `cubase_song_form` (`drop` thins an entry - an
    intro without drums). Bars: `cubase_edit_arrangement`. Single parts: `cubase_edit_event` (mute, duplicate a loop,
-   move). Then `cubase_energy_map`: every section should move against the one before - fix the ones flagged 'no
-   lift'. Done: verified, and the flags addressed or explained.
+   move). Seams: `cubase_drum_fill` and `cubase_transition_fx` (risers into, impacts on the section starts); a
+   thinner or fuller part: `cubase_edit_midi thin` / `double`. Then `cubase_energy_map` (and
+   `cubase_compare_song` against the reference): every section should move against the one before - fix the
+   ones flagged. Done: verified, and the flags addressed or explained.
 6. **Mix.** `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a
    plan in LUFS: `cubase_balance`. Pan, filters, EQ, sends with the channel tools; a chain that works on one track
    onto others: `cubase_fx_chain`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
-   `cubase_create_bus`, routing to existing ones with `cubase_set_routing`. Pumping:
+   `cubase_create_bus`, routing to existing ones with `cubase_set_routing`. A vocal that jumps in level:
+   `cubase_ride_volume`. Pumping:
    `cubase_write_automation duck={trigger: kick track}` (a plug-in side-chain needs its switch clicked once in the
    plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking. Done: the
    check's findings are addressed or reported.
@@ -57,10 +61,11 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    `cubase_clear_automation` to start a track over. Done: every lane verified.
 8. **Audio.** `cubase_render` freezes a part or track to audio (the source gets muted); `cubase_edit_audio` fades,
    splits, deletes, or processes an event (pitch, tape speed, stretch, fit to bars / tempo, tape stop, filters,
-   bit-crush, chops). Done: verified.
-9. **Deliver.** `cubase_master_loudness` (target LUFS, true-peak ceiling) or `cubase_export_mixdown analyze=true`;
-   `cubase_export_stems` / `cubase_export_midi` when stems or MIDI are wanted; save with `cubase_save_project`
-   when the user wants it kept.
+   bit-crush, chops; `quantize` a loose loop, `to_key` a loop into the song's key, `tune` one voice). Done:
+   verified.
+9. **Deliver.** Everything at once: `cubase_deliver` (master, mix, stems, MIDI, summary). Single pieces:
+   `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`. Save
+   with `cubase_save_project` when the user wants it kept.
 
 ## What the descriptions do not say
 
