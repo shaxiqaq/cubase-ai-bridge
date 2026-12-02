@@ -5396,11 +5396,57 @@ def test_round27() -> None:
     print("  round 27 OK (nudge, ghost notes, low interval limits)")
 
 
+
+def test_round28() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge.audioedit import AudioEditError, break_pattern, chop
+
+    sr = 48000
+    step = 6000
+    # eight slices, each an 8 ms burst at its start and a quiet tone after
+    x = np.zeros((step * 8, 2))
+    for i in range(8):
+        x[i * step:i * step + 400, :] = 1.0
+        x[i * step + 400:(i + 1) * step, :] = 0.05 * np.sin(2 * np.pi * 440 * np.arange(step - 400) / sr)[:, None]
+    bounds = [i * step for i in range(9)]
+    # a roll: slice 3 fired 4 times inside its step
+    y, used = chop(x, sr, bounds, "1 3*4 2")
+    assert len(y) == 3 * step and used == ["1", "3*4", "2"]
+    seg = np.abs(y[step:2 * step, 0])
+    peaks = [k * (step // 4) for k in range(4)]
+    assert all(seg[p:p + 400].max() > 0.5 for p in peaks), [seg[p:p + 400].max() for p in peaks]  # four hits
+    # pitched an octave up: the tone at 880 Hz, the step's length kept
+    tone = np.stack([np.sin(2 * np.pi * 440 * np.arange(step * 2) / sr)] * 2, axis=1)
+    y, _ = chop(tone, sr, [0, step, 2 * step], "1^12")
+    assert len(y) == step
+    f = np.fft.rfftfreq(step // 2, 1 / sr)
+    assert abs(f[np.argmax(np.abs(np.fft.rfft(y[: step // 2, 0])))] - 880) < 20
+    y, _ = chop(tone, sr, [0, step, 2 * step], "r2*2^-12")
+    assert len(y) == step
+    for bad in ("3*1", "3*40", "3^30", "x"):
+        try:
+            chop(x, sr, bounds, bad)
+            raise AssertionError(bad)
+        except AudioEditError:
+            pass
+    # the break edit: as long as the break, downbeats kept, seeded, nothing changed at intensity 0
+    toks, counts = break_pattern(64, 16, 0.8, 5)
+    assert len(toks) == 64 and all(toks[b * 16] == str(b * 16 + 1) for b in range(4))
+    assert (toks, counts) == break_pattern(64, 16, 0.8, 5) and toks != break_pattern(64, 16, 0.8, 6)[0]
+    assert counts["rolls"] >= 1 and any("*8" in t for t in toks) and counts["swapped"] > 0
+    assert break_pattern(64, 16, 0.0, 5)[0] == [str(i + 1) for i in range(64)]
+    xx = np.zeros((64 * 600, 2))
+    y, _ = chop(xx, sr, [i * 600 for i in range(65)], toks)
+    assert len(y) == len(xx)
+    print("  round 28 OK (chop rolls and pitch, breakcore break edit)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_round25, test_round26, test_round27, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_round25, test_round26, test_round27, test_round28, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
