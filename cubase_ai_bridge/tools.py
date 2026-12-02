@@ -709,6 +709,25 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["track"]),
     ),
     Tool(
+        name="cubase_transition_fx",
+        description=(
+            "Transition effects synthesised to the project's tempo and placed at section starts on an audio track "
+            "(`track`, made when missing; default 'Transitions'): kind 'riser' (noise sweeping up with a rising "
+            "tone, ending exactly on the downbeat), 'reverse_cymbal' (into the downbeat), 'impact' (a boom on it), "
+            "'downlifter' (sweeping down out of it); `bars` long (0.25-16), gain_db. at = bars where sections "
+            "start, or 'markers'. The WAVs go into the project's Audio folder; each placement is checked against "
+            "where it should end. dry_run=true plans only. ~5 s per effect. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "kind": {"type": "string", "enum": ["riser", "reverse_cymbal", "impact", "downlifter"]},
+            "at": {"type": ["string", "array", "integer"], "items": {"type": "integer"}, "default": "markers"},
+            "bars": {"type": "number", "minimum": 0.25, "maximum": 16, "default": 2},
+            "track": {"type": "string", "default": "Transitions"},
+            "gain_db": {"type": "number", "minimum": -40, "maximum": 6, "default": 0},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["kind"]),
+    ),
+    Tool(
         name="cubase_edit_arrangement",
         description=(
             "Song structure on all tracks at once: action='insert_bars' (bar, bars: empty bars before `bar`, the "
@@ -1376,7 +1395,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1593,6 +1612,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             from cubase_ai_bridge.songmap import analyze_project
 
             return analyze_project(pm, args.get("start"), args.get("end"))
+        if name == "cubase_transition_fx":
+            from cubase_ai_bridge.fxgen import TransitionOps
+
+            return TransitionOps(pm).run(str(args["kind"]), args.get("at", "markers"), float(args.get("bars", 2)),
+                                         str(args.get("track", "Transitions")), float(args.get("gain_db", 0)),
+                                         bool(args.get("dry_run", False)))
         if name == "cubase_drum_fill":
             from cubase_ai_bridge.fills import FillOps
 

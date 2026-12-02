@@ -3629,6 +3629,17 @@ def test_round5() -> None:
 
     one = {"chroma": np.eye(12)[0], "timbre": np.ones(10), "lufs": -20.0}
     assert letters([one, {**one, "lufs": None}, one]) == ["A", "-", "A"]
+
+    # transition effects: risers swell into their end, impacts and downlifters fall from their start
+    from cubase_ai_bridge.fxgen import KINDS, make
+
+    for kind in KINDS:
+        fx = make(kind, 2.0)
+        q = len(fx) // 4
+        rms = [float(np.sqrt((fx[i * q:(i + 1) * q] ** 2).mean())) for i in range(4)]
+        assert fx.shape == (96000, 2) and abs(float(np.abs(fx).max()) - 0.7) < 1e-6, kind
+        assert (rms[3] > 3 * rms[0]) if kind in ("riser", "reverse_cymbal") else (rms[0] > 3 * rms[3]), (kind, rms)
+    assert float(np.abs(make("riser", 1.0)[-10:]).max()) < 0.01  # no click on the downbeat
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
           "audio quantize)")
 
