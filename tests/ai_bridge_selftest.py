@@ -4789,11 +4789,91 @@ def test_round17() -> None:
     print("  round 17 OK (chops: slices, attack trim, note names; project report)")
 
 
+
+def test_round18() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import hum as H
+
+    sr = 48000
+    t = np.arange(sr * 6) / sr
+    rng = np.random.default_rng(18)
+    gate = (np.sin(2 * np.pi * 0.5 * t) > -0.3).astype(float)
+    vox = sum((0.08 / k) * np.sin(2 * np.pi * 196 * k * t * (1 + 0.003 * np.sin(2 * np.pi * 5 * t))) for k in range(1, 12)) * gate
+    noise = 0.002 * rng.normal(0, 1, len(t))
+
+    def st(v: Any) -> Any:
+        return np.stack([v, v], axis=1)
+
+    # 60 Hz hum (drifted to 59.9) under a voice: found where it sits, notched out, the voice untouched
+    hum = sum((0.01 / k) * np.sin(2 * np.pi * 59.9 * k * t + k) for k in (1, 2, 3, 5, 7))
+    x = st(vox + hum + noise)
+    d = H.detect_hum(x, sr)
+    assert d["base_hz"] == 60.0 and abs(d["hz"] - 59.9) < 0.05 and {1, 2, 5} <= {h["k"] for h in d["harmonics"]}, d
+    y, info = H.remove_hum(x, sr)
+    assert info["removed"] == len(info["harmonics"]), info
+    from scipy import signal as sg
+
+    f, p0 = sg.welch(x[:, 0], sr, nperseg=8192)
+    _, p1 = sg.welch(y[:, 0], sr, nperseg=8192)
+    i = int(np.argmin(abs(f - 196)))
+    assert abs(10 * np.log10(p1[i] / p0[i])) < 0.2
+    # a 50 Hz buzz without its fundamental (odd harmonics, drifted to 50.2)
+    buzz = sum(0.004 * np.sin(2 * np.pi * 50.2 * k * t + k) for k in (3, 5, 7, 9))
+    b = H.detect_hum(st(vox + buzz + noise), sr)
+    assert b["base_hz"] == 50.0 and abs(b["hz"] - 50.2) < 0.05 and {3, 5, 9} <= {h["k"] for h in b["harmonics"]}, b
+    # no hum: a voice, a pad on A (its 12th harmonic of 55 Hz is 660 = 11 x 60), basses just off the mains
+    assert H.detect_hum(st(vox + noise), sr) is None
+    pad = sum(0.05 * np.sin(2 * np.pi * f0 * t) for f0 in (110, 138.6, 164.8, 220)) + sum(0.03 / k * np.sin(2 * np.pi * 55 * k * t) for k in range(1, 12))
+    assert H.detect_hum(st(pad + noise), sr) is None
+    for f0 in (49.0, 58.27, 61.74, 98.0):
+        bass = sum(0.1 / k * np.sin(2 * np.pi * f0 * k * t) for k in range(1, 12))
+        assert H.detect_hum(st(bass + noise), sr) is None, f0
+    try:
+        H.remove_hum(st(vox + noise), sr)
+        raise AssertionError("no hum")
+    except H.HumError:
+        pass
+
+    # wobble: the pitch sways by the asked cents (measured on a tone), the length kept; the gate: muted steps down
+    from scipy.signal import hilbert
+
+    from cubase_ai_bridge import motion as M
+
+    tone = st(0.2 * np.sin(2 * np.pi * 440 * t))
+    y, info = M.wobble(tone, sr, wow_cents=20, flutter_cents=0, drift=0)
+    assert y.shape == tone.shape and 18 < info["peak_cents"] < 24, info
+    c = 1200 * np.log2(np.diff(np.unwrap(np.angle(hilbert(y[:, 0])))) * sr / (2 * np.pi)/ 440)[sr // 2:-sr // 2]
+    assert 16 < np.percentile(c, 99) < 24 and -24 < np.percentile(c, 1) < -16 and abs(c.mean()) < 3, (np.percentile(c, 1), c.mean())
+    step = sr // 8
+    g, gi = M.pattern_gate(tone, sr, list(range(0, len(t) + 1, step)), "x-x- xx-x", depth_db=-40)
+    assert gi["pattern"] == "x-x-xx-x" and gi["steps"] == 48 and gi["played"] == 30, gi
+    lv = [20 * np.log10(np.sqrt((g[i * step + 500:(i + 1) * step - 500, 0] ** 2).mean() / (tone[i * step + 500:(i + 1) * step - 500, 0] ** 2).mean()))
+          for i in range(8)]
+    assert [round(v) for v in lv] == [0, -40, 0, -40, 0, 0, -40, 0], lv
+    assert np.abs(np.diff(g[:, 0])).max() <= np.abs(np.diff(tone[:, 0])).max() + 1e-6  # no click at the edges
+    # autopan: hard left a quarter of the way through the cycle, hard right at three quarters, the power kept
+    y, _ = M.autopan(tone, sr, sr, depth=1.0)
+    win = sr // 50
+    for q, side in ((1, 0), (3, 1)):
+        a = int(q * sr / 4) - win // 2
+        lv = 20 * np.log10(np.sqrt((y[a:a + win] ** 2).mean(axis=0)) / np.sqrt((tone[a:a + win] ** 2).mean(axis=0)) + 1e-12)
+        assert lv[side] > 2.5 and lv[1 - side] < -25, (q, lv)
+    assert abs((y ** 2).sum(axis=1).mean() / (tone ** 2).sum(axis=1).mean() - 1) < 0.01
+    for bad in ("xxxx", "----", "x?x-"):
+        try:
+            M.parse_pattern(bad)
+            raise AssertionError(bad)
+        except M.MotionError:
+            pass
+    print("  round 18 OK (hum and buzz notched out, voices / pads / basses left alone; wow and flutter; pattern gate)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
