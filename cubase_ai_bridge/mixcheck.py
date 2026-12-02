@@ -565,15 +565,12 @@ class MixCheckOps:
                 row["analysis_error"] = str(e)
         return row
 
-    def _stems(self, ops: Any, wanted: Any, start: Any, end: Any, folder: Path, stamp: str,
-               keep: bool) -> dict[str, Any]:
-        """Solo each track in turn, export the section, measure it; the solo states are put back afterwards."""
-        names = self._stem_tracks(ops, wanted)
-        if not names:
-            raise self.Error("no audio / instrument / group tracks to export as stems")
+    def solo_exports(self, ops: Any, names: list[str], start: Any, end: Any, folder: Path, stamp: str,
+                     measure: Any = None) -> dict[str, Any]:
+        """Solo each track in turn and export the section to folder; measure(name, file) -> a row per track (the
+        file is left for the caller). Solo states are put back afterwards."""
         before = {t["name"]: bool(t.get("solo")) for t in ops.list_channels()["tracks"] if t["name"]}
-        levels: dict[str, list[float | None]] = {}
-        per_track: dict[str, Any] = {}
+        rows: dict[str, Any] = {}
         try:
             for n, on in before.items():
                 if on:
@@ -583,28 +580,45 @@ class MixCheckOps:
                 ops.set_channel(n, solo=True)
                 try:
                     exp = self.media.export_mixdown(name=f"stem_{stamp}_{safe}", start=start, end=end,
-                                                    folder=str(folder / "audio"))
+                                                    folder=str(folder), overwrite=True)
                 finally:
                     ops.set_channel(n, solo=False)
-                p = profile(exp["file"])
-                if p["lufs"] is None:
-                    per_track[n] = {"silent": True}
-                else:
-                    top = max((i for i, v in enumerate(p["bands_db"]) if v is not None), key=lambda i: p["bands_db"][i])
-                    per_track[n] = {"lufs": p["lufs"], "true_peak_dbtp": p["true_peak_dbtp"],
-                                    "strongest_band": _band_name(top), "regions_pct": p["regions_pct"]}
-                    levels[n] = p["bands_db"]
-                if keep:
-                    per_track[n]["file"] = exp["file"]
-                else:
-                    try:
-                        Path(exp["file"]).unlink()
-                    except OSError:
-                        pass
+                if not exp.get("ok") or not exp.get("file"):
+                    raise self.Error(f"the export of {n!r} failed", exp)
+                rows[n] = measure(n, exp["file"]) if measure else {"file": exp["file"]}
         finally:
             for n, on in before.items():
                 if on:
                     ops.set_channel(n, solo=True)
+        return rows
+
+    def _stems(self, ops: Any, wanted: Any, start: Any, end: Any, folder: Path, stamp: str,
+               keep: bool) -> dict[str, Any]:
+        """Solo each track in turn, export the section, measure it; the solo states are put back afterwards."""
+        names = self._stem_tracks(ops, wanted)
+        if not names:
+            raise self.Error("no audio / instrument / group tracks to export as stems")
+        levels: dict[str, list[float | None]] = {}
+
+        def measure(n: str, file: str) -> dict[str, Any]:
+            p = profile(file)
+            if p["lufs"] is None:
+                row: dict[str, Any] = {"silent": True}
+            else:
+                top = max((i for i, v in enumerate(p["bands_db"]) if v is not None), key=lambda i: p["bands_db"][i])
+                row = {"lufs": p["lufs"], "true_peak_dbtp": p["true_peak_dbtp"],
+                       "strongest_band": _band_name(top), "regions_pct": p["regions_pct"]}
+                levels[n] = p["bands_db"]
+            if keep:
+                row["file"] = file
+            else:
+                try:
+                    Path(file).unlink()
+                except OSError:
+                    pass
+            return row
+
+        per_track = self.solo_exports(ops, names, start, end, folder / "audio", stamp, measure)
         return {"tracks": per_track, "masking": masking(levels)[:8],
                 "how": f"each track soloed and exported over the same range; a range masks when both tracks are within "
                        f"{CARRY_DB:g} dB of their own strongest band and within {MASK_DB:g} dB of each other there"}

@@ -235,6 +235,9 @@ class ProjectOps:
         p = Path(path).expanduser().resolve()
         if not p.is_file():
             raise ProjectError(f"project file not found: {p}")
+        from cubase_ai_bridge.mixing import clear_pending
+
+        clear_pending()  # strip sections switched on before are built when a project loads
         name = p.stem
         steps: list[str] = []
         open_now = self.desk.project_windows()
@@ -342,6 +345,48 @@ class ProjectOps:
         if d is not None:
             raise self._pending(d, "saving")
         return {"ok": True, "saved": True}
+
+    def reload(self, why: str = "") -> dict[str, Any]:
+        """Save the active project, close it and open it again (a copy of the saved file is kept in the backups
+        folder). Cubase builds some processing only when a project loads - a channel strip section switched on
+        through the API among it."""
+        from datetime import datetime
+
+        from cubase_ai_bridge.projectfile import backup_folder
+
+        self.guard_single_project()
+        t0 = time.monotonic()
+        path = Path(self.project_folder()) / f"{self.desk.project_windows()[0]}.cpr"
+        mtime = path.stat().st_mtime if path.exists() else 0.0
+        self.save_project()
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                if path.stat().st_mtime > mtime and self.desk.file_released(path):
+                    break
+            except OSError:
+                pass
+            time.sleep(0.3)
+        else:
+            raise ProjectError("Cubase did not finish saving the project (nothing was closed)", {"file": str(path)})
+        time.sleep(0.5)
+        backup = backup_folder() / f"{path.stem}-{datetime.now():%Y%m%d-%H%M%S}.cpr"
+        shutil.copyfile(path, backup)
+        for _ in range(4):
+            if self.close_project(False).get("ok"):
+                break
+            time.sleep(1.5)
+        else:
+            raise ProjectError("the project did not close for the reload (it is saved)", {"file": str(path)})
+        deadline = time.monotonic() + 20
+        while not self.desk.file_released(path) and time.monotonic() < deadline:
+            time.sleep(0.3)
+        self.open_project(str(path))
+        if not self.desk.project_windows():
+            raise ProjectError("the project did not open again after the reload (it is saved: open it with "
+                               "cubase_open_project)", {"file": str(path)})
+        return {"ok": True, "why": why, "file": str(path), "backup": str(backup),
+                "took_s": round(time.monotonic() - t0, 1)}
 
     def close_project(self, save: bool | None = None) -> dict[str, Any]:
         """Close the active project. save=None refuses when there are unsaved changes."""

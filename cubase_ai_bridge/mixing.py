@@ -32,6 +32,28 @@ SLOPES = (6, 12, 24, 36, 48)
 EQ_BANDS = 4
 EQ_ON, EQ_TYPE, EQ_GAIN, EQ_FREQ, EQ_Q = 4224, 4228, 4232, 4236, 4240
 MODULE_ON, MODULE_BYPASS = 4098, 4102
+# The Strip section as a whole (its folder object): bypass and 'activate'. A channel's strip section starts
+# inactive; the modules in it (the channel EQ included) do nothing until it is active. Switched on through the API
+# it reads active at once, but Cubase only builds its processing when the project loads (measured in Cubase 15:
+# an EQ cut on a freshly activated strip changed nothing until the project was saved and opened again; toggling
+# the EQ / strip bypass did not help). Once loaded active, EQ changes are heard immediately.
+STRIP_BYPASS, STRIP_ACTIVE = 4096, 4097
+# Channel objects whose strip section was switched on through the API since a project last loaded: changes on them
+# are not heard until it loads again (ProjectOps.open_project clears this).
+_PENDING: set[int] = set()
+
+
+def pending_reload() -> bool:
+    return bool(_PENDING)
+
+
+def clear_pending() -> None:
+    _PENDING.clear()
+
+
+RELOAD_NOTE = ("the channel's strip section (where the channel EQ sits) was inactive: it is switched on now, but "
+               "Cubase builds its processing only when the project loads - until the project is saved and opened "
+               "again (reload=true does that) the EQ / module changes are not heard")
 SEND_ON, SEND_LEVEL, SEND_PRE, SEND_DEST = 4096, 4097, 4098, 4099
 
 # Words for strip modules -> parts of the module names Cubase shows ("Standard Compressor", "Noise Gate" ...).
@@ -78,7 +100,32 @@ class ChannelStrip:
                     for n, s in enumerate(found)]
 
         return {"ref": ref, "id": cid, "kind": rows[0]["tname"] if rows else "", "filter": folders.get("inputfilter"),
-                "strips": slots("strips"), "sends": slots("sends")}
+                "strips": slots("strips"), "sends": slots("sends"), "strip_folder": folders.get("strips")}
+
+    def _section(self, lay: dict[str, Any]) -> dict[str, Any] | None:
+        if lay.get("strip_folder") is None:
+            return None
+        v = self._vals(lay["strip_folder"])
+        return {"active": _flag(v.get(STRIP_ACTIVE)), "bypass": _flag(v.get(STRIP_BYPASS))}
+
+    def _ensure_active(self, lay: dict[str, Any], result: dict[str, Any]) -> None:
+        """Switch an inactive strip section on (reported: the project must load again for it to be heard)."""
+        sec = self._section(lay)
+        if sec is None:
+            return
+        if sec["active"] is False:
+            self.d.set_flag(lay["strip_folder"], STRIP_ACTIVE, True)
+            _PENDING.add(lay["id"])
+            result["strip_activated"] = True
+            result["reload_needed"] = True
+            result["note"] = RELOAD_NOTE
+        elif lay["id"] in _PENDING:  # switched on earlier in this session, not loaded since
+            result["reload_needed"] = True
+            result["note"] = RELOAD_NOTE.replace("was inactive: it is switched on now", "was switched on earlier")
+        if sec["bypass"]:
+            result["strip_bypassed"] = True
+            result["note"] = ((result.get("note") or "") + "; " if result.get("note") else "") + (
+                "the channel's whole strip section is bypassed: nothing in it is heard")
 
     def _vals(self, obj: int) -> dict[int, dict[str, Any]]:
         return {int(p["tag"]): p for p in self.d.params(obj)}
@@ -141,6 +188,9 @@ class ChannelStrip:
             result["pre_filter"] = self._filter_state(lay["filter"])
         eq = self._eq_slot(lay)
         result["eq"] = self._eq_state(eq) if eq else None
+        section = self._section(lay)
+        if section is not None:
+            result["strip_section"] = section
         result["strip_modules"] = self._modules(lay)
         sends = [self._send_state(s) for s in lay["sends"]]
         result["sends"] = [s for s in sends if s["destination"] or s["on"]]
@@ -223,6 +273,8 @@ class ChannelStrip:
                   "eq_on": state["on"], "eq_bypass": state["bypass"], "changes": changes}
         if state["on"] is False or state["bypass"]:
             result["note"] = "the channel EQ itself is off or bypassed; switch it with cubase_set_strip_module module='eq'"
+        if on:
+            self._ensure_active(lay, result)
         return result
 
     # ------------------------------------------------------- strip modules --
@@ -283,8 +335,11 @@ class ChannelStrip:
                 r = self._write(obj, int(p["tag"]), value)
             changes[p["title"]] = {"before": before, **r}
         sv = self._vals(slot["id"])
-        return {"channel": lay["ref"].label(), "slot": slot["n"], "module": slot["child"]["title"],
-                "on": _flag(sv.get(MODULE_ON)), "bypass": _flag(sv.get(MODULE_BYPASS)), "changes": changes}
+        result = {"channel": lay["ref"].label(), "slot": slot["n"], "module": slot["child"]["title"],
+                  "on": _flag(sv.get(MODULE_ON)), "bypass": _flag(sv.get(MODULE_BYPASS)), "changes": changes}
+        if on or params:
+            self._ensure_active(lay, result)
+        return result
 
     # --------------------------------------------------------------- sends --
 

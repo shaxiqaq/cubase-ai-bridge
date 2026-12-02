@@ -457,7 +457,8 @@ class FakeDirect:
             FParam(4203, "LC-On", "onoff", 0.0), FParam(4204, "LC-Freq", "hz", 0.0), FParam(4210, "LC-Slope", "choice", 0.25, SLOPE_OPTIONS),
             FParam(4205, "HC-On", "onoff", 0.0), FParam(4206, "HC-Freq", "hz", 1.0), FParam(4211, "HC-Slope", "choice", 0.25, SLOPE_OPTIONS),
         ])
-        self._node(cid + 21, "Strips", "Strips", "Strips", cid, [])
+        # the strip section's bypass / activate (active here; a fresh Cubase channel starts inactive)
+        self._node(cid + 21, "Strips", "Strips", "Strips", cid, [FParam(4096, "旁通", "flag", 0.0), FParam(4097, "激活", "flag", 1.0)])
         modules = {3: ("EQ", "EQ")}
         if title == "钢琴 Piano":
             modules[2] = ("Compressor", "Standard Compressor")
@@ -3793,11 +3794,260 @@ def test_round6() -> None:
             pass
     print("  round 6 OK (song chords, fit to chords, bass on the kick, song setup plan)")
 
+
+def _synth_voice(sr: int = 48000, keys: tuple[int, ...] = (57, 60, 64, 62)) -> Any:
+    """One voice: a note every 0.9 s (0.6 s long, vibrato, three partials), pauses between; frames x 2."""
+    import numpy as np
+
+    t = np.arange(int((0.2 + 0.9 * len(keys)) * sr)) / sr
+    x = np.zeros(len(t))
+    for i, k in enumerate(keys):
+        a, b = int((0.2 + i * 0.9) * sr), int((0.8 + i * 0.9) * sr)
+        f = 440 * 2 ** ((k - 69) / 12)
+        tt = t[a:b] - t[a]
+        ph = 2 * np.pi * f * tt + 0.3 * np.sin(2 * np.pi * 5 * tt)
+        env = np.minimum(1, tt / 0.03) * np.minimum(1, (tt[-1] - tt) / 0.05)
+        x[a:b] = 0.3 * env * (np.sin(ph) + 0.5 * np.sin(2 * ph) + 0.25 * np.sin(3 * ph))
+    return np.stack([x, x], axis=1)
+
+
+def test_round7() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import audiofx as FX
+    from cubase_ai_bridge.audioedit import AudioEditError, process
+    from cubase_ai_bridge.audiomidi import melody
+
+    sr = 48000
+    rng = np.random.default_rng(1)
+    clean = _synth_voice(sr)
+    db = lambda v: 20 * np.log10(np.sqrt(np.mean(v ** 2)) + 1e-15)  # noqa: E731
+
+    # denoise: hiss learned from the pauses; the notes come closer to the clean voice, the pauses go down
+    noisy = clean + rng.normal(0, 0.003, clean.shape)
+    y, info = FX.denoise(noisy, sr)
+    assert info["noise_down_db"] > 10 and abs(info["loud_change_db"]) < 0.5, info
+    notes = np.abs(clean[:, 0]) > 0
+    assert db(y[notes] - clean[notes]) < db(noisy[notes] - clean[notes]) - 6, "denoise must not eat the voice"
+    try:
+        FX.denoise(rng.normal(0, 0.1, (sr * 2, 2)), sr)  # all noise: nothing quieter to learn from
+        raise AssertionError("no pause")
+    except FX.AudioFxError:
+        pass
+
+    # declick: spikes bridged, a drum-like onset left alone
+    clicky = clean + rng.normal(0, 0.0005, clean.shape)
+    spots = rng.integers(sr // 10, len(clean) - sr // 10, 12)
+    for st in spots:
+        clicky[st] += 0.4 * rng.choice([-1, 1])
+        clicky[st + 1] -= 0.2
+    d0 = len(clean) - sr // 5
+    clicky[d0:d0 + 2000] += rng.normal(0, 0.4, (2000, 2)) * np.exp(-np.arange(2000) / 400)[:, None]
+    found = FX.find_clicks(clicky, sr)
+    assert all(any(a <= st < b for a, b in found) for st in spots), (found, sorted(spots))
+    assert not any(a <= d0 + 5 < b for a, b in found), "an onset is not a click"
+    y, info = FX.remove_clicks(clicky, sr)
+    assert info["clicks_found"] == 12 and info["clicks_left"] == 0, info
+    assert db(y[notes] - clean[notes]) < -45
+
+    # gate: the pauses go down, the notes stay
+    y, info = FX.gate(noisy, sr)
+    pause = slice(int(0.85 * sr), int(1.05 * sr))
+    assert db(y[pause]) < db(noisy[pause]) - 10 and info["gated_parts"] >= 4, info
+    assert abs(db(y[notes]) - db(noisy[notes])) < 0.5
+    try:
+        FX.gate(rng.normal(0, 0.1, (sr, 2)), sr)  # steady: nothing quiet to take out
+        raise AssertionError("steady")
+    except FX.AudioFxError:
+        pass
+
+    # harmony: a third up in A minor, heard again on the target pitches; a third down
+    y, info = FX.harmony(clean, sr, "A minor", 3)
+    assert info["on_target"] == "4 of 4", info
+    assert [round(m["pitch"]) for m in melody(y, sr)] == [60, 64, 67, 65]
+    y, info = FX.harmony(clean, sr, "A minor", -3)
+    assert [round(m["pitch"]) for m in melody(y, sr)] == [53, 57, 60, 59], info
+    assert np.max(np.abs(y[int(0.85 * sr):int(1.05 * sr)])) < 1e-6  # nothing between the notes by default
+
+    # double: a few ms of wandering delay, a few cents
+    y, info = FX.double(clean, sr)
+    assert 17 < info["delay_ms"][0] < info["delay_ms"][1] < 23 and 2 < info["detune_cents"] < 25, info
+    lag = np.argmax(np.abs(y[:, 0]) > 1e-3) - np.argmax(np.abs(clean[:, 0]) > 1e-3)  # the first note comes later
+    assert 0.017 * sr < lag < 0.023 * sr, lag
+
+    # through process(): the operations and their reports
+    y, done = process(noisy, sr, [{"denoise": True}, {"gate": True}, {"declick": 1.0}])
+    assert done[0].startswith("denoised") and done[1].startswith("gated") and done[2].startswith("declicked"), done
+    y, done = process(clean, sr, [{"harmony": {"interval": 3, "scale": "A minor"}}])
+    assert "third up in A minor" in done[0] and "4 of 4" in done[0], done
+    try:
+        process(clean, sr, [{"harmony": 9}])
+        raise AssertionError("interval 9")
+    except AudioEditError:
+        pass
+
+    # resonances: a fixed 2.5 kHz peak in a voice is found (the partials of its notes are not), cut, and smaller after
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import eqcarve as EC
+
+    def peaking(x: Any, f0: float, g: float, q: float) -> Any:
+        a_, w = 10 ** (g / 40), 2 * np.pi * f0 / sr
+        al = np.sin(w) / (2 * q)
+        return sg.lfilter([1 + al * a_, -2 * np.cos(w), 1 - al * a_], [1 + al / a_, -2 * np.cos(w), 1 - al / a_], x, axis=0)
+
+    voice = _synth_voice(sr, (57, 60, 64, 62, 59, 65, 67, 64, 60, 57))
+    breathy = voice + rng.normal(0, 0.02, voice.shape) * (np.abs(voice[:, :1]) > 0)
+    assert EC.find_resonances(breathy, sr) == [], "a note's partials are not resonances"
+    ringing = peaking(breathy, 2500, 12, 6)
+    found = EC.find_resonances(ringing, sr)
+    assert len(found) == 1 and abs(found[0]["freq_hz"] - 2500) < 40 and found[0]["share"] >= 0.75, found
+    cut = EC.plan_resonance_cuts(found)[0]
+    assert cut["type"] == "Parametric II" and -6.0 <= cut["gain_db"] < -4 and 3 < cut["q"] < 8, cut
+    fixed = peaking(ringing, cut["freq_hz"], cut["gain_db"], 1.55 * cut["q"] ** 0.82)  # the measured EQ model
+    assert EC.excess_at(fixed, sr, [cut["freq_hz"]])[0] <= found[0]["excess_db"] - 2.0
+    assert [EC.display_q(o) for o in (1 / 3, 2 / 3, 1, 0.05)] == [3.5, 1.5, 1.0, 12.0]
+    assert EC.free_bands([{"band": 1, "on": True, "gain": "3.0dB"}, {"band": 2, "on": False, "gain": "5dB"},
+                          {"band": 3, "on": True, "gain": "0.0dB"}, {"band": 4, "on": True, "gain": "-2dB"}]) == [2, 3]
+
+    # unmask: who yields (priority, a lead part, or the one the range matters less to), merged cuts, pan apart
+    from cubase_ai_bridge.mixcheck import CENTERS
+
+    def lv(peak_hz: float, top: float, width: float) -> list:
+        return [top - 12 * abs(math.log2(fc / peak_hz)) / width for fc in CENTERS]
+
+    levels = {"Pad": lv(400, -20, 1.5), "Keys": lv(630, -22, 1.2), "Bass": lv(80, -18, 0.8), "Vox": lv(1600, -19, 1.0)}
+    cuts, pairs = EC.plan_unmask(levels)
+    assert [(m["tracks"], m["yields"]) for m in pairs] == [(["Pad", "Keys"], "Pad"), (["Keys", "Vox"], "Keys")], pairs
+    assert [(c["track"], c["type"], c["gain_db"]) for c in cuts] == [("Keys", "Parametric II", -2.8), ("Pad", "Parametric II", -4.0)], cuts
+    assert 600 < cuts[1]["freq_hz"] < 660 and cuts[1]["q"] == 1.0 and cuts[1]["for"] == ["Keys"]
+    cuts, pairs = EC.plan_unmask(levels, ["Keys", "Pad"])
+    assert pairs[0]["yields"] == "Pad" and pairs[0]["why"] == "lower in priority"
+    assert EC.plan_pan(pairs, {n: 0.0 for n in levels}, {"Pad": 400, "Keys": 630, "Bass": 80, "Vox": 1600}) == {
+        "Pad": -30.0, "Keys": 30.0}  # the vocal and the bass stay in the middle
+    assert EC.plan_pan(pairs, {"Pad": -40.0, "Keys": 0.0}, {}) == {}  # already placed: left alone
+    assert EC.predicted_drop({"type": "Parametric II", "freq_hz": 632, "gain_db": -4.0, "q": 1.0,
+                              "from_hz": 445, "to_hz": 898}) < -2.0
+
+    # the Cubase side with the fakes (every export is the same 1 kHz tone: the two tracks mask each other there)
+    import tempfile
+
+    from cubase_ai_bridge.client import BridgeClient
+    from cubase_ai_bridge.mixcheck import MixCheckOps
+    from cubase_ai_bridge.project import ProjectOps
+
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        project = Path(tmp_name) / "AIBridge_Test"
+        project.mkdir()
+        client = BridgeClient(transport_factory=fake)
+        client.project_path = str(project / "AIBridge_Test.cpr")
+        pm = ProjectOps(client, desk=FakeMediaDesk(fake, project))
+        ops = pm._ops()
+        carve = EC.EqCarveOps(MixCheckOps(pm))
+        ops.set_channel("Drums", solo=True)
+        r = carve.unmask(["Bass", "钢琴 Piano"], 1, 3, dry_run=True)
+        assert r["masking"][0]["tracks"] == ["Bass", "钢琴 Piano"] and r["cuts"][0]["freq_hz"] == 1000, r
+        assert all(not b["on"] or abs(EC._num(b["gain"])) < 0.05 for b in ops.strip.read(r["cuts"][0]["track"])["eq"]["bands"])
+        r = carve.unmask(["Bass", "钢琴 Piano"], 1, 3)
+        band = next(b for b in ops.strip.read(r["cuts"][0]["track"])["eq"]["bands"] if b["band"] == r["checks"][0]["band"])
+        assert band["on"] and band["type"] == "Parametric II" and abs(EC._num(band["gain"]) - r["cuts"][0]["gain_db"]) < 0.2, band
+        assert r["checks"][0]["measured_db"] == 0.0 and r["verified"] is False, r  # the fake export ignores the EQ
+        json.dumps(r)  # plain JSON types only (no numpy bools)
+        assert [x["name"] for x in ops.list_channels()["tracks"] if x["solo"]] == ["Drums"]  # solos put back
+        assert not list((project / ".ai_mixchecks" / "audio").iterdir())  # stem files removed
+        r = carve.resonances(["Bass"], 1, 3)
+        assert r["tracks"]["Bass"]["resonances"] == [] and "nothing to cut" in r["note"], r
+        json.dumps(r)
+
+    # fold into a range: by octaves, last in the chain (an octave double folded onto its original merges)
+    from cubase_ai_bridge.compose import ComposeError
+    from cubase_ai_bridge.midiedit import RANGES, fold_into, parse_range, transform
+
+    line = [{"start": i * 480, "end": i * 480 + 400, "key": k, "vel": 90 + i, "channel": 0} for i, k in enumerate((20, 40, 60, 80))]
+    got, moved = fold_into(line, *RANGES["bass"])
+    assert [n["key"] for n in got] == [32, 40, 60, 56] and moved == 2, got
+    assert parse_range(["E0", "G3"])[:2] == (28, 67) and parse_range("Cello")[:2] == (36, 76)  # C3 = 60
+    for bad in ("kazoo", ["C3", "E3"], [1, 2, 3]):
+        try:
+            parse_range(bad)
+            raise AssertionError(bad)
+        except ComposeError:
+            pass
+    folded = transform(line[2:3], double=[12], fold_range=[48, 70])  # 60 and its double 72 -> 60 (one note)
+    assert [(n["key"], n["vel"]) for n in folded] == [(60, 92)], folded
+
+    # samples that sound like a given one: kicks find kicks, hats find hats; fingerprints kept in the index
+    import json as _json
+
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import samples as SM
+
+    fs = 44100
+
+    def kick(f0: float, decay: float) -> Any:
+        k = np.arange(int(fs * 0.6))
+        sweep = f0 * (1 + 2 * np.exp(-k / (fs * 0.02)))
+        return 0.8 * np.sin(2 * np.pi * np.cumsum(sweep) / fs) * np.exp(-k / (fs * decay))
+
+    def noise_hit(lo: float, hi: float, decay: float, body: float = 0.0) -> Any:
+        k = np.arange(int(fs * 0.4))
+        sos = sg.butter(4, [lo, hi], btype="bandpass", fs=fs, output="sos")
+        x = sg.sosfilt(sos, rng.normal(0, 1, k.size)) * np.exp(-k / (fs * decay))
+        if body:
+            x = x + body * np.sin(2 * np.pi * 190 * k / fs) * np.exp(-k / (fs * 0.05))
+        return 0.5 * x / np.max(np.abs(x))
+
+    with tempfile.TemporaryDirectory() as tmp_name:
+        root = Path(tmp_name) / "kit"
+        root.mkdir()
+        sounds = {"k1.wav": kick(50, 0.15), "k2.wav": kick(55, 0.2), "k3.wav": kick(45, 0.12),
+                  "s1.wav": noise_hit(1000, 8000, 0.08, 0.8), "s2.wav": noise_hit(900, 7000, 0.1, 0.6),
+                  "h1.wav": noise_hit(7000, 16000, 0.02), "h2.wav": noise_hit(6000, 15000, 0.03),
+                  "pad.wav": 0.2 * np.sin(2 * np.pi * 220 * np.arange(fs * 3) / fs)}
+        for name, x in sounds.items():
+            wavfile.write(root / name, fs, np.stack([x, x], axis=1).astype(np.float32))
+        probe = Path(tmp_name) / "new_kick.wav"
+        wavfile.write(probe, fs, np.stack([kick(52, 0.17)] * 2, axis=1).astype(np.float32))
+        idx = Path(tmp_name) / "samples.json"
+        SM.index_folders([str(root)], path=idx)
+        r = SM.find(like=str(probe), path=idx, limit=8)
+        order = [Path(x["file"]).name for x in r["results"]]
+        assert set(order[:3]) == {"k1.wav", "k2.wav", "k3.wav"} and r["compared"] == 8, order
+        assert r["results"][0]["similarity"] > r["results"][3]["similarity"]
+        hats = [Path(x["file"]).name for x in SM.find(like=str(root / "h1.wav"), path=idx, limit=3)["results"]]
+        assert hats[0] == "h2.wav", hats  # the file itself is left out
+        assert all("fp" in v for v in _json.loads(idx.read_text(encoding="utf-8"))["files"].values())
+        only = [Path(x["file"]).name for x in SM.find(like=str(probe), min_s=2, path=idx)["results"]]
+        assert only == ["pad.wav"], only  # the other filters narrow what is compared
+
+    # an inactive strip section: an EQ band switches it on and says the project must load again to be heard
+    fake, ops = make(da=True)
+    cid = ops.direct.channel_id(ops.resolve("Bass"))
+    section = next(p for p in fake.direct.pmap[cid + 21] if p.tag == 4097)
+    section.p = 0.0
+    r = ops.strip.set_eq("Bass", 2, gain_db=-3.0)
+    assert r["strip_activated"] and r["reload_needed"] and "project loads" in r["note"], r
+    assert section.p == 1.0 and ops.strip.read("Bass")["strip_section"] == {"active": True, "bypass": False}
+    r = ops.strip.set_eq("Bass", 2, gain_db=-4.0)
+    assert "strip_activated" not in r and r["reload_needed"], r  # still not loaded since it was switched on
+    r = ops.strip.set_eq("Bass", 3, on=False)
+    assert "reload_needed" not in r  # switching a band off needs nothing
+    from cubase_ai_bridge import mixing as MX
+
+    assert MX.pending_reload()
+    MX.clear_pending()  # what opening a project does
+    r = ops.strip.set_eq("Bass", 2, gain_db=-5.0)
+    assert "reload_needed" not in r, r
+    print("  round 7 OK (denoise, declick, gate, harmony, double, resonances, unmask, fold range, similar samples, "
+          "strip section)")
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

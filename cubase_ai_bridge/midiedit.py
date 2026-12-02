@@ -91,7 +91,7 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
               velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
               strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
               thin: dict[str, Any] | None = None, chord_tones: list[tuple[int, int, set[int]]] | None = None,
-              chords_on: str = "beats") -> list[dict[str, Any]]:
+              chords_on: str = "beats", fold_range: Any = None) -> list[dict[str, Any]]:
     """The edited copies of notes ({'start', 'end', 'key', 'vel', 'channel'}, ticks), in this order: transpose,
     quantize (toward the grid by `strength` %; swing 50..75 delays every second grid step like an MPC's swing),
     length (legato / quarters / scale), velocity (set, scale %, add), humanize (random offsets up to the given ticks
@@ -241,7 +241,61 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
     for n in out:
         n["vel"] = max(1, min(127, int(n["vel"])))
         n["end"] = max(n["start"] + 1, int(n["end"]))
+    if fold_range is not None:
+        lo, hi, _ = parse_range(fold_range)
+        out = fold_into(out, lo, hi)[0]
     return out
+
+
+# Sounding ranges as MIDI numbers (middle C = 60): what the instrument (or voice) plays comfortably
+RANGES = {
+    "bass": (28, 67), "electric bass": (28, 67), "double bass": (28, 67), "contrabass": (28, 67), "cello": (36, 76),
+    "viola": (48, 88), "violin": (55, 100), "flute": (60, 96), "piccolo": (74, 108), "oboe": (58, 91),
+    "clarinet": (50, 91), "bassoon": (34, 75), "trumpet": (54, 82), "trombone": (40, 72), "horn": (34, 77),
+    "french horn": (34, 77), "tuba": (26, 58), "alto sax": (49, 81), "tenor sax": (44, 76), "baritone sax": (36, 69),
+    "guitar": (40, 88), "piano": (21, 108), "harp": (24, 103), "glockenspiel": (79, 108), "marimba": (45, 96),
+    "soprano": (60, 81), "mezzo": (57, 77), "alto": (53, 74), "tenor": (48, 69), "baritone": (45, 65),
+    "bass voice": (40, 62),
+}
+
+
+def parse_range(value: Any) -> tuple[int, int, str]:
+    """[low, high] (MIDI numbers or names, C3 = 60) or an instrument / voice name -> (low, high, label)."""
+    if isinstance(value, str):
+        key = value.strip().casefold()
+        if key not in RANGES:
+            raise ComposeError(f"fold_range {value!r}: [low, high] or one of {', '.join(sorted(RANGES))}")
+        return RANGES[key][0], RANGES[key][1], key
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ComposeError("fold_range is [low, high] (e.g. ['E0', 'G3'] or [40, 72]) or an instrument name")
+    lo, hi = pitch(value[0]), pitch(value[1])
+    if hi - lo < 11:
+        raise ComposeError("fold_range must span at least 11 semitones for every note to fit")
+    return lo, hi, f"{note_name(lo)}..{note_name(hi)}"
+
+
+def fold_into(notes: list[dict[str, Any]], lo: int, hi: int) -> tuple[list[dict[str, Any]], int]:
+    """Notes below lo / above hi moved by whole octaves into lo..hi; a note landing on another at the same start
+    and key merges into it (the louder stays, the longer end). -> (notes, how many moved)."""
+    moved = 0
+    out: dict[tuple[int, int], dict[str, Any]] = {}
+    for n in notes:
+        n = dict(n)
+        k = n["key"]
+        while k < lo:
+            k += 12
+        while k > hi:
+            k -= 12
+        if k != n["key"]:
+            moved += 1
+            n["key"] = k
+        twin = out.get((n["start"], k))
+        if twin is None:
+            out[(n["start"], k)] = n
+        else:
+            keep = n if n["vel"] > twin["vel"] else twin
+            out[(n["start"], k)] = {**keep, "end": max(n["end"], twin["end"])}
+    return sorted(out.values(), key=lambda n: (n["start"], n["key"])), moved
 
 
 def fit_to_chords(notes: list[dict[str, Any]], timeline: list[tuple[int, int, set[int]]], on: str = "beats") -> list[dict[str, Any]]:
@@ -449,7 +503,7 @@ class MidiEditOps:
              groove_velocity: bool = True, scale: str | None = None, harmonize: list[int] | None = None,
              velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
              strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
-             thin: dict[str, Any] | None = None, fit_chords: Any = None) -> dict[str, Any]:
+             thin: dict[str, Any] | None = None, fit_chords: Any = None, fold_range: Any = None) -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
         if from_bar < 1 or (to_bar is not None and to_bar < from_bar):
@@ -459,11 +513,16 @@ class MidiEditOps:
             velocity_scale=velocity_scale, velocity_add=velocity_add, humanize_timing=humanize_timing,
             humanize_velocity=humanize_velocity, seed=seed, length=length, length_scale=length_scale, swing=swing,
             scale=scale, harmonize=harmonize, velocity_ramp=velocity_ramp, arpeggiate=arpeggiate, strum=strum,
-            strum_direction=strum_direction, double=double, thin=thin)
+            strum_direction=strum_direction, double=double, thin=thin, fold_range=fold_range)
+        if fold_range is not None:
+            try:
+                parse_range(fold_range)
+            except ComposeError as e:
+                raise self.Error(str(e)) from None
         note_change = bool(transpose or quantize is not None or velocity is not None or velocity_scale is not None
                            or velocity_add is not None or humanize_timing or humanize_velocity or length is not None
                            or length_scale is not None or scale or harmonize or velocity_ramp or arpeggiate or strum
-                           or double or thin or fit_chords)
+                           or double or thin or fit_chords or fold_range is not None)
         if action == "modify" and not note_change:
             if not (controllers or sustain):
                 raise self.Error("modify needs at least one change: transpose, quantize, velocity*, humanize_*, length*, "

@@ -38,7 +38,9 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    existing notes with `cubase_edit_midi` (replace a range, quantize with swing or `groove_from` (a MIDI track, or an audio loop's hits), `scale` +
    `harmonize`, `arpeggiate`, `strum`, `velocity_ramp`, pedal an existing part with `sustain`, `fit_chords` for
    notes that clash with the harmony). A bass on the kick: `cubase_write_midi bass_follow=<drums>`. A .mid file (or some
-   of its bars) at any bar: `cubase_write_midi midi_file=...`. Drums from the user's samples: `cubase_drum_loop`.
+   of its bars) at any bar: `cubase_write_midi midi_file=...`. Drums from the user's samples: `cubase_drum_loop`;
+   a sound like one they already have: `cubase_find_samples like=<file>`. Notes out of an instrument's range:
+   `cubase_edit_midi fold_range='cello'`.
    A melody, chords or a drum groove in audio: `cubase_audio_to_midi` (`mode='drums'` for loops); a loop's tempo
    and key first: `cubase_analyze_audio`. Done: each part verified.
 4. **Sounds.** `cubase_list_sounds` for kit / style / program parameters, `cubase_list_presets` +
@@ -57,14 +59,16 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    `cubase_create_bus`, routing to existing ones with `cubase_set_routing`. A vocal that jumps in level:
    `cubase_ride_volume`. Pumping:
    `cubase_write_automation duck={trigger: kick track}` (a plug-in side-chain needs its switch clicked once in the
-   plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking. Done: the
-   check's findings are addressed or reported.
+   plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking; masking it
+   finds: `cubase_unmask` (EQ cuts on the track that yields, `pan=true` to spread pairs); a harsh ring in a vocal or
+   guitar: `cubase_tame_resonances`. Done: the check's findings are addressed or reported.
 7. **Automation.** Once the arrangement stands: `cubase_write_automation` (several lanes of a track in one pass),
    `cubase_clear_automation` to start a track over. Done: every lane verified.
 8. **Audio.** `cubase_render` freezes a part or track to audio (the source gets muted); `cubase_edit_audio` fades,
    splits, deletes, or processes an event (pitch, tape speed, stretch, fit to bars / tempo, tape stop, filters,
-   bit-crush, chops; `quantize` a loose loop, `to_key` a loop into the song's key, `tune` one voice). Done:
-   verified.
+   bit-crush, chops; `quantize` a loose loop, `to_key` a loop into the song's key, `tune` one voice). A recording
+   to clean: `declick`, `denoise`, `gate` (in that order). A vocal to thicken: `harmony` (a third up / down in the
+   key) and `double`, each onto a new track. Done: verified.
 9. **Deliver.** Everything at once: `cubase_deliver` (master, mix, stems, MIDI, summary). Single pieces:
    `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`. Save
    with `cubase_save_project` when the user wants it kept.
