@@ -5133,11 +5133,77 @@ def test_round23() -> None:
     print("  round 23 OK (key change: chord symbols moved, drums left alone; MIDI export away from the chord track)")
 
 
+
+def test_round23b() -> None:
+    from cubase_ai_bridge import arrangement as AR
+    from cubase_ai_bridge import timing as TM
+    from cubase_ai_bridge.audioedit import AudioEditOps
+
+    # against the grid: a part 15 ms late, steadily -> behind; a loose one; a tight one
+    grid = [i * 0.125 for i in range(64)]
+    late = [g + 0.015 for g in grid[::2]]
+    g = TM.against_grid(late, grid)
+    assert g["mean_ms"] == 15.0 and g["spread_ms"] < 0.1 and TM.verdict(g, None).startswith("behind the beat by 15"), g
+    import random
+
+    rnd = random.Random(23)
+    loose = [t + rnd.uniform(-0.03, 0.03) for t in grid[::2]]
+    g2 = TM.against_grid(loose, grid)
+    assert TM.verdict(g2, None).startswith("loose"), (g2, TM.verdict(g2, None))
+    swung = [t + (0.125 * 0.24 if i % 2 else 0) for i, t in enumerate(grid)]  # 62 % swing
+    gs = TM.against_grid(swung, grid)
+    assert gs["swing_pct"] == 62 and TM.verdict(gs, None).startswith("swung"), gs
+    tight = [t + rnd.uniform(-0.004, 0.004) for t in grid]
+    assert TM.verdict(TM.against_grid(tight, grid), None) == "tight"
+    # against a reference: a bass 18 ms after the kick, onsets far from any kick not counted
+    kick = grid[::8]
+    bass = [k + 0.018 for k in kick] + [grid[3]]
+    r = TM.against_track(bass, kick)
+    assert r["together"] == len(kick) and abs(r["mean_ms"] - 18) < 0.01, r
+    assert TM.verdict(TM.against_grid(bass, grid), r).startswith(("behind", "18 ms after"))
+    # audio quantize swing: every second step of the grid delayed by (swing - 50) / 50 of a step
+    ed = AudioEditOps.__new__(AudioEditOps)
+    ed._length = lambda tempo, value, at: 240  # a 16th
+    tm = AR.TempoMap([(0, 120)])
+    straight = ed._grid_s(tm, "1/16", 0, 0.0, 1.0)
+    swung = ed._grid_s(tm, "1/16", 0, 0.0, 1.0, 66)
+    step = straight[1] - straight[0]
+    assert all(abs(a - b) < 1e-9 for a, b in zip(straight[::2], swung[::2]))
+    assert all(abs((b - a) - step * 0.32) < 1e-9 for a, b in zip(straight[1::2], swung[1::2])), (straight[:4], swung[:4])
+    # attacks: one per kick (its pitch sweep), per bass note (a 55 Hz wave), per hat - within a few ms
+    import numpy as np
+    from scipy import signal as sg
+
+    sr = 48000
+    beat = 60 / 134
+    nrng = np.random.default_rng(231)
+
+    def place(x: Any, t: float, y: Any) -> None:
+        a = int(t * sr)
+        b = min(len(x), a + len(y))
+        x[a:b] += y[:b - a]
+
+    n = int(sr * beat * 8)
+    kick, bass, hats = np.zeros(n), np.zeros(n), np.zeros(n)
+    tt = np.arange(int(0.25 * sr)) / sr
+    for i in range(8):
+        place(kick, i * beat, np.sin(2 * np.pi * (50 + 90 * np.exp(-tt * 30)) * tt) * np.exp(-tt * 9) * 0.7)
+        t2 = np.arange(int(0.35 * sr)) / sr
+        place(bass, i * beat + 0.018, 0.35 * (np.sin(2 * np.pi * 55 * t2) + 0.4 * np.sin(4 * np.pi * 55 * t2)) * np.minimum(1, t2 / 0.004) * np.exp(-t2 * 3))
+    for i in range(32):
+        m = int(0.04 * sr)
+        place(hats, i * beat / 4, sg.sosfilt(sg.butter(4, 7000, "highpass", fs=sr, output="sos"), nrng.normal(0, 0.25, m)) * np.exp(-np.arange(m) / sr * 80))
+    for x, truth in ((kick, [i * beat for i in range(8)]), (bass, [i * beat + 0.018 for i in range(8)]), (hats, [i * beat / 4 for i in range(32)])):
+        found = TM.attacks(np.stack([x, x], axis=1), sr)
+        assert len(found) == len(truth) and max(min(abs(f - u) for f in found) for u in truth) < 0.005, (len(found), len(truth))
+    print("  round 23 OK (timing against the grid and the kick; attacks; swung audio quantize grid)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0

@@ -518,13 +518,16 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             spec = value if isinstance(value, dict) else {"grid": value}
             strength = float(spec.get("strength", 100))
             window = float(spec.get("window", 0.5))
-            if not 0 < strength <= 100 or not 0 < window <= 0.5:
-                raise AudioEditError("quantize is a grid ('1/16'), or {grid, strength 1-100, window 0-0.5 of a step}")
-            grid = need("grid_s", "quantize")(spec.get("grid", "1/16"), len(y) / rate)
+            swing = float(spec.get("swing", 50))
+            if not 0 < strength <= 100 or not 0 < window <= 0.5 or not 50 <= swing <= 75:
+                raise AudioEditError("quantize is a grid ('1/16'), or {grid, strength 1-100, window 0-0.5 of a step, "
+                                     "swing 50-75}")
+            grid = need("grid_s", "quantize")(spec.get("grid", "1/16"), len(y) / rate, swing)
             y, info = quantize_slices(y, rate, grid, strength, window)
             e0, e1 = info["grid_error_ms"]
-            done.append(f"quantized to {spec.get('grid', '1/16')} at {strength:g} %: {info['moved']} of {info['onsets']} "
-                        f"onsets moved, mean distance to the grid {e0} -> {e1} ms")
+            done.append(f"quantized to {spec.get('grid', '1/16')}{f' swung {swing:g} %' if swing > 50 else ''} at "
+                        f"{strength:g} %: {info['moved']} of {info['onsets']} onsets moved, mean distance to the grid "
+                        f"{e0} -> {e1} ms")
         elif name == "to_key":
             from cubase_ai_bridge.musical import key as audio_key
 
@@ -773,22 +776,25 @@ class AudioEditOps:
             raise self.Error(f"{len(clips)} events overlap at {tempo.position(at)} on {name!r}: give a position where only one is")
         return clips[0]
 
-    def _grid_s(self, tempo: TempoMap, grid: Any, s: int, sec0: float, dur: float) -> list[float]:
-        """The project's grid (from the bar the event starts in) as seconds from the event start, over the event."""
+    def _grid_s(self, tempo: TempoMap, grid: Any, s: int, sec0: float, dur: float, swing: float = 50.0) -> list[float]:
+        """The project's grid (from the bar the event starts in) as seconds from the event start, over the event;
+        swing 50..75 delays every second step by (swing - 50) / 50 of a step (an MPC's swing)."""
         step = self._length(tempo, grid, s)
         if step <= 0:
             raise self.Error(f"quantize grid {grid!r}")
         bar = int(tempo.position(s).split(".")[0])
         t = tempo.bar_start(bar)
         out = []
+        k = 0
         while True:
-            sec = tempo.ticks_to_seconds(t) - sec0
+            sec = tempo.ticks_to_seconds(t + (step * (swing - 50) / 50 if k % 2 else 0)) - sec0
             if sec > dur + 1e-6:
                 break
             half = (tempo.ticks_to_seconds(t + step) - tempo.ticks_to_seconds(t)) / 2
             if sec >= -half:  # a point just before the event still pulls an onset at its very start
                 out.append(sec)
             t += step
+            k += 1
         return out
 
     def _position(self, tempo: TempoMap, value: Any) -> int:
@@ -1273,7 +1279,7 @@ class AudioEditOps:
             "bars_s": lambda n: tempo.ticks_to_seconds(s + round(n * bar_ticks)) - sec0,
             "length_s": lambda v: tempo.ticks_to_seconds(s + self._length(tempo, v, s)) - sec0,
             "bpm": round(tempo.bpm_at(s), 3),
-            "grid_s": lambda v, dur: self._grid_s(tempo, v, s, sec0, dur),
+            "grid_s": lambda v, dur, swing=50.0: self._grid_s(tempo, v, s, sec0, dur, swing),
             "onsets_of": lambda name, band: self._onsets_of(ops, name, band, s, e, tempo, sec0),
         }
         try:

@@ -925,6 +925,22 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["from_bar", "semitones"]),
     ),
     Tool(
+        name="cubase_timing_check",
+        description=(
+            "How tight is it: every track's onsets over start..end (audio hits, note starts) against the grid - the "
+            "signed mean (+ late: a player behind the beat), median distance, share within 10 ms, spread - and "
+            "against a reference track (the kick by name, or `reference`): the mean offset of the onsets that land "
+            "together (a bass 18 ms behind the kick, guitars flamming). A verdict per track (tight / loose / ahead / "
+            "behind) and the edit that fixes it (quantize to the grid or to the reference). Read-only. Zone=green."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "start": _POSITION, "end": _POSITION,
+            "grid": {"type": "string", "default": "1/16"},
+            "reference": {"type": "string", "description": "The track the others are measured against (default: the kick)."},
+        }),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1426,7 +1442,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "(length factor, pitch kept), lowpass_hz, highpass_hz, bitcrush (bits), downsample_hz (sample-and-hold), "
             "chop {grid: '1/8', pattern: '1 2 3 3 - r4'} (slices by number, '-' silence, r = reversed), fit_bars "
             "(n or {bars, mode: 'stretch' | 'speed'}), fit_bpm (the audio's tempo, or {from, mode}: to the project "
-            "tempo), tape_stop / tape_start (a length like '1/2'), quantize (a grid like '1/16', or {grid, strength %, "
+            "tempo), tape_stop / tape_start (a length like '1/2'), quantize (a grid like '1/16', or {grid, swing 50-75, strength %, "
             "window: how far off an onset may be, 0-0.5 of a step}: slices at the onsets moved onto the project grid, "
             "the mean distance to the grid before / after reported; or {to_track, band, strength, window_ms (40)}: "
             "onto another track's onsets - a bass onto the kick - instead of the grid), to_key ('A minor': the "
@@ -1962,7 +1978,7 @@ PROJECT_TOOLS = {
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
     "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track", "cubase_clean_lows", "cubase_gain_match",
-    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate",
+    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate", "cubase_timing_check",
 }
 
 
@@ -2109,6 +2125,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_timing_check":
+            from cubase_ai_bridge.timing import TimingOps
+
+            return TimingOps(pm).run(args.get("tracks"), args.get("start"), args.get("end"), args.get("grid", "1/16"),
+                                     args.get("reference"))
         if name == "cubase_modulate":
             from cubase_ai_bridge.modulate import ModulateOps
 
