@@ -208,11 +208,18 @@ class ChannelStrip:
 
     def set_filter(self, spec: Any, low_cut: bool | None = None, low_cut_hz: float | None = None, low_cut_slope: Any = None,
                    high_cut: bool | None = None, high_cut_hz: float | None = None, high_cut_slope: Any = None,
-                   pre_gain_db: float | None = None) -> dict[str, Any]:
+                   pre_gain_db: float | None = None, phase_invert: bool | None = None) -> dict[str, Any]:
         lay = self._layout(spec)
         if lay["filter"] is None:
             raise self.OpError("this channel has no pre-filter (MIDI and VCA channels have none)")
         obj = lay["filter"]
+        if phase_invert is not None:
+            before = self._filter_state(obj)
+            flip = self.d.set_flag(obj, PHASE, bool(phase_invert))
+            if pre_gain_db is None and all(v is None for v in (low_cut, low_cut_hz, low_cut_slope, high_cut,
+                                                                high_cut_hz, high_cut_slope)):
+                return {"channel": lay["ref"].label(), "before": before, "after": self._filter_state(obj),
+                        "changes": {"phase_invert": flip}}
         pg_change = None
         if pre_gain_db is not None:
             before = self._filter_state(obj)

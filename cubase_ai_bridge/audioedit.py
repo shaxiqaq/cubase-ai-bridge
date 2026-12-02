@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
                "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
-               "denoise", "declick", "gate", "harmony", "double")
+               "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms")
 NEW_TRACK_OPS = ("harmony", "double")  # a part to go beside the original: a new track unless replace=true
 ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
@@ -524,6 +524,36 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                                 f"detuned up to {info['detune_cents']} cents (pan it opposite the original)")
             except FX.AudioFxError as e:
                 raise AudioEditError(str(e)) from None
+        elif name in ("deess", "breaths"):
+            from cubase_ai_bridge import vocal as VO
+
+            spec = value if isinstance(value, dict) else {}
+            try:
+                if name == "deess":
+                    if not isinstance(value, dict) and value not in (True, None):
+                        spec = {"freq": value}
+                    y, info = VO.deess(y, rate, float(spec.get("freq", 5500)), float(spec.get("threshold_db", -12)),
+                                       float(spec.get("reduction_db", 8)))
+                    b0, b1 = info["band_p99_db"]
+                    done.append(f"de-essed above {float(spec.get('freq', 5500)):g} Hz: {info['events']} sibilant(s) "
+                                f"turned down (at most {info['max_cut_db']} dB), the band's loudest 1 % {b0} -> {b1} dB")
+                else:
+                    if not isinstance(value, dict) and value not in (True, None):
+                        spec = {"reduction_db": value}
+                    y, info = VO.reduce_breaths(y, rate, float(spec.get("reduction_db", 10)))
+                    done.append(f"breaths: {info['breaths']} turned down by {float(spec.get('reduction_db', 10)):g} dB "
+                                f"({info['seconds']} s)" + (f" at {', '.join(f'{t:g}' for t in info['at_s'])} s" if info["at_s"] else ""))
+            except VO.VocalError as e:
+                raise AudioEditError(str(e)) from None
+        elif name == "shift_ms":
+            from cubase_ai_bridge.phase import shifted
+
+            ms = float(value)
+            if not -100 <= ms <= 100:
+                raise AudioEditError("shift_ms is -100..100 (negative: earlier)")
+            n = round(ms / 1000 * rate)
+            y = shifted(y, n)
+            done.append(f"moved {abs(n)} samples {'later' if n > 0 else 'earlier'} ({ms:+.3f} ms, the length kept)")
         elif name in ("tape_stop", "tape_start"):
             secs = need("length_s", name)(value if value not in (None, True) else "1/2")
             y = tape(y, round(secs * rate), name == "tape_stop")
