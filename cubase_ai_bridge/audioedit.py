@@ -37,7 +37,7 @@ PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch"
                "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms",
                "width", "mono_bass", "transient", "saturate", "reverse_reverb", "concert_pitch")
 NEW_TRACK_OPS = ("harmony", "double", "reverse_reverb")  # a part to go beside the original: a new track unless replace=true
-ACTIONS = ("fade", "split", "delete", "process")
+ACTIONS = ("fade", "split", "delete", "process", "split_silence")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
 DECLICK_S = 0.002
@@ -903,7 +903,7 @@ class AudioEditOps:
 
     def edit(self, track: str, at: Any, action: str, fade_in: Any = None, fade_out: Any = None,
              remove_fades: bool = False, positions: list[Any] | None = None, operations: list[dict[str, Any]] | None = None,
-             replace: bool | None = None, dry_run: bool = False) -> dict[str, Any]:
+             replace: bool | None = None, dry_run: bool = False, silence: dict[str, Any] | None = None) -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
         if replace is None:  # a harmony or a double goes beside the original
@@ -914,10 +914,12 @@ class AudioEditOps:
             raise self.Error("editing audio needs Cubase 15.0.20+ (mixer tree)")
         t0 = time.monotonic()
         ch, mixer = self._channel(ops, track)
-        if ch["type"] != "audio" and action in ("fade", "process"):
+        if ch["type"] != "audio" and action in ("fade", "process", "split_silence"):
             raise self.Error(f"{ch['name']!r} is a {ch['type']} track: fades and processing are for audio events")
         cursor = ops.transport().get("position")
-        exp = self.arr._exports(ops, keep_files=action == "process")
+        needs_audio = action in ("process", "split_silence")
+        exp = self.arr._exports(ops, keep_files=needs_audio)
+        quiet: list[tuple[int, int]] = []
         try:
             tempo = exp["tempo"]
             at_tick = self._position(tempo, at)
@@ -927,8 +929,22 @@ class AudioEditOps:
                     "file": (ev.get("files") or [None])[0]}
             if action == "process":
                 return self._process(ops, ch, mixer, exp, ev, operations or [], replace, dry_run, info, t0)
+            if action == "split_silence":
+                from cubase_ai_bridge.silence import find_silences
+
+                opts = dict(silence or {})
+                x, rate = self._event_audio(exp, ev)
+                found = find_silences(x, rate, opts.get("threshold_db"), float(opts.get("min_silence_s", 0.3)),
+                                      float(opts.get("pad_s", 0.05)))
+                sec0 = tempo.ticks_to_seconds(ev["start"])
+                quiet = [(round(tempo.seconds_to_ticks(sec0 + a)), round(tempo.seconds_to_ticks(sec0 + b)))
+                         for a, b in found["silences"]]
+                info["threshold_db"] = found["threshold_db"]
+                if not quiet:
+                    raise self.Error(f"no silence of {opts.get('min_silence_s', 0.3)} s or more in this event "
+                                     f"(threshold {found['threshold_db']} dB)", info)
         finally:
-            if action == "process":
+            if needs_audio:
                 for f in exp["files"]:
                     try:
                         Path(f).unlink()
@@ -939,6 +955,17 @@ class AudioEditOps:
                 result = self._fade(ops, ch, mixer, tempo, ev, fade_in, fade_out, remove_fades, dry_run, info)
             elif action == "split":
                 result = self._split(ops, ch, mixer, tempo, ev, positions or [], dry_run, info)
+            elif action == "split_silence":
+                s0, e0 = round(ev["start"]), round(ev["end"])
+                cuts = sorted({t for a, b in quiet for t in (a, b) if s0 + 1 < t < e0 - 1})
+                result = self._split(ops, ch, mixer, tempo, ev, [tempo.position(t) for t in cuts], dry_run, info)
+                result["action"] = "split_silence"
+                result["silences"] = [[tempo.position(a), tempo.position(b)] for a, b in quiet]
+                result["delete"] = bool((silence or {}).get("delete"))
+                if result["delete"] and not dry_run:
+                    for a, b in quiet:
+                        self._select_event(ops, ch, mixer, tempo, (a + b) // 2)
+                        self._run(ops, "Edit/Delete", "deleting a silent piece")
             else:
                 result = {**info, "action": "delete"}
                 if not dry_run:
@@ -1016,11 +1043,16 @@ class AudioEditOps:
         if action == "delete":
             gone = not any(round(c["start"]) == s and round(c["end"]) == e for c in clips)
             return {"verified": gone}
-        if action == "split":
+        if action in ("split", "split_silence"):
             edges = sorted({round(c["start"]) for c in inside} | {round(c["end"]) for c in inside})
-            want = sorted({s, e} | {tempo.parse_position(p) for p in result["at"]})
-            ok = all(any(abs(x - w) <= 1 for x in edges) for w in want)
-            return {"verified": ok, "events_now": [[tempo.position(c["start"]), tempo.position(c["end"])] for c in inside]}
+            want = sorted({tempo.parse_position(p) for p in result["at"]})
+            if not result.get("delete"):
+                want = sorted(set(want) | {s, e})
+            ok = all(any(abs(x - w) <= TICK_SLACK for x in edges) for w in want)
+            if result.get("delete"):  # the silent pieces are gone
+                mids = [(tempo.parse_position(a) + tempo.parse_position(b)) // 2 for a, b in result["silences"]]
+                ok = ok and not any(round(c["start"]) <= m < round(c["end"]) for m in mids for c in inside)
+            return {"verified": ok, "events_now": [[tempo.position(c["start"]), tempo.position(c["end"])] for c in inside][:60]}
         if action == "fade":
             c = next((c for c in inside if abs(round(c["start"]) - s) <= 1), None)
             if c is None:
@@ -1031,6 +1063,33 @@ class AudioEditOps:
         return {}
 
     # ------------------------------------------------------------ process --
+
+    def _event_audio(self, exp: dict[str, Any], ev: dict[str, Any]) -> tuple[Any, int]:
+        """The audio an event plays (its source file from the DAWproject export, from its offset, its length)."""
+        from cubase_ai_bridge.analysis import read_wav
+
+        if not ev.get("files"):
+            raise self.Error("the event has no audio file in the DAWproject export")
+        if ev.get("stretched"):
+            raise self.Error("the event is time-stretched in Cubase: render it first")
+        with zipfile.ZipFile(exp["files"][0]) as z:
+            member = next((n for n in z.namelist() if n.startswith("audio/") and Path(n).name == ev["files"][0]), None)
+            if member is None:
+                raise self.Error(f"{ev['files'][0]} is not in the DAWproject export")
+            raw = z.read(member)
+        tmp = self.arr._temp(".wav")
+        tmp.write_bytes(raw)
+        try:
+            x, rate, _ = read_wav(tmp)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        a = max(0, round(float(ev.get("source_offset_s") or 0.0) * rate))
+        length = float(ev.get("audio_s") or 0.0)
+        b = len(x) if length <= 0 else min(len(x), a + round(length * rate))
+        return x[a:b], rate
 
     def _process(self, ops: Any, ch: dict[str, Any], mixer: list[dict[str, Any]], exp: dict[str, Any], ev: dict[str, Any],
                  operations: list[dict[str, Any]], replace: bool, dry_run: bool, info: dict[str, Any],

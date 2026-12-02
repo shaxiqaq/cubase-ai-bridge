@@ -60,7 +60,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    `cubase_ride_volume`. Pumping:
    `cubase_write_automation duck={trigger: kick track}` (a plug-in side-chain needs its switch clicked once in the
    plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking; masking it
-   finds: `cubase_unmask` (EQ cuts on the track that yields, `pan=true` to spread pairs); a harsh ring in a vocal or
+   finds: `cubase_unmask` (EQ cuts on the track that yields, `pan=true` to spread pairs); before delivering:
+   `cubase_mono_check stems=true` (phones, mono speakers). A harsh ring in a vocal or
    guitar: `cubase_tame_resonances`. Dynamics: `cubase_compress target_gr_db=.. style=..` (measured, not guessed).
    Several mics on one source (kick in / out, DI + amp): `cubase_align_phase` before any EQ. A weak recorded kick
    or snare: `cubase_drum_replace` (reinforce, or replace by lowering the original). Done: the check's findings are addressed or reported.

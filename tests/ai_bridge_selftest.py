@@ -4393,11 +4393,66 @@ def test_round11() -> None:
     print("  round 11 OK (comping takes)")
 
 
+
+def test_round12() -> None:
+    import numpy as np
+
+    from cubase_ai_bridge import monocheck as MC
+    from cubase_ai_bridge import silence as SI
+    from cubase_ai_bridge.phase import shifted
+
+    sr = 48000
+    rng = np.random.default_rng(12)
+    t = np.arange(sr * 3) / sr
+    centre = 0.2 * np.sin(2 * np.pi * 440 * t)
+
+    # mono check: a centred sound loses nothing; a flipped low end cancels; wide noise loses 3 dB (not flagged);
+    # a 0.5 ms delay between the channels combs (first notch at 1 kHz)
+    m = MC.mono_loss(np.stack([centre, centre], axis=1), sr)
+    assert m["overall_db"] == 0.0 and MC.problems(m) == [] and m["mono_source"], m
+    bass = 0.3 * np.sin(2 * np.pi * 60 * t)
+    m = MC.mono_loss(np.stack([bass + centre, -bass + centre], axis=1), sr)
+    p = MC.problems(m)
+    assert p and p[0]["to_hz"] <= 80 and p[0]["worst_db"] < -40 and m["correlation"] < -0.2, (m["correlation"], p)
+    assert any("mono_bass" in tip for tip in MC.advice(m, p)) and any("polarity" in tip for tip in MC.advice(m, p))
+    m = MC.mono_loss(rng.normal(0, 0.1, (sr * 3, 2)), sr)
+    assert -3.3 < m["overall_db"] < -2.7 and MC.problems(m) == [], (m["overall_db"], MC.problems(m))
+    hi = rng.normal(0, 0.1, sr * 3)
+    m = MC.mono_loss(np.stack([hi, shifted(hi[:, None], 24)[:, 0]], axis=1), sr)
+    p = MC.problems(m)
+    assert p and p[0]["from_hz"] <= 1000 <= p[0]["to_hz"], p
+
+    # silences: the gaps between three phrases, the ends included, kept 50 ms inside
+    x = rng.normal(0, 0.001, sr * 6)
+    for a, b in ((0.5, 1.5), (2.5, 3.0), (4.0, 5.5)):
+        x[int(a * sr):int(b * sr)] += 0.3 * np.sin(2 * np.pi * 220 * np.arange(int((b - a) * sr)) / sr)
+    found = SI.find_silences(np.stack([x, x], axis=1), sr)["silences"]
+    assert found == [(0.0, 0.45), (1.55, 2.45), (3.05, 3.95), (5.55, 6.0)], found
+    assert SI.find_silences(np.stack([x, x], axis=1), sr, min_silence_s=1.2)["silences"] == [], "gaps under 1.2 s left"
+
+    # following a free MIDI performance: beats from the note onsets, the bass on the downbeat
+    from cubase_ai_bridge import beats as BT
+
+    notes_s, truth, tt = [], [], 0.9
+    for i in range(48):
+        bpm = 92 + 14 * i / 48
+        b = tt + rng.normal(0, 0.006)
+        truth.append(b)
+        notes_s.append((b, 0.3, 36 if i % 4 == 0 else 60 + (i % 3), 100 if i % 4 == 0 else 70))
+        notes_s.append((b + 30 / bpm, 0.2, 64, 60))  # an off-beat eighth
+        tt += 60 / bpm
+    env, hop_s = BT.notes_envelope([(s, v) for s, _, _, v in notes_s])
+    found = BT.beats_from_envelope(env, hop_s, BT.envelope_tempo(env, hop_s))
+    assert len(found) == 48 and max(abs(a - b) for a, b in zip(found, truth)) < 0.012, (len(found), found[:3], truth[:3])
+    assert BT.midi_downbeat([(s, k, v) for s, _, k, v in notes_s], found, 4) == 0
+    print("  round 12 OK (mono check, silences, MIDI tempo following)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

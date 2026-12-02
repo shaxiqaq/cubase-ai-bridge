@@ -889,8 +889,9 @@ class ArrangementOps:
             ops.direct.set_flag(channel_id, 4000, True)
             self._after(ops, "Transport/Return to Zero", lambda tr: tr["position"])
             prev = tempo.parse_position(ops.transport()["position"]) or 0
-            if any(abs(s - prev) < 1 for s in starts):
-                bounds.append(prev)  # a part starting at the very cursor position is not a 'next' event
+            # a part starting at the project start is not a 'next' event: the start counts as a boundary (an interval
+            # without note starts is dropped below - its first note may come later than the part's start)
+            bounds.append(prev)
             for _ in range(4096):
                 here = tempo.parse_position(self._after(ops, "Transport/Locate Next Event", lambda tr: tr["position"]))
                 if here is None or here <= prev:

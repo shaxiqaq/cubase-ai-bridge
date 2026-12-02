@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import math
 import time
-import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -67,20 +66,10 @@ def _dp(env: Any, period: float) -> list[int]:
     return path[::-1]
 
 
-def track_beats(x: Any, rate: int, bpm: float | None = None) -> dict[str, Any]:
-    """{beats: [s], bpm: the (folded) tempo tracked around}."""
+def beats_from_envelope(env: Any, hop_s: float, bpm: float) -> list[float]:
+    """Beat times (s, frame starts) of an onset envelope: tracked at twice `bpm` (eighths keep the tracker on the
+    grid), the stronger half kept, silent beats at the ends dropped."""
     np = _np()
-    from cubase_ai_bridge.musical import onset_envelope, tempo
-
-    env, hop_s = onset_envelope(x, rate, N_FFT, HOP)
-    if len(env) < 50 or float(env.max()) <= 0:
-        raise ValueError("too short or no onsets to follow")
-    if bpm is None:
-        found = tempo(x, rate) or {}
-        if not found.get("bpm"):
-            raise ValueError("no steady pulse found: give bpm (about the recording's tempo)")
-        bpm = fold_bpm(float(found["bpm"]))  # an estimate can be off by an octave; a given tempo is taken as it is
-    bpm = float(bpm)
     env = env / (float(env.std()) or 1.0)
     eighths = _dp(env, 60.0 / (2 * bpm) / hop_s)
 
@@ -94,8 +83,75 @@ def track_beats(x: Any, rate: int, bpm: float | None = None) -> dict[str, Any]:
     keep = [i for i, v in enumerate(vals) if v > floor]
     if keep:
         picked = picked[keep[0]:keep[-1] + 1]
-    shift = 0.75 * N_FFT / rate
-    return {"beats": [round(k * hop_s + shift, 4) for k in picked], "bpm": round(bpm, 2)}
+    return [k * hop_s for k in picked]
+
+
+def track_beats(x: Any, rate: int, bpm: float | None = None) -> dict[str, Any]:
+    """{beats: [s], bpm: the (folded) tempo tracked around} of audio."""
+    from cubase_ai_bridge.musical import onset_envelope, tempo
+
+    env, hop_s = onset_envelope(x, rate, N_FFT, HOP)
+    if len(env) < 50 or float(env.max()) <= 0:
+        raise ValueError("too short or no onsets to follow")
+    if bpm is None:
+        found = tempo(x, rate) or {}
+        if not found.get("bpm"):
+            raise ValueError("no steady pulse found: give bpm (about the recording's tempo)")
+        bpm = fold_bpm(float(found["bpm"]))  # an estimate can be off by an octave; a given tempo is taken as it is
+    shift = 0.75 * N_FFT / rate  # where an onset shows in the flux
+    return {"beats": [round(b + shift, 4) for b in beats_from_envelope(env, hop_s, float(bpm))], "bpm": round(float(bpm), 2)}
+
+
+# ------------------------------------------------------------------- MIDI --
+
+MIDI_HOP_S = 0.005
+
+
+def notes_envelope(onsets: list[tuple[float, int]], hop_s: float = MIDI_HOP_S) -> tuple[Any, float]:
+    """An onset envelope from note starts (seconds, velocity): each note adds velocity / 127 at its frame (and half
+    to the frames beside it)."""
+    np = _np()
+    if not onsets:
+        return np.zeros(0), hop_s
+    n = int(max(s for s, _ in onsets) / hop_s) + int(2.0 / hop_s)
+    env = np.zeros(n)
+    for s, v in onsets:
+        k = int(round(s / hop_s))
+        if 0 <= k < n:
+            env[k] += v / 127.0
+    return np.convolve(env, [0.5, 1.0, 0.5], "same"), hop_s
+
+
+def envelope_tempo(env: Any, hop_s: float) -> float:
+    """The tempo (70..140 BPM) whose beat period the envelope's autocorrelation likes best (with its double time)."""
+    np = _np()
+    e = env - env.mean()
+    ac = np.correlate(e, e, "full")[len(e) - 1:]
+    best, best_bpm = -np.inf, 120.0
+    for bpm in np.arange(70.0, 140.0, 0.5):
+        lag = 60.0 / bpm / hop_s
+        val = 0.0
+        for mult in (1, 2):
+            k = int(round(lag * mult))
+            if k < len(ac):
+                val += ac[k] / mult
+        if val > best:
+            best, best_bpm = val, float(bpm)
+    return best_bpm
+
+
+def midi_downbeat(notes: list[tuple[float, int, int]], beats: list[float], per_bar: int) -> int:
+    """Which of the first per_bar beats starts a bar: the most velocity - low notes (below C2 = 48) counted twice -
+    on the bar starts. notes: (seconds, key, velocity)."""
+    scores = []
+    for k in range(min(per_bar, len(beats))):
+        starts = beats[k::per_bar]
+        total = 0.0
+        for s, key, vel in notes:
+            if any(abs(s - b) < 0.04 for b in starts):
+                total += vel * (2.0 if key < 48 else 1.0)
+        scores.append(total / max(1, len(starts)))
+    return max(range(len(scores)), key=lambda i: scores[i]) if scores else 0
 
 
 def downbeat_phase(x: Any, rate: int, beats: list[float], per_bar: int) -> int:
@@ -138,6 +194,23 @@ def tempo_plan(beats: list[float], per_bar: int, phase: int, resolution: str = "
     return {"first_downbeat_s": usable[0], "events": events, "bars": len(usable[::per_bar]) - 1}
 
 
+def tempo_events(plan: dict[str, Any], per_bar: int, unit: int) -> tuple[list[dict[str, Any]], int, float]:
+    """(tempo track events, the bar the music's first downbeat lands on, that bar's time in s): the bars before it
+    run at the first bar's tempo."""
+    first_bpm = plan["events"][0]["bpm"]
+    bar_s = per_bar * (4.0 / unit) * 60.0 / first_bpm
+    lead_bars = max(0, math.ceil(plan["first_downbeat_s"] / bar_s - 1e-9))
+    start_bar = 1 + lead_bars
+    tempos = [{"bar": 1, "bpm": first_bpm}]
+    for e in plan["events"]:
+        bar = start_bar + e["bar"]
+        if e["beat"]:
+            tempos.append({"position": f"{bar}. {e['beat'] + 1}. 1.  0", "bpm": e["bpm"]})
+        elif bar != 1:
+            tempos.append({"bar": bar, "bpm": e["bpm"]})
+    return tempos, start_bar, lead_bars * bar_s
+
+
 class FollowOps:
     def __init__(self, pm: "ProjectOps") -> None:
         from cubase_ai_bridge.audioedit import AudioEditOps
@@ -147,30 +220,7 @@ class FollowOps:
         self.Error = self.edits.Error
 
     def _audio(self, exp: dict[str, Any], ev: dict[str, Any]) -> tuple[Any, int]:
-        from cubase_ai_bridge.analysis import read_wav
-
-        if not ev.get("files"):
-            raise self.Error("the event has no audio file in the DAWproject export")
-        if ev.get("stretched"):
-            raise self.Error("the event is time-stretched in Cubase: render it first")
-        with zipfile.ZipFile(exp["files"][0]) as z:
-            member = next((n for n in z.namelist() if n.startswith("audio/") and Path(n).name == ev["files"][0]), None)
-            if member is None:
-                raise self.Error(f"{ev['files'][0]} is not in the DAWproject export")
-            raw = z.read(member)
-        tmp = self.edits.arr._temp(".wav")
-        tmp.write_bytes(raw)
-        try:
-            x, rate, _ = read_wav(tmp)
-        finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        a = max(0, round(float(ev.get("source_offset_s") or 0.0) * rate))
-        length = float(ev.get("audio_s") or 0.0)
-        b = len(x) if length <= 0 else min(len(x), a + round(length * rate))
-        return x[a:b], rate
+        return self.edits._event_audio(exp, ev)
 
     def run(self, track: str, at: Any = None, bpm: float | None = None, beats_per_bar: int | None = None,
             downbeat: int | None = None, resolution: str = "bar", dry_run: bool = False) -> dict[str, Any]:
@@ -181,8 +231,10 @@ class FollowOps:
         ops = self.pm._ops()
         t0 = time.monotonic()
         ch, _ = self.edits._channel(ops, track)
+        if ch["type"] in ("midi", "instrument"):
+            return self._run_midi(ops, ch, bpm, beats_per_bar, downbeat, resolution, dry_run, t0)
         if ch["type"] != "audio":
-            raise self.Error(f"{ch['name']!r} is a {ch['type']} track: follow an audio recording")
+            raise self.Error(f"{ch['name']!r} is a {ch['type']} track: follow an audio recording or a MIDI performance")
         exp = self.edits.arr._exports(ops, keep_files=True)
         try:
             tempo = exp["tempo"]
@@ -206,19 +258,9 @@ class FollowOps:
             plan = tempo_plan(beats, per_bar, phase, resolution, unit)
         except ValueError as e:
             raise self.Error(str(e)) from None
-        first_bpm = plan["events"][0]["bpm"]
-        bar_s = per_bar * (4.0 / unit) * 60.0 / first_bpm
         d0 = plan["first_downbeat_s"]
-        lead_bars = max(0, math.ceil(d0 / bar_s - 1e-9))  # bars before the first downbeat, at the first tempo
-        start_bar = 1 + lead_bars
-        event_start_s = lead_bars * bar_s - d0
-        tempos = [{"bar": 1, "bpm": first_bpm}]
-        for e in plan["events"]:
-            bar = start_bar + e["bar"]
-            if e["beat"]:
-                tempos.append({"position": f"{bar}. {e['beat'] + 1}. 1.  0", "bpm": e["bpm"]})
-            elif bar != 1:
-                tempos.append({"bar": bar, "bpm": e["bpm"]})
+        tempos, start_bar, lead_s = tempo_events(plan, per_bar, unit)
+        event_start_s = lead_s - d0
         bpms = [e["bpm"] for e in plan["events"]]
         result: dict[str, Any] = {
             "track": ch["name"], "beats": len(beats), "tracked_around_bpm": found["bpm"],
@@ -264,3 +306,69 @@ class FollowOps:
         result.update(ok=True, took_s=round(time.monotonic() - t0, 1),
                       note="MIDI and other musical-time content follows the new tempo; audio events stay where they are in seconds")
         return result
+
+    def _run_midi(self, ops: Any, ch: dict[str, Any], bpm: float | None, beats_per_bar: int | None,
+                  downbeat: int | None, resolution: str, dry_run: bool, t0: float) -> dict[str, Any]:
+        """A MIDI performance played without a click: beats from its note starts, the tempo track written, and the
+        notes moved onto the new grid so each keeps the time (in seconds) it was played at, its first downbeat on a
+        bar line (written back through cubase_edit_midi replace; controller events stay where they were)."""
+        from cubase_ai_bridge.arrangement import PPQ
+        from cubase_ai_bridge.mastertrack import MasterTrackOps
+        from cubase_ai_bridge.midiedit import MidiEditOps
+
+        content = self.edits.arr.track_content(ops, ch["name"], with_parts=False)
+        tempo = content["tempo"]
+        notes = sorted(content["notes"], key=lambda n: n["start"])
+        if len(notes) < 8:
+            raise self.Error(f"{ch['name']!r} holds {len(notes)} notes: too few to follow")
+        secs = [(tempo.ticks_to_seconds(n["start"]), tempo.ticks_to_seconds(n["end"]), n["key"], n["vel"]) for n in notes]
+        entry = tempo._bar_entry(0)
+        per_bar, unit = (int(beats_per_bar), 4) if beats_per_bar else (int(entry[2]), int(entry[3]))
+        env, hop_s = notes_envelope([(s, v) for s, _, _, v in secs])
+        try:
+            bpm_used = float(bpm) if bpm else envelope_tempo(env, hop_s)
+            beats = beats_from_envelope(env, hop_s, bpm_used)
+            phase = int(downbeat) % per_bar if downbeat is not None else midi_downbeat(
+                [(s, k, v) for s, _, k, v in secs], beats, per_bar)
+            plan = tempo_plan(beats, per_bar, phase, resolution, unit)
+        except ValueError as e:
+            raise self.Error(str(e)) from None
+        tempos, start_bar, lead_s = tempo_events(plan, per_bar, unit)
+        shift = lead_s - plan["first_downbeat_s"]  # every note moves by this in seconds
+        bpms = [e["bpm"] for e in plan["events"]]
+        result: dict[str, Any] = {
+            "track": ch["name"], "notes": len(notes), "beats": len(beats), "tracked_around_bpm": round(bpm_used, 2),
+            "bars": plan["bars"], "first_downbeat": {"beat": phase + 1, "at_s": round(plan["first_downbeat_s"], 3)},
+            "tempo_range": [min(bpms), max(bpms)], "music_starts_at_bar": start_bar, "tempo_events": len(tempos),
+        }
+        if dry_run:
+            return {**result, "ok": True, "tempos": tempos[:40], "dry_run": "analysed only; nothing was changed",
+                    "took_s": round(time.monotonic() - t0, 1)}
+        written = MasterTrackOps(self.pm).write(tempos, None, "replace", False, True)
+        result["tempo_written"] = {"verified": written.get("verified")}
+        ops = self.pm._ops()
+        new_tempo, _ = self.edits.arr.tempo_map(ops)
+        moved = []
+        for s, e, key, vel in secs:
+            a = new_tempo.seconds_to_ticks(s + shift)
+            b = new_tempo.seconds_to_ticks(e + shift)
+            moved.append([key, round(a / PPQ, 4), round(max(b - a, 1) / PPQ, 4), vel])
+        last_bar = max(1, int(new_tempo.position(round(max(n[1] + n[2] for n in moved) * PPQ)).split(".")[0]) + 1)
+        old_last = int(tempo.position(max(n["end"] for n in notes)).split(".")[0]) + 1
+        edit = MidiEditOps(self.pm).edit(ch["name"], 1, max(last_bar, old_last), action="replace",
+                                         new={"notes": moved}, verify=True)
+        result["notes_rewritten"] = {"verified": edit.get("verified"), "parts": edit.get("parts_rewritten")}
+        # check: the beats, moved like the notes, against the new grid
+        beat_ticks = PPQ * 4 // unit
+        errs = []
+        for b in beats[phase:]:
+            ticks = new_tempo.seconds_to_ticks(b + shift)
+            grid = round(ticks / beat_ticks) * beat_ticks
+            errs.append(abs(new_tempo.ticks_to_seconds(grid) - (b + shift)) * 1000)
+        result["grid_error_ms"] = {"mean": round(sum(errs) / len(errs), 1), "max": round(max(errs), 1)}
+        result["verified"] = bool(edit.get("verified") and result["grid_error_ms"]["mean"] < 10)
+        result.update(ok=True, took_s=round(time.monotonic() - t0, 1),
+                      note="the notes keep their played timing (seconds); controller events (pedal, bends) stay at "
+                           "their old bar positions")
+        return result
+
