@@ -220,7 +220,8 @@ def gate(x: Any, rate: int, threshold_db: float | None = None, floor_db: float =
 INTERVALS = {2: "second", 3: "third", 4: "fourth", 5: "fifth", 6: "sixth", 7: "seventh", 8: "octave"}
 
 
-def harmony(x: Any, rate: int, scale: str, interval: int = 3, keep_between: float = 0.0) -> tuple[Any, dict[str, Any]]:
+def harmony(x: Any, rate: int, scale: str, interval: int = 3, keep_between: float = 0.0,
+            formant: bool = True) -> tuple[Any, dict[str, Any]]:
     np, _ = _libs()
     from cubase_ai_bridge.audioedit import nearest_in_scale, pitch_shift
     from cubase_ai_bridge.audiomidi import melody
@@ -249,7 +250,13 @@ def harmony(x: Any, rate: int, scale: str, interval: int = 3, keep_between: floa
         b = min(len(x), round(n["end_s"] * rate) + pad)
         if b - a < round(0.05 * rate):
             continue
-        seg = pitch_shift(x[a:b], float(target - n["pitch"]))
+        shift = float(target - n["pitch"])
+        if formant and abs(shift) <= 12:
+            from cubase_ai_bridge.shaping import pitch_formant
+
+            seg = pitch_formant(x[a:b], rate, shift)[0]  # the voice's colour stays
+        else:
+            seg = pitch_shift(x[a:b], shift)
         w = np.ones(b - a)
         f = min(fade, (b - a) // 4)
         if f > 0:

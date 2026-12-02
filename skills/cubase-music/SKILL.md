@@ -69,7 +69,9 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    splits, deletes, or processes an event (pitch, tape speed, stretch, fit to bars / tempo, tape stop, filters,
    bit-crush, chops; `quantize` a loose loop, `to_key` a loop into the song's key, `tune` one voice). A recording
    to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deess`, `breaths`. A vocal to thicken: `harmony` (a third up / down in the
-   key) and `double`, each onto a new track. Done: verified.
+   key) and `double`, each onto a new track. Tone: `width`, `mono_bass`, `transient`, `saturate`, `reverse_reverb`
+   (a swell into a phrase), `pitch {semitones, formant: true}` for voices. A recording played without a click:
+   `cubase_follow_tempo` first, then the MIDI around it lines up. Done: verified.
 9. **Deliver.** Everything at once: `cubase_deliver` (master, mix, stems, MIDI, summary). Single pieces:
    `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`. Save
    with `cubase_save_project` when the user wants it kept.
