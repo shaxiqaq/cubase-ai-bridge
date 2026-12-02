@@ -57,7 +57,7 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    ones flagged. Done: verified, and the flags addressed or explained.
 6. **Mix.** `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a
    plan in LUFS: `cubase_balance`. Pan, filters, EQ, sends with the channel tools; a chain that works on one track
-   onto others: `cubase_fx_chain`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
+   onto others: `cubase_fx_chain`; a first stereo picture: `cubase_spread_pan`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
    `cubase_create_bus`, routing to existing ones with `cubase_set_routing`; delays and pre-delays in time:
    `cubase_sync_delay note='1/8.'`. A vocal that jumps in level:
    `cubase_ride_volume`. Pumping:
@@ -75,7 +75,7 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 8. **Audio.** `cubase_render` freezes a part or track to audio (the source gets muted); `cubase_edit_audio` fades,
    splits, deletes, or processes an event (pitch, tape speed, stretch, fit to bars / tempo, tape stop, filters,
    bit-crush, chops; `quantize` a loose loop, `to_key` a loop into the song's key, `tune` one voice). A recording
-   to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deess`, `breaths`. Several takes of one part:
+   to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deplosive`, `deess`, `breaths`. Several takes of one part:
    `cubase_comp_takes` (best take per phrase onto a comp track). A vocal to thicken: `harmony` (a third up / down in the
    key) and `double`, each onto a new track. Tone: `width`, `mono_bass`, `transient`, `saturate`, `reverse_reverb`
    (a swell into a phrase), `pitch {semitones, formant: true}` for voices, `formant` alone for a voice's size. A recording played without a click:
