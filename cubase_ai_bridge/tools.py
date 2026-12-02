@@ -594,6 +594,22 @@ BRIDGE_TOOLS: list[Tool] = [
         inputSchema=_schema({"path": {"type": "string"}, "musical": {"type": "boolean", "default": True}}, ["path"]),
     ),
     Tool(
+        name="cubase_analyze_song",
+        description=(
+            "Maps a whole song in a WAV (no Cubase needed) - a reference to arrange after: tempo (or bpm=...), the "
+            "bar grid (beat phase, downbeat, a pickup before bar 1), sections where the music changes (at least 4 "
+            "bars) with letters for the ones that return - equal letter = same harmony, timbre and level, A' = A's "
+            "harmony with another arrangement or level - and per section length, loudness (and vs the song), energy "
+            "rank, brightness, low end, onsets per bar; the key; the form as a line ('A A' B A' B A'). Names like "
+            "verse / chorus are left to you (the loudest recurring letter is usually the chorus). To map this "
+            "project's own mix, export it first (cubase_export_mixdown). Read-only, zone=green."
+        ),
+        inputSchema=_schema({"path": {"type": "string"},
+                             "bpm": {"type": "number", "minimum": 40, "maximum": 260,
+                                     "description": "The tempo when it is known (or the detection gave half / double)."}},
+                            ["path"]),
+    ),
+    Tool(
         name="cubase_read_arrangement",
         description=(
             "Reads what is on the timeline: tempo (and changes), time signature, every audio / instrument / MIDI "
@@ -1612,6 +1628,13 @@ def _run(name: str, args: dict[str, Any]) -> Any:
         _guard_commands()
     if name == "cubase_search_commands":
         return {"commands": command_table.search(str(args["query"]), int(args.get("limit", 25)))}
+    if name == "cubase_analyze_song":
+        from cubase_ai_bridge import songmap
+
+        try:
+            return songmap.analyze(str(args["path"]), args.get("bpm"))
+        except (OSError, ValueError, RuntimeError) as e:
+            raise OpError(f"cannot map {args['path']}: {e}") from None
     if name == "cubase_analyze_audio":
         return _analyze(str(args["path"]), bool(args.get("musical", True)))
     if name in ("cubase_index_samples", "cubase_find_samples"):

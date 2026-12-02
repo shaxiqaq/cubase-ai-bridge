@@ -3489,11 +3489,98 @@ def test_round4() -> None:
           "values at k/(n-1), reference EQ fit, MIDI file ranges in and out, structure read-back, tempo / loop / key, "
           "drum hits, energy map)")
 
+
+def _synth_song(bpm: float = 110.0, pickup_beats: int = 0) -> tuple[Any, int]:
+    """Intro (pads, 4 bars) / verse (Am F C G + drums, 8) / chorus (Dm Bb F C + louder drums, 8) / verse / chorus /
+    outro (pads, 4): a song of known form."""
+    import numpy as np
+    from scipy import signal as sg
+
+    sr = 48000
+    rng = np.random.default_rng(7)
+    beat = 60 / bpm
+
+    def pads(prog, bars, gain):
+        out = []
+        for i in range(bars):
+            tt = np.arange(int(round(4 * beat * sr))) / sr
+            keys = prog[i % len(prog)]
+            sig = sum((0.5 ** h) * np.sin(2 * np.pi * (h + 1) * 440 * 2 ** ((k - 69) / 12) * tt) for k in keys for h in range(4))
+            out.append(sig * np.minimum(1, tt * 40) * np.exp(-tt * 0.8))
+        y = np.concatenate(out) * 0.05 * gain
+        return np.stack([y, y], 1)
+
+    def drums(bars, gain):
+        total = int(round(bars * 4 * beat * sr))
+        y = np.zeros(total)
+        for step in range(bars * 16):
+            i = int(round(step * beat / 4 * sr))
+            n = int(0.3 * sr)
+            tt = np.arange(n) / sr
+            parts = []
+            if step % 16 in (0, 8, 10):
+                parts.append(np.sin(2 * np.pi * (50 + 100 * np.exp(-tt * 30)) * tt) * np.exp(-tt * 12))
+            if step % 16 in (4, 12):
+                noise = sg.sosfilt(sg.butter(2, [800, 8000], btype="bandpass", fs=sr, output="sos"), rng.standard_normal(n))
+                parts.append((0.5 * np.sin(2 * np.pi * 190 * tt) + 0.6 * noise) * np.exp(-tt * 18))
+            if step % 2 == 0:
+                noise = sg.sosfilt(sg.butter(4, 7000, btype="highpass", fs=sr, output="sos"), rng.standard_normal(n))
+                parts.append(0.35 * noise * np.exp(-tt * 60))
+            for sig in parts:
+                m = min(n, total - i)
+                y[i:i + m] += sig[:m]
+        return np.stack([y, y], 1) * 0.4 * gain
+
+    p1 = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]]
+    p2 = [[50, 53, 57], [46, 50, 53], [53, 57, 60], [48, 52, 55]]
+
+    def both(a, b):
+        n = min(len(a), len(b))
+        return a[:n] + b[:n]
+
+    y = np.concatenate([pads(p1, 4, 0.6), both(pads(p1, 8, 1.0), drums(8, 0.8)), both(pads(p2, 8, 1.4), drums(8, 1.6)),
+                        both(pads(p1, 8, 1.0), drums(8, 0.8)), both(pads(p2, 8, 1.4), drums(8, 1.6)), pads(p1, 4, 0.6)])
+    if pickup_beats:
+        y = np.concatenate([np.zeros((int(pickup_beats * beat * sr), 2)), y])
+    return y / np.abs(y).max() * 0.8, sr
+
+
+def test_round5() -> None:
+    import tempfile
+
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import songmap
+
+    folder = Path(tempfile.mkdtemp())
+    for pickup in (0, 1):
+        y, sr = _synth_song(110.0, pickup)
+        path = folder / f"song{pickup}.wav"
+        wavfile.write(str(path), sr, y.astype("float32"))
+        m = songmap.analyze(path)
+        assert abs(m["tempo"]["bpm"] - 110) < 0.5 and m["bars"] == 40, m
+        assert m["form"] == "A A' B A' B A", m["form"]
+        assert [s["bars"] for s in m["sections"]] == [[1, 4], [5, 12], [13, 20], [21, 28], [29, 36], [37, 40]], m["sections"]
+        assert abs(m["pickup_s"] - pickup * 60 / 110) < 0.06, m["pickup_s"]
+        ranks: dict[str, int] = {}
+        for sec in m["sections"]:
+            ranks[sec["label"]] = min(ranks.get(sec["label"], 99), sec["energy_rank"])
+        assert ranks["B"] == 1 and ranks["A"] > ranks["A'"], ranks  # the chorus is the loudest, the intro the quietest
+        assert m["key"]["key"] in ("C major", "A minor", "F major", "D minor"), m["key"]
+    silent = folder / "pads.wav"
+    wavfile.write(str(silent), 48000, (_synth_song()[0][:48000 * 8] * 0).astype("float32"))
+    try:
+        songmap.analyze(silent)
+        raise AssertionError("no pulse, no bars")
+    except ValueError:
+        pass
+    print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank)")
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0
