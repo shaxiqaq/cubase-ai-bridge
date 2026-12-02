@@ -223,3 +223,37 @@ def formant_peaks(x: Any, rate: int, lo: float = 300.0, hi: float = 3500.0, coun
     idx, _ = signal.find_peaks(env[sel])
     peaks = sorted(idx, key=lambda i: -env[sel][i])[:count]
     return sorted(round(float(f[sel][i])) for i in peaks)
+
+
+# ---------------------------------------------------------- concert pitch --
+
+def detect_tuning(x: Any, rate: int, lo: float = 80.0, hi: float = 2000.0) -> dict[str, Any] | None:
+    """How far the music sits from A4 = 440 Hz: the spectral peaks between lo and hi (Welch, ~1-2 s segments, each
+    peak placed by parabolic interpolation), each one's distance in cents from the nearest equal-tempered pitch,
+    averaged on the circle (so +49 and -49 cents do not cancel to 0) weighted by level. agreement is the length of
+    that mean (1 = all peaks agree)."""
+    np, signal = _libs()
+    mono = x.mean(axis=1) if x.ndim == 2 else x
+    if len(mono) < rate // 2:
+        return None
+    n = 1 << int(math.log2(min(len(mono), rate * 2)))
+    f, p = signal.welch(mono, fs=rate, nperseg=n, noverlap=n // 2)
+    db = 10 * np.log10(p + 1e-30)
+    sel = np.flatnonzero((f >= lo) & (f <= hi))
+    peaks, _ = signal.find_peaks(db[sel], prominence=10)
+    peaks = peaks[(peaks > 0) & (peaks < len(sel) - 1)]
+    if len(peaks) < 3:
+        return None
+    idx = sel[peaks]
+    a, b, c = db[idx - 1], db[idx], db[idx + 1]
+    den = a - 2 * b + c
+    delta = 0.5 * (a - c) / np.where(den == 0, -1e-9, den)
+    freq = (idx + delta) * (f[1] - f[0])
+    cents = 1200 * np.log2(freq / 440.0)
+    dev = cents - 100 * np.round(cents / 100)
+    w = 10 ** (db[idx] / 20)
+    m = np.sum(w * np.exp(1j * dev / 100 * 2 * np.pi)) / np.sum(w)
+    off = float(np.angle(m) / (2 * np.pi) * 100)
+    return {"offset_cents": round(off, 1), "a4_hz": round(440 * 2 ** (off / 1200), 2),
+            "agreement": round(float(abs(m)), 2), "peaks": int(len(idx))}
+
