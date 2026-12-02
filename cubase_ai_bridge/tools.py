@@ -977,6 +977,24 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_find_loop",
+        description=(
+            "Where do N bars loop best: the mix (or one `track`, solo) over start..end (default the whole song) cut "
+            "into bars and every start and length (`bars`, default 1, 2, 4, 8) scored - repeat (alike to the bars "
+            "after it: a groove, not a transition), seam (its end like what comes before its start), steady (no "
+            "build inside), presence (level against the loudest bars), a start on the phrase preferred. The best "
+            "`top` (3), each other music; export=true writes the best with cubase_export_loop. Zone=green."
+        ),
+        inputSchema=_schema({
+            "track": _CHANNEL,
+            "start": {"type": "integer", "minimum": 1},
+            "end": {"type": "integer", "minimum": 2, "description": "The bar after the last one searched."},
+            "bars": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 16}},
+            "top": {"type": "integer", "minimum": 1, "maximum": 10, "default": 3},
+            "export": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -2014,7 +2032,7 @@ PROJECT_TOOLS = {
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
     "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track", "cubase_clean_lows", "cubase_gain_match",
-    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate", "cubase_timing_check", "cubase_name_tracks", "cubase_reverb_depth",
+    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate", "cubase_timing_check", "cubase_name_tracks", "cubase_reverb_depth", "cubase_find_loop",
 }
 
 
@@ -2161,6 +2179,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_find_loop":
+            from cubase_ai_bridge.loopfind import LoopFindOps
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            return LoopFindOps(MixCheckOps(pm)).run(args.get("track"), args.get("start"), args.get("end"), args.get("bars"),
+                                                    int(args.get("top", 3)), bool(args.get("export", False)))
         if name == "cubase_reverb_depth":
             from cubase_ai_bridge.depth import DepthOps
 
