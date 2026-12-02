@@ -92,7 +92,7 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
               strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
               thin: dict[str, Any] | None = None, chord_tones: list[tuple[int, int, set[int]]] | None = None,
               chords_on: str = "beats", fold_range: Any = None, revoice: Any = None, cleanup: Any = None,
-              velocity_compress: float | None = None) -> list[dict[str, Any]]:
+              velocity_compress: float | None = None, nudge: int = 0, ghosts: Any = None) -> list[dict[str, Any]]:
     """The edited copies of notes ({'start', 'end', 'key', 'vel', 'channel'}, ticks), in this order: transpose,
     quantize (toward the grid by `strength` %; swing 50..75 delays every second grid step like an MPC's swing),
     length (legato / quarters / scale), velocity (set, scale %, add), humanize (random offsets up to the given ticks
@@ -251,6 +251,13 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
     for n in out:
         n["vel"] = max(1, min(127, int(n["vel"])))
         n["end"] = max(n["start"] + 1, int(n["end"]))
+    if nudge:
+        for n in out:  # a steady lean: the snare laid back, the hats pushed
+            d = max(int(nudge), -n["start"])
+            n["start"] += d
+            n["end"] += d
+    if ghosts:
+        out = add_ghosts(out, ghosts if isinstance(ghosts, dict) else {})
     if velocity_compress is not None:
         from cubase_ai_bridge.midiclean import CleanError
         from cubase_ai_bridge.midiclean import velocity_compress as squeeze
@@ -276,6 +283,40 @@ def transform(notes: list[dict[str, Any]], transpose: int = 0, quantize: Any = N
         lo, hi, _ = parse_range(fold_range)
         out = fold_into(out, lo, hi)[0]
     return out
+
+
+def add_ghosts(notes: list[dict[str, Any]], spec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Ghost notes around a drum's main hits (its notes at 70 %+ of its loudest velocity): on the 16th before, the 16th
+    after and the 8th after each, each kept with probability `density` (0.6), at `velocity` (28) +-4, a 32nd long; never
+    where that drum already plays within a 32nd. key: the drum (38, the snare); seed: the same ghosts again."""
+    import random
+
+    key = int(spec.get("key", 38))
+    vel = int(spec.get("velocity", 28))
+    density = float(spec.get("density", 0.6))
+    step = grid_ticks(spec.get("grid", "1/16"))
+    if not 0 < density <= 1 or not 1 <= vel <= 80:
+        raise ComposeError("ghosts: density 0..1 (above 0), velocity 1..80")
+    rng = random.Random(int(spec.get("seed", 1)))
+    hits = [n for n in notes if n["key"] == key]
+    if not hits:
+        raise ComposeError(f"ghosts: no note {key} (the drum to ghost) in that range")
+    loudest = max(n["vel"] for n in hits)
+    mains = sorted((n for n in hits if n["vel"] >= 0.7 * loudest), key=lambda n: n["start"])
+    taken = [n["start"] for n in hits]
+    added = []
+    for main in mains:
+        for off in (-step, step, 2 * step):
+            at = main["start"] + off
+            if at < 0 or rng.random() > density:
+                continue
+            if any(abs(at - s) < step // 2 for s in taken):
+                continue
+            taken.append(at)
+            # a copy of its main hit (the part it belongs to, the channel), soft and short
+            added.append({**main, "start": at, "end": at + max(1, step // 2),
+                          "vel": max(1, min(127, vel + rng.randint(-4, 4)))})
+    return sorted(notes + added, key=lambda n: (n["start"], n["key"]))
 
 
 # Sounding ranges as MIDI numbers (middle C = 60): what the instrument (or voice) plays comfortably
@@ -535,7 +576,8 @@ class MidiEditOps:
              velocity_ramp: dict[str, Any] | None = None, arpeggiate: dict[str, Any] | None = None,
              strum: int = 0, strum_direction: str = "up", double: list[int] | None = None,
              thin: dict[str, Any] | None = None, fit_chords: Any = None, fold_range: Any = None,
-             revoice: Any = None, cleanup: Any = None, velocity_compress: float | None = None) -> dict[str, Any]:
+             revoice: Any = None, cleanup: Any = None, velocity_compress: float | None = None,
+             nudge_ms: float | None = None, ghosts: Any = None) -> dict[str, Any]:
         if action not in ACTIONS:
             raise self.Error(f"action is one of {', '.join(ACTIONS)}")
         if from_bar < 1 or (to_bar is not None and to_bar < from_bar):
@@ -546,7 +588,7 @@ class MidiEditOps:
             humanize_velocity=humanize_velocity, seed=seed, length=length, length_scale=length_scale, swing=swing,
             scale=scale, harmonize=harmonize, velocity_ramp=velocity_ramp, arpeggiate=arpeggiate, strum=strum,
             strum_direction=strum_direction, double=double, thin=thin, fold_range=fold_range, revoice=revoice,
-            cleanup=cleanup, velocity_compress=velocity_compress)
+            cleanup=cleanup, velocity_compress=velocity_compress, ghosts=ghosts)
         if fold_range is not None:
             try:
                 parse_range(fold_range)
@@ -556,7 +598,11 @@ class MidiEditOps:
                            or velocity_add is not None or humanize_timing or humanize_velocity or length is not None
                            or length_scale is not None or scale or harmonize or velocity_ramp or arpeggiate or strum
                            or double or thin or fit_chords or fold_range is not None or revoice is not None
-                           or bool(cleanup) or velocity_compress is not None)
+                           or bool(cleanup) or velocity_compress is not None or bool(nudge_ms) or bool(ghosts))
+        if nudge_ms and mods is not None:
+            if not -200 <= float(nudge_ms) <= 200:
+                raise self.Error("nudge_ms is -200..200 (+ later, - earlier)")
+            mods["nudge_ms"] = float(nudge_ms)
         if action == "modify" and not note_change:
             if not (controllers or sustain):
                 raise self.Error("modify needs at least one change: transpose, quantize, velocity*, humanize_*, length*, "
@@ -606,6 +652,9 @@ class MidiEditOps:
                     raise self.Error(str(e)) from None
             mods["chord_tones"] = timeline
             mods["chords_on"] = str(spec.get("on", "beats"))
+        if mods is not None and "nudge_ms" in mods:  # milliseconds at the tempo where the range starts
+            bpm = tempo.bpm_at(tempo.bar_start(from_bar))
+            mods["nudge"] = round(mods.pop("nudge_ms") * bpm * PPQ / 60000)
         if groove_from and mods is not None:
             lo_t = tempo.bar_start(groove_bars[0]) if groove_bars else 0
             hi_t = tempo.bar_start(groove_bars[1] + 1) if groove_bars and len(groove_bars) > 1 else float("inf")

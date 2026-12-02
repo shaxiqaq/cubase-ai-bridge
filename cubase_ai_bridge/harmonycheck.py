@@ -8,7 +8,9 @@ MIDI tracks (drum tracks left out), and
 - bass: the lowest part's note outside the chord the parts above make (three or more different pitch classes);
 - parallels (parallels=true): the lowest and the highest part moving the same way into a fifth or an octave after
   a fifth or an octave - the classical rule (pop music often does it on purpose);
-- out of key: notes outside `key` (or the key the notes themselves suggest).
+- out of key: notes outside `key` (or the key the notes themselves suggest);
+- low intervals: two neighbouring notes closer than the low interval limit (a major 3rd with its lower note under
+  Bb2, a minor 3rd under C3, a 5th under Bb1 ... the arranger's table) - mud in the low end; a warning, not a fault.
 """
 
 from __future__ import annotations
@@ -21,6 +23,10 @@ if TYPE_CHECKING:
 
 DRUM_NAMES = re.compile(r"drum|kick|snare|hat|perc|beat|鼓", re.I)
 NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+# the lowest MIDI note (C4 = 60) a voicing's lower note of each interval sounds clear on (low interval limits)
+LOW_LIMITS = {1: (52, "minor 2nd"), 2: (51, "major 2nd"), 3: (48, "minor 3rd"), 4: (46, "major 3rd"), 5: (45, "4th"),
+              6: (47, "tritone"), 7: (34, "5th"), 8: (43, "minor 6th"), 9: (41, "major 6th"), 10: (41, "minor 7th"),
+              11: (41, "major 7th")}
 PPQ = 480
 
 
@@ -34,7 +40,8 @@ def check(parts: dict[str, list[tuple[int, int, int]]], start: int, end: int, be
     """parts: track -> [(start, end, key)] in ticks. position(ticks) -> text for the report."""
     pos = position or (lambda t: str(t))
     min_len = PPQ // 2
-    clashes, bass_out, para, outside = [], [], [], []
+    clashes, bass_out, para, outside, muddy = [], [], [], [], []
+    muddy_seen: set[tuple[int, int, int]] = set()
     medians = {n: sorted(k for _, _, k in ns)[len(ns) // 2] for n, ns in parts.items() if ns}
     low_part = min(medians, key=medians.get) if medians else None
     high_part = max(medians, key=medians.get) if medians else None
@@ -56,6 +63,15 @@ def check(parts: dict[str, list[tuple[int, int, int]]], start: int, end: int, be
                     seen.add(key)
                     clashes.append({"at": pos(t), "strong": strong, "tracks": [n1, n2],
                                     "notes": [NAMES[k1 % 12] + str(k1 // 12 - 2), NAMES[k2 % 12] + str(k2 // 12 - 2)]})
+        stack = sorted({(k, s) for _, s, _, k in flat})
+        for (k1, s1), (k2, s2) in zip(stack, stack[1:]):
+            iv = k2 - k1
+            if 0 < iv < 12 and k1 < LOW_LIMITS[iv][0] and (k1, k2, max(s1, s2)) not in muddy_seen:
+                muddy_seen.add((k1, k2, max(s1, s2)))
+                lim = LOW_LIMITS[iv][0]
+                muddy.append({"at": pos(t), "interval": LOW_LIMITS[iv][1],
+                              "notes": [NAMES[k1 % 12] + str(k1 // 12 - 2), NAMES[k2 % 12] + str(k2 // 12 - 2)],
+                              "lowest_clear": NAMES[lim % 12] + str(lim // 12 - 2)})
         if low_part:
             lows = sounding.get(low_part) or []
             above = {k % 12 for n, ss in sounding.items() if n != low_part for _, _, k in ss}
@@ -84,7 +100,7 @@ def check(parts: dict[str, list[tuple[int, int, int]]], start: int, end: int, be
                     outside.append({"at": pos(s), "track": n, "note": NAMES[k % 12] + str(k // 12 - 2)})
     strong_clashes = [c for c in clashes if c["strong"]]
     return {"clashes": clashes, "strong_clashes": len(strong_clashes), "bass_outside_chord": bass_out,
-            "parallels": para, "out_of_key": outside, "bass_part": low_part, "top_part": high_part,
+            "parallels": para, "out_of_key": outside, "low_intervals": muddy[:40], "bass_part": low_part, "top_part": high_part,
             "clean": not strong_clashes and not bass_out and not outside and not para}
 
 
