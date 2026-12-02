@@ -363,6 +363,25 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["path"]),
     ),
     Tool(
+        name="cubase_deliver",
+        description=(
+            "A delivery folder in one call (<project>/Deliver/<time> unless folder): master_lufs (optional) first "
+            "brings the main output to that loudness under ceiling_dbtp (like cubase_master_loudness), then the mix "
+            "WAV, stems=true the stems (stems/), midi=true the MIDI file, all over bars start..end (default the "
+            "whole song), and summary.json + 说明.md: tempo, metre, key and chords per bar, length, loudness / true "
+            "peak / LRA, the form and its sections, every file. Files checked on disk. A minute or two. Zone=yellow "
+            "(master_lufs changes the main output)."
+        ),
+        inputSchema=_schema({
+            "folder": {"type": "string"},
+            "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1},
+            "master_lufs": {"type": "number", "minimum": -40, "maximum": -3},
+            "ceiling_dbtp": {"type": "number", "minimum": -12, "maximum": 0, "default": -1},
+            "stems": {"type": "boolean", "default": True},
+            "midi": {"type": "boolean", "default": True},
+        }),
+    ),
+    Tool(
         name="cubase_export_mixdown",
         description=(
             "Exports the main mix (File > Export Audio Mixdown + Audio Export > Perform Audio Export) with the "
@@ -1417,7 +1436,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_deliver", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1630,6 +1649,12 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_deliver":
+            from cubase_ai_bridge.deliver import DeliverOps
+
+            return DeliverOps(pm).run(args.get("folder"), args.get("start"), args.get("end"), args.get("master_lufs"),
+                                      float(args.get("ceiling_dbtp", -1.0)), bool(args.get("stems", True)),
+                                      bool(args.get("midi", True)))
         if name == "cubase_compare_song":
             from cubase_ai_bridge import songmap
             from cubase_ai_bridge.songcompare import compare

@@ -3690,8 +3690,23 @@ def test_round5() -> None:
     tuned, info = tune_notes(np.stack([line, line], 1), sr, "A minor", 100)
     assert info["notes"] == 7 and info["shifted"] == 7 and info["mean_cents_off"][0] > 25 and info["mean_cents_off"][1] < 5, info
     assert tuned.shape == (len(line), 2)
+
+    # delivery README
+    from cubase_ai_bridge.deliver import readme
+
+    text = readme({"project": "Song", "made": "2026-12-02 18:00", "bars": [1, 40], "length_s": 87.3, "tempo_bpm": 110.0,
+                   "time_signature": "4/4", "key": "A minor", "mix": {"lufs": -14.0, "true_peak_dbtp": -1.1},
+                   "form": "A B A", "sections": [{"label": "A", "bars": [1, 8], "lufs": -18.0},
+                                                 {"label": "-", "bars": [9, 12], "lufs": None}],
+                   "chords": [{"bar": 1, "chord": "Am"}, {"bar": 2, "chord": "F"}],
+                   "files": [{"file": "Song_mix.wav", "what": "混音"}, {"file": "说明.md"}],
+                   "master": {"target_lufs": -14, "ceiling_dbtp": -1, "ok": True, "passes": 2},
+                   "stems_note": "分轨导出时旁通了总输出上的插件（Limiter），混音文件里有"})
+    for want in ("# Song", "| 速度 | 110.0 BPM |", "| 调性 | A minor |", "-14.0 LUFS，真峰值 -1.1 dBTP", "| - | 9–12 | 静音 |",
+                 "1:Am 2:F", "- `Song_mix.wav`：混音", "达到（2 轮）", "旁通了总输出上的插件"):
+        assert want in text, (want, text)
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
-          "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin; tune)")
+          "audio quantize; to_key; transition effects; song vs reference; MIDI double / thin; tune; delivery README)")
 
 def main() -> int:
     print("ai_bridge selftest")
