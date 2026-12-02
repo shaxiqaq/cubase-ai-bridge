@@ -1054,7 +1054,10 @@ BRIDGE_TOOLS: list[Tool] = [
             "and sustain='chords' | 'bar' | 'half' | '1/2' | 'hold' pedals (CC64) into the part. midi_file=<.mid> "
             "writes a file's notes and controllers (midi_track: one of its tracks; midi_bars: some of its bars, looped "
             "exactly by repeat); bass_follow=<drum track> writes a bass on its kicks (the chords' roots; the chords "
-            "are not played then). The notes are added "
+            "are not played then); counter_to=<melody track> writes a counter-melody against it over the chords: "
+            "guide tones (thirds, sevenths) voice-led smoothly, below the melody (counter_above=true: over it), no "
+            "crossing, unisons, seconds against it or parallel fifths / octaves, walking in scale steps where the "
+            "melody rests or holds - for strings, horns, a second synth. The notes are added "
             "as a new part (existing ones stay). new_track='instrument' / "
             "'midi' creates the track (+ instrument to load). Reads the track back and checks every note and "
             "controller event (verify). "
@@ -1091,6 +1094,9 @@ BRIDGE_TOOLS: list[Tool] = [
                            "the tracks with notes); default all of them."},
             "bass_follow": {"type": "string", "description": "A drum track (MIDI kick notes, or an audio loop's low "
                             "hits): the bass plays the chords' roots on its kicks, each note to the next."},
+            "counter_to": {"type": "string", "description": "A melody track (MIDI / instrument): write a counter-melody "
+                           "against its notes over `chords` (repeat times)."},
+            "counter_above": {"type": "boolean", "default": False, "description": "The counter-melody over the melody instead of under it."},
             "midi_bars": {"type": ["integer", "array"], "items": {"type": "integer"},
                           "description": "[first, last] bars of midi_file (its own signature); repeat then loops exactly that range."},
         }, ["track"]),
@@ -2205,7 +2211,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
             keys = ("bar", "chords", "bass", "drums", "notes", "style", "rate", "voicing", "octave", "bass_octave",
                     "steps", "swing", "swing_unit", "repeat", "velocity", "play_chords", "new_track", "instrument",
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars",
-                    "bass_follow")
+                    "bass_follow", "counter_to", "counter_above")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_setup_song":
             from cubase_ai_bridge.songsetup import SetupOps
