@@ -435,6 +435,11 @@ class DirectOps:
         return {"p": float(self.call("getParameterProcessValue", obj, tag)), "d": d, "u": u}
 
     def set_plugin_param(self, spec: Any, insert: Any, param: Any, value: float | None = None, display: Any = None) -> dict[str, Any]:
+        if isinstance(value, str):  # a text given as value ("Off", "-3 dB") is a display value
+            try:
+                value = float(value)
+            except ValueError:
+                value, display = None, value
         if value is None and display is None:
             raise self.OpError("give value (0-1) or display (number in display units, or text)")
         by_index = isinstance(param, int) or (isinstance(param, str) and param.strip().isdigit())

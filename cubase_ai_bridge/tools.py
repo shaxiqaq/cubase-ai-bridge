@@ -801,6 +801,52 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_clean_lows",
+        description=(
+            "Cleans the low end: every track (default: all audio / instrument / group tracks except low parts - "
+            "kick, bass, sub, 808 by name, or mostly below 120 Hz) exported solo over start..end; where only "
+            "keep_pct (0.5 %) of its energy lies below a frequency, its pre-filter low cut goes to 0.8 x that "
+            "(40-400 Hz, 24 dB/oct) - the rumble and mud it adds under the kick and bass goes, what it plays stays. "
+            "Exported again: the energy below the cut and the level above it, before / after. dry_run=true plans "
+            "only. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "start": _POSITION, "end": _POSITION,
+            "keep_pct": {"type": "number", "minimum": 0.05, "maximum": 5, "default": 0.5},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
+        name="cubase_gain_match",
+        description=(
+            "Level-matches an insert so switching it compares sound, not loudness: the track exported solo with the "
+            "insert bypassed and active, the loudness difference measured (LUFS), and the plug-in's own output / "
+            "gain parameter (in dB) moved by minus that; exported again (within 0.5 dB). apply=false measures only; "
+            "a plug-in without an output parameter gets the difference reported. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": _CHANNEL,
+            "insert": _INSERT,
+            "start": _POSITION, "end": _POSITION,
+            "apply": {"type": "boolean", "default": True},
+        }, ["track", "insert"]),
+    ),
+    Tool(
+        name="cubase_master_qc",
+        description=(
+            "Delivery QC of the master: start..end exported (or `file`, a WAV) and checked - format (44.1 kHz+, 24-bit "
+            "or float), clipping and true peak (-1 dBTP), DC offset, dropouts (digital silence of 30 ms+ inside the "
+            "music), clicks, mono compatibility, loudness against Spotify / YouTube / Amazon / Tidal (-14) and Apple "
+            "Music (-16: how much each turns it down), dynamics (PLR under 6 dB: squashed). Each check pass / warn / "
+            "fail with its number, and a verdict. Read-only apart from the export. Zone=green."
+        ),
+        inputSchema=_schema({
+            "start": _POSITION, "end": _POSITION,
+            "file": {"type": "string", "description": "A WAV to check instead of exporting the mix."},
+        }),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1320,7 +1366,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "level kept), reverse_reverb (seconds, default 1.5: a swell that ends where the sound starts - placed "
             "that much earlier), concert_pitch (A4 to tune to, default 440: the audio's own tuning found from its "
             "spectral peaks and shifted onto it, e.g. a sample at A = 432), loudness (target LUFS: the event's gain "
-            "set so it measures that - takes / samples brought to one level). pitch also takes {semitones, formant: "
+            "set so it measures that - takes / samples brought to one level), formant (semitones -12..12: the "
+            "voice's colour - + smaller / brighter, - bigger / darker - with the pitch kept). pitch also takes "
+            "{semitones, formant: "
             "true} (the voice's colour kept); harmony keeps "
             "the formants unless formant=false. harmony, double and reverse_reverb go to a new track unless "
             "replace=true. The "
@@ -1809,7 +1857,8 @@ PROJECT_TOOLS = {
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
-    "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track",
+    "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track", "cubase_clean_lows", "cubase_gain_match",
+    "cubase_master_qc",
 }
 
 
@@ -1955,6 +2004,23 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_master_qc":
+            from cubase_ai_bridge.masterqc import MasterQcOps
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            return MasterQcOps(MixCheckOps(pm)).run(args.get("start"), args.get("end"), args.get("file"))
+        if name in ("cubase_clean_lows", "cubase_gain_match"):
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            if name == "cubase_clean_lows":
+                from cubase_ai_bridge.lowclean import LowCleanOps
+
+                return LowCleanOps(MixCheckOps(pm)).run(args.get("tracks"), args.get("start"), args.get("end"),
+                                                        float(args.get("keep_pct", 0.5)), bool(args.get("dry_run", False)))
+            from cubase_ai_bridge.gainmatch import GainMatchOps
+
+            return GainMatchOps(MixCheckOps(pm)).run(str(args["track"]), args["insert"], args.get("start"),
+                                                     args.get("end"), bool(args.get("apply", True)))
         if name == "cubase_sync_delay":
             from cubase_ai_bridge.delaysync import DelaySyncOps
 
@@ -2329,6 +2395,8 @@ async def _batch(env: dict[str, Any], args: dict[str, Any], run: Callable[[str, 
                 row.update(ok=False, verified=False, error=str(e))
                 if getattr(e, "details", None) is not None and not brief:
                     row["details"] = e.details
+            except Exception as e:  # noqa: BLE001 - a step's unexpected failure is that step's error, not the batch's
+                row.update(ok=False, verified=False, error=f"{type(e).__name__}: {e}")
             rows.append(row)
             if not row["ok"] and stop:
                 stopped = i

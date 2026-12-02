@@ -598,6 +598,11 @@ class BridgeOps:
         return part[0] if len(part) == 1 else None
 
     def set_plugin_param(self, spec: Any, insert: Any, param: Any, value: float | None = None, display: Any = None) -> dict[str, Any]:
+        if isinstance(value, str):  # a text given as value ("Off", "-3 dB") is a display value
+            try:
+                value = float(value)
+            except ValueError:
+                value, display = None, value
         if self.direct is not None:
             return self.direct.set_plugin_param(spec, insert, param, value, display)
         if value is None and display is None:

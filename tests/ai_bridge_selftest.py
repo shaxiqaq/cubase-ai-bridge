@@ -31,6 +31,12 @@ from cubase_ai_bridge.client import BridgeClient, BridgeTimeout  # noqa: E402
 from cubase_ai_bridge.ops import BridgeOps, OpError  # noqa: E402
 from cubase_ai_bridge.tools import handle_bridge_tool  # noqa: E402
 from cubase_ai_bridge.arrangement import ArrangementOps  # noqa: E402
+from cubase_ai_bridge import arrangement as _arrangement  # noqa: E402
+
+# The fake desktop opens a supported save picker at once; where it opens none (the tempo track export) the real
+# 20 s wait for a slow picker would only make every read 22 s longer.
+_arrangement.PICKER_WAIT_S = 0.5
+_arrangement.LATE_PICKER_WAIT_S = 0.1
 
 # The simulated Cubase answers at once: no need to wait as long as for the real one.
 ArrangementOps.STEADY_S, ArrangementOps.LOCATE_WAIT_S = 0.05, 0.03
@@ -1605,6 +1611,8 @@ def test_plugin_params() -> None:
     assert r["ok"] and abs(float(r["after"].split()[0]) - 1200) <= 12, r
     r = ops.set_plugin_param("Bass", 1, "Type 1", display="High Shelf")
     assert r["after"] == "High Shelf", r
+    r = ops.set_plugin_param("Bass", 1, "Type 1", value="Peak")  # a text value is a display value
+    assert r["after"] == "Peak", r
     r = ops.set_plugin_param("Bass", 1, 70, value=1.0)
     assert r["parameter"] == "Aux 65" and r["after"] == "24.00 dB", r
     r = ops.set_plugin_param("master", "Maximizer", "Output", display=-1)
@@ -4339,6 +4347,8 @@ async def _batch_check() -> None:
         calls.append(name)
         if name == "cubase_fail":
             raise OpError("no such thing")
+        if name == "cubase_crash":
+            raise ValueError("could not convert string to float: 'Off'")
         return {"ok": True, "echo": args}
 
     env = json.loads((await handle_bridge_tool("cubase_batch", {"steps": [
@@ -4352,6 +4362,11 @@ async def _batch_check() -> None:
     assert [s["ok"] for s in env["observed"]["steps"]] == [False, True] and "observed" not in env["observed"]["steps"][1]
     env = json.loads((await handle_bridge_tool("cubase_batch", {"steps": [{"tool": "cubase_batch"}]}, run))[0].text)
     assert not env["ok"] and "nested" in env["error"], env
+    # an unexpected failure inside a step is that step's error: the steps done before it are kept
+    env = json.loads((await handle_bridge_tool("cubase_batch", {"steps": [
+        {"tool": "cubase_get_transport"}, {"tool": "cubase_crash"}, {"tool": "cubase_list_channels"}]}, run))[0].text)
+    steps = env["observed"]["steps"]
+    assert steps[0]["ok"] and steps[1]["error"].startswith("ValueError:") and env["observed"]["stopped_at"] == 2, env
 
 
 def test_round10_batch() -> None:
@@ -4608,12 +4623,121 @@ def test_round15() -> None:
     print("  round 15 OK (delay sync note values, click track, event loudness)")
 
 
+
+def test_round16() -> None:
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import gainmatch as GM
+    from cubase_ai_bridge import lowclean as LC
+    from cubase_ai_bridge import shaping as SH
+    from cubase_ai_bridge.audiomidi import melody
+
+    sr = 48000
+    rng = np.random.default_rng(16)
+    t = np.arange(sr * 4) / sr
+
+    # the low cut: under a voice's lowest partial (its rumble below goes), under a pad's lowest note, none for a bass
+    vox = sum((0.1 / k) * np.sin(2 * np.pi * 220 * k * t) for k in range(1, 10))
+    vox = vox + sg.sosfilt(sg.butter(2, 60, fs=sr, output="sos"), rng.normal(0, 0.05, len(t)))
+    c = LC.cutoff(np.stack([vox, vox], axis=1), sr)
+    assert 150 < c["cut_hz"] < 200, c
+    pad = sum(0.05 * np.sin(2 * np.pi * f * t) for f in (110, 220, 330, 440))
+    c = LC.cutoff(np.stack([pad, pad], axis=1), sr)
+    assert 70 < c["cut_hz"] < 100, c
+    bass = 0.3 * np.sin(2 * np.pi * 55 * t) + 0.1 * np.sin(2 * np.pi * 110 * t)
+    assert LC.cutoff(np.stack([bass, bass], axis=1), sr) is None
+    # loud rumble and 50 Hz hum under a voice: the cut still goes under its lowest note, not into the rumble
+    loud = vox + sg.sosfilt(sg.butter(2, 60, fs=sr, output="sos"), rng.normal(0, 0.6, len(t))) + 0.02 * np.sin(2 * np.pi * 50 * t)
+    c = LC.cutoff(np.stack([loud, loud], axis=1), sr)
+    assert c["basis"] == "lowest note" and 150 < c["cut_hz"] < 200, c
+    # a guitar's low E (strong 82 Hz) is no low part; a hi-hat (no note) falls back to the energy share
+    gtr = sum((0.1 / k) * np.sin(2 * np.pi * 82.4 * k * t) for k in range(1, 12))
+    assert 60 < LC.cutoff(np.stack([gtr, gtr], axis=1), sr)["cut_hz"] < 70
+    hat = sg.sosfilt(sg.butter(4, 6000, "highpass", fs=sr, output="sos"), rng.normal(0, 0.2, len(t)))
+    c = LC.cutoff(np.stack([hat, hat], axis=1), sr)
+    assert c["basis"].endswith("energy") and c["cut_hz"] == 400.0, c
+    v2 = np.stack([vox, vox], axis=1)
+    cut = sg.sosfilt(sg.butter(4, 173, btype="highpass", fs=sr, output="sos"), v2, axis=0)
+    assert LC.energy_below(cut, sr, 173) < LC.energy_below(v2, sr, 173) - 3
+    assert abs(LC.level_above(cut, sr, 173) - LC.level_above(v2, sr, 173)) < 1.0
+    assert LC.LOW_NAMES.search("Bass DI") and LC.LOW_NAMES.search("底鼓") and not LC.LOW_NAMES.search("Keys")
+
+    # the output parameter a gain match moves
+    params = [{"title": "Threshold", "d": "-20.0 dB"}, {"title": "Ratio", "d": "2.00:1"}, {"title": "Output", "d": "0.0 dB"}]
+    assert GM.output_param(params)["title"] == "Output"
+    assert GM.output_param([{"title": "MakeUp", "d": "3.0 dB"}])["title"] == "MakeUp"
+    assert GM.output_param([{"title": "Drive", "d": "10 %"}]) is None
+
+    # formants moved, the pitch kept
+    src = sg.sawtooth(2 * np.pi * 200 * t[: sr * 2])
+
+    def formant(x: Any, fc: float, bw: float) -> Any:
+        r, th = np.exp(-np.pi * bw / sr), 2 * np.pi * fc / sr
+        return sg.lfilter([1 - r], [1, -2 * r * np.cos(th), r * r], x)
+
+    vowel = np.stack([formant(src, 700, 80) + 0.7 * formant(src, 1200, 100)] * 2, axis=1) * 0.1
+    y, info = SH.formant_shift(vowel, sr, 4.0)
+    f0, f1 = SH.formant_peaks(vowel, sr), SH.formant_peaks(y, sr)
+    assert all(1.15 < b / a < 1.35 for a, b in zip(f0, f1)), (f0, f1)
+    assert abs(melody(y, sr)[0]["pitch"] - melody(vowel, sr)[0]["pitch"]) < 0.2
+    try:
+        SH.formant_shift(vowel, sr, 0)
+        raise AssertionError("0 st")
+    except SH.ShapingError:
+        pass
+
+    # master QC: a clean file passes the hard checks; clipping, a dropout and a click are caught
+    import tempfile
+
+    from scipy.io import wavfile
+
+    from cubase_ai_bridge import masterqc as QC
+
+    music = 0.12 * np.sin(2 * np.pi * 220 * t) + 0.02 * rng.normal(0, 1, len(t))
+    good = np.stack([music, music * 0.98], axis=1)
+    with tempfile.TemporaryDirectory() as tmp:
+        wavfile.write(Path(tmp) / "good.wav", sr, good.astype(np.float32))
+        r = QC.qc(Path(tmp) / "good.wav")
+        status = {c["check"]: c["status"] for c in r["checks"]}
+        assert all(status[k] == "pass" for k in ("format", "clipping", "true peak", "DC offset", "dropouts", "clicks", "mono")), status
+        assert len(r["platforms"]) == 5 and r["platforms"][2]["platform"] == "Apple Music"
+        bad = good.copy()
+        bad[sr * 2:sr * 2 + 3000] = 0
+        bad[sr * 3] += 0.9
+        bad[sr * 3 + 1] -= 0.5
+        bad = np.clip(bad * 9, -1, 1)
+        wavfile.write(Path(tmp) / "bad.wav", sr, bad.astype(np.float32))
+        r = QC.qc(Path(tmp) / "bad.wav")
+        status = {c["check"]: c["status"] for c in r["checks"]}
+        assert status["clipping"] == "fail" and status["dropouts"] == "fail" and r["verdict"] == "fail", status
+    assert QC.dropouts(np.stack([np.r_[np.zeros(100), np.ones(sr), np.zeros(4800), np.ones(sr), np.zeros(100)]] * 2, axis=1), sr) == [
+        (round((100 + sr) / sr, 3), round((100 + sr + 4800) / sr, 3))]
+    # a saw / pulse wave's edges are no clicks (a synth lead must not be 'declicked'); clicks on top of one are
+    from cubase_ai_bridge.audiofx import find_clicks
+
+    tt = t[: sr * 3]
+    saw = 0.2 * sg.sawtooth(2 * np.pi * 220 * tt * (1 + 0.01 * np.sin(2 * np.pi * 5 * tt)))
+    assert find_clicks(np.stack([saw, saw], axis=1), sr) == []
+    pulse = 0.2 * sg.square(2 * np.pi * 110 * tt, 0.1)
+    assert find_clicks(np.stack([pulse, pulse], axis=1), sr) == []
+    hit = np.stack([saw, saw], axis=1)
+    for k in (int(0.5 * sr) + 17, int(1.3 * sr) + 5, int(2.1 * sr) + 101):
+        hit[k] += 0.3
+    assert [round(a / sr, 1) for a, _ in find_clicks(hit, sr)] == [0.5, 1.3, 2.1]
+    print("  round 16 OK (low cuts, gain-match parameter, formant shift, master QC, saw edges no clicks)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+        t0 = time.monotonic()
         t()
+        took = time.monotonic() - t0
+        if took > 5:
+            print(f"    ({t.__name__}: {took:.0f} s)", flush=True)
     print("ALL OK")
     return 0
 

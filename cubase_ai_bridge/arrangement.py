@@ -565,6 +565,7 @@ def summarize(dp: DawProject | None, midi: dict[str, Any] | None, tempo: TempoMa
 # ------------------------------------------------------------ Cubase side --
 
 PICKER_WAIT_S = 20.0
+LATE_PICKER_WAIT_S = 2.0  # a picker that comes after PICKER_WAIT_S anyway is cancelled
 
 
 class ArrangementOps:
@@ -619,7 +620,7 @@ class ArrangementOps:
             self.desk.wait_for(lambda: all(d.hwnd != picker.hwnd for d in self.desk.dialogs()), 3.0)
             return None
         if picker is None:
-            late = self.desk.wait_for(first, 2.0)
+            late = self.desk.wait_for(first, LATE_PICKER_WAIT_S)
             if late is not None and late.standard:  # it came after all: cancel it, it would block what follows
                 cancel = self.desk.find_button(late, "取消", "Cancel")
                 if cancel:
