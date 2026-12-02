@@ -40,7 +40,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    notes that clash with the harmony). A bass on the kick: `cubase_write_midi bass_follow=<drums>`. A .mid file (or some
    of its bars) at any bar: `cubase_write_midi midi_file=...`. Drums from the user's samples: `cubase_drum_loop`;
    a sound like one they already have: `cubase_find_samples like=<file>`. Notes out of an instrument's range:
-   `cubase_edit_midi fold_range='cello'`.
+   `cubase_edit_midi fold_range='cello'`. Parts written: `cubase_check_harmony` before moving on (clashes on strong
+   beats, a bass outside the chord, out-of-key notes).
    A melody, chords or a drum groove in audio: `cubase_audio_to_midi` (`mode='drums'` for loops); a loop's tempo
    and key first: `cubase_analyze_audio`. Done: each part verified.
 4. **Sounds.** `cubase_list_sounds` for kit / style / program parameters, `cubase_list_presets` +
@@ -77,7 +78,8 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    `cubase_follow_tempo` first, then the MIDI around it lines up. A sample tuned off 440: `concert_pitch`.
    Done: verified.
 9. **Deliver.** Everything at once: `cubase_deliver` (master, mix, stems, MIDI, summary). Single pieces:
-   `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`. Save
+   `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`; loops
+   for a sample pack or another producer: `cubase_export_loop`. Save
    with `cubase_save_project` when the user wants it kept.
 
 ## What the descriptions do not say

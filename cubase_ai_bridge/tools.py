@@ -705,6 +705,43 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_export_loop",
+        description=(
+            "Exports bars start..end-1 as a seamless loop file: the mix (or one track, solo) rendered with tail_bars "
+            "more, the tail - reverb and delays ringing past the end - added back onto the start, so the file plays "
+            "round without a click or a gap, as the bars do when they repeat; a 24-bit WAV with loop points (a "
+            "'smpl' chunk: samplers loop it as it is) named with the tempo and bars, in <project>/Loops or `folder`. "
+            "The seam is measured; a tail that gets louder (the song goes on after the loop) is reported - then "
+            "tail_bars=0, or loop bars that end the song. Zone=green (writes a file)."
+        ),
+        inputSchema=_schema({
+            "start": {"type": "integer", "minimum": 1},
+            "end": {"type": "integer", "minimum": 2, "description": "The bar after the loop's last bar."},
+            "tail_bars": {"type": "integer", "minimum": 0, "maximum": 4, "default": 1},
+            "track": _CHANNEL,
+            "name": {"type": "string"},
+            "folder": {"type": "string"},
+        }, ["start", "end"]),
+    ),
+    Tool(
+        name="cubase_check_harmony",
+        description=(
+            "Checks the written parts for harmony problems, beat by beat over the instrument / MIDI tracks (drum "
+            "tracks by name are left out unless named): clashes - two parts a semitone apart (minor 2nd / major 7th "
+            "/ minor 9th) where one of them starts on that beat and both last an eighth or more, 'strong' on beat 1 "
+            "and mid-bar; the bass part's note outside the chord the parts above make; out-of-key notes (key, or "
+            "the one the notes suggest); parallels=true adds parallel fifths / octaves between the bass and the top "
+            "part. Positions as bars+beats. Read-only, zone=green."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "from_bar": {"type": "integer", "minimum": 1},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "key": {"type": "string"},
+            "parallels": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1709,7 +1746,7 @@ PROJECT_TOOLS = {
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
-    "cubase_comp_takes", "cubase_mono_check",
+    "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
 }
 
 
@@ -1855,6 +1892,17 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_export_loop":
+            from cubase_ai_bridge.loops import LoopOps
+            from cubase_ai_bridge.mixcheck import MixCheckOps
+
+            return LoopOps(MixCheckOps(pm)).run(int(args["start"]), int(args["end"]), int(args.get("tail_bars", 1)),
+                                                args.get("name"), args.get("folder"), args.get("track"))
+        if name == "cubase_check_harmony":
+            from cubase_ai_bridge.harmonycheck import HarmonyCheckOps
+
+            return HarmonyCheckOps(pm).run(args.get("tracks"), args.get("from_bar"), args.get("to_bar"), args.get("key"),
+                                           bool(args.get("parallels", False)))
         if name == "cubase_mono_check":
             from cubase_ai_bridge.mixcheck import MixCheckOps
             from cubase_ai_bridge.monocheck import MonoCheckOps
