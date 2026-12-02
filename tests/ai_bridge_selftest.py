@@ -3585,7 +3585,33 @@ def test_round5() -> None:
     b = fill_notes("build", 2.0, GM, 60, 127)
     assert [t for t, *_ in b] == [0.0, 0.5, 1.0, 1.25, 1.5, 1.75] and b[0][3] == 60 and b[-1][3] == 127
     assert all(t + ln <= 2.0 + 1e-9 for t, ln, _, _ in b) and fill_notes("stop", 2.0, GM) == []
-    print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns)")
+
+    # audio quantize: a loose 16th-note loop onto the grid, length and level kept
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge.audioedit import grid_error_ms, quantize_slices
+
+    sr, step = 48000, 60 / 120 / 4
+    rng = np.random.default_rng(1)
+    n = int(4 * 4 * 60 / 120 * sr)
+    y = np.zeros(n)
+    for k in range(32):
+        t = k * step + (rng.uniform(-0.025, 0.025) if k else 0.0)
+        i, m = int(t * sr), int(0.05 * sr)
+        hit = sg.sosfilt(sg.butter(4, 6000, btype="highpass", fs=sr, output="sos"), rng.standard_normal(m))
+        y[i:i + m] += (hit * np.exp(-np.arange(m) / sr * 70) * (0.6 if k % 4 == 0 else 0.3))[:max(0, min(m, n - i))]
+    x = np.stack([y, y], 1)
+    grid = [k * step for k in range(int(n / sr / step) + 1)]
+    out, info = quantize_slices(x, sr, grid, 100, 0.5)
+    assert out.shape == x.shape and info["onsets"] == 32 and info["moved"] >= 25, info
+    assert info["grid_error_ms"][0] > 8 and info["grid_error_ms"][1] < 2, info
+    half = quantize_slices(x, sr, grid, 50, 0.5)[1]["grid_error_ms"][1]
+    assert info["grid_error_ms"][1] < half < info["grid_error_ms"][0], half
+    assert abs(float(np.sqrt((out ** 2).mean())) / float(np.sqrt((x ** 2).mean())) - 1) < 0.05  # no energy added
+    assert grid_error_ms([0.01, 0.124], [0.0, 0.125], 0.06) == 5.5
+    print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
+          "audio quantize)")
 
 def main() -> int:
     print("ai_bridge selftest")

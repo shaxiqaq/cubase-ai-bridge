@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from cubase_ai_bridge.project import ProjectOps
 
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
-               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start")
+               "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize")
 ACTIONS = ("fade", "split", "delete", "process")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
 RENDER_WINDOW = ("正在渲染", "Rendering")
@@ -181,6 +181,73 @@ def chop(x: Any, rate: int, bounds: list[int], pattern: Any) -> tuple[Any, list[
     return np.concatenate(parts, axis=0), used
 
 
+def grid_error_ms(times: list[float], grid: list[float], window: float) -> float | None:
+    """Mean distance (ms) of the onsets to their nearest grid point, those within `window` s of one."""
+    import bisect
+
+    if not times or len(grid) < 2:
+        return None
+    d = []
+    for t in times:
+        i = bisect.bisect_left(grid, t)
+        near = min((abs(t - g) for g in grid[max(0, i - 1):i + 1]), default=None)
+        if near is not None and near <= window:
+            d.append(near)
+    return round(1000 * sum(d) / len(d), 1) if d else None
+
+
+def quantize_slices(x: Any, rate: int, grid: list[float], strength: float = 100.0, window: float = 0.5) -> tuple[Any, dict[str, Any]]:
+    """Audio quantize by slices: every onset within window x the grid step of a grid point moves toward it by
+    strength %, carrying its slice (2 ms before the onset to the next one); a slice that comes too close to the next
+    is cut there with a 5 ms fade, a gap stays silent. The length stays."""
+    np, _ = _libs()
+    from cubase_ai_bridge.audiomidi import onsets
+
+    if len(grid) < 2:
+        raise AudioEditError("quantize: the event is shorter than two grid steps")
+    step = float(np.median(np.diff(grid)))
+    found = onsets(x, rate, "all", 0.05)
+    if not found:
+        raise AudioEditError("quantize: no onsets in the event")
+    import bisect
+
+    targets = []
+    moved = 0
+    for t in found:
+        i = bisect.bisect_left(grid, t)
+        g = min(grid[max(0, i - 1):i + 1], key=lambda v: abs(v - t))
+        if abs(g - t) <= window * step:
+            targets.append(t + (g - t) * strength / 100.0)
+            moved += abs(g - t) > 0.0005
+        else:
+            targets.append(t)
+    pre, fade = round(0.002 * rate), max(1, round(0.005 * rate))
+    n = len(x)
+    src_starts = [0] + [max(0, round(t * rate) - pre) for t in found]
+    dst_starts = [0] + [max(0, round(t * rate) - pre) for t in targets]
+    src_ends = src_starts[1:] + [n]
+    out = np.zeros_like(x)
+    for k in range(len(src_starts)):
+        a, b, d = src_starts[k], src_ends[k], dst_starts[k]
+        nxt = dst_starts[k + 1] if k + 1 < len(dst_starts) else n
+        length = min(b - a, max(0, nxt - d) + fade, n - d)
+        if length <= 0:
+            continue
+        piece = x[a:a + length].copy()
+        if k > 0:
+            ramp = np.linspace(0.0, 1.0, min(pre, length))
+            piece[:len(ramp)] *= ramp[:, None] if piece.ndim == 2 else ramp
+        if d + length >= nxt and k + 1 < len(dst_starts):
+            m = min(fade, length)
+            ramp = np.linspace(1.0, 0.0, m)
+            piece[-m:] *= ramp[:, None] if piece.ndim == 2 else ramp
+        out[d:d + length] += piece
+    after = onsets(out, rate, "all", 0.05)
+    info = {"onsets": len(found), "moved": moved,
+            "grid_error_ms": [grid_error_ms(found, grid, window * step), grid_error_ms(after, grid, window * step)]}
+    return out, info
+
+
 def tape(x: Any, n: int, stop: bool) -> Any:
     """A tape stop over the last n samples (the speed falls linearly to 0, pitch with it; silence after), or a tape
     start over the first n (from 0 up to normal speed: the audio is pushed later by n / 2)."""
@@ -298,6 +365,17 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
             bpm = need("bpm", "fit_bpm")
             y, text = refit(y, src / bpm, str(spec.get("mode", "stretch")), f"{src:g} -> {bpm:g} BPM")
             done.append(text)
+        elif name == "quantize":
+            spec = value if isinstance(value, dict) else {"grid": value}
+            strength = float(spec.get("strength", 100))
+            window = float(spec.get("window", 0.5))
+            if not 0 < strength <= 100 or not 0 < window <= 0.5:
+                raise AudioEditError("quantize is a grid ('1/16'), or {grid, strength 1-100, window 0-0.5 of a step}")
+            grid = need("grid_s", "quantize")(spec.get("grid", "1/16"), len(y) / rate)
+            y, info = quantize_slices(y, rate, grid, strength, window)
+            e0, e1 = info["grid_error_ms"]
+            done.append(f"quantized to {spec.get('grid', '1/16')} at {strength:g} %: {info['moved']} of {info['onsets']} "
+                        f"onsets moved, mean distance to the grid {e0} -> {e1} ms")
         elif name in ("tape_stop", "tape_start"):
             secs = need("length_s", name)(value if value not in (None, True) else "1/2")
             y = tape(y, round(secs * rate), name == "tape_stop")
@@ -353,6 +431,24 @@ class AudioEditOps:
         if len(clips) > 1:
             raise self.Error(f"{len(clips)} events overlap at {tempo.position(at)} on {name!r}: give a position where only one is")
         return clips[0]
+
+    def _grid_s(self, tempo: TempoMap, grid: Any, s: int, sec0: float, dur: float) -> list[float]:
+        """The project's grid (from the bar the event starts in) as seconds from the event start, over the event."""
+        step = self._length(tempo, grid, s)
+        if step <= 0:
+            raise self.Error(f"quantize grid {grid!r}")
+        bar = int(tempo.position(s).split(".")[0])
+        t = tempo.bar_start(bar)
+        out = []
+        while True:
+            sec = tempo.ticks_to_seconds(t) - sec0
+            if sec > dur + 1e-6:
+                break
+            half = (tempo.ticks_to_seconds(t + step) - tempo.ticks_to_seconds(t)) / 2
+            if sec >= -half:  # a point just before the event still pulls an onset at its very start
+                out.append(sec)
+            t += step
+        return out
 
     def _position(self, tempo: TempoMap, value: Any) -> int:
         from cubase_ai_bridge.automation import AutomationError, position_ticks
@@ -755,6 +851,7 @@ class AudioEditOps:
             "bars_s": lambda n: tempo.ticks_to_seconds(s + round(n * bar_ticks)) - sec0,
             "length_s": lambda v: tempo.ticks_to_seconds(s + self._length(tempo, v, s)) - sec0,
             "bpm": round(tempo.bpm_at(s), 3),
+            "grid_s": lambda v, dur: self._grid_s(tempo, v, s, sec0, dur),
         }
         try:
             y, done = process(seg, rate, operations, slice_bounds, timing)
