@@ -3770,7 +3770,20 @@ def test_round6() -> None:
         raise AssertionError("no chords")
     except ComposeError:
         pass
-    print("  round 6 OK (song chords, fit to chords, bass on the kick)")
+
+    # song setup: sections end to end from bar 1
+    from cubase_ai_bridge.songsetup import plan_sections
+
+    secs = plan_sections(["Intro:4", {"name": "Verse", "bars": 8}, "Chorus:8", "Outro"])
+    assert [(x["name"], x["from_bar"], x["to_bar"]) for x in secs] == [
+        ("Intro", 1, 4), ("Verse", 5, 12), ("Chorus", 13, 20), ("Outro", 21, 24)]
+    for bad in (["Verse:0"], [{"bars": 4}], ["Verse:x"]):
+        try:
+            plan_sections(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    print("  round 6 OK (song chords, fit to chords, bass on the kick, song setup plan)")
 
 def main() -> int:
     print("ai_bridge selftest")

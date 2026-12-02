@@ -1276,6 +1276,25 @@ BRIDGE_TOOLS: list[Tool] = [
         }, ["action"]),
     ),
     Tool(
+        name="cubase_setup_song",
+        description=(
+            "Sets a song up in one call: tempo and signature ('4/4'), sections laid end to end from bar 1 as named "
+            "cycle markers ([{name, bars}] or ['Intro:4', 'Verse:8', ...]; added without reading the arrangement "
+            "between them, checked together at the end), tracks ([{name, type: audio | instrument | midi | group | "
+            "fx, instrument}] or names; existing ones are left), and reverb={from: [tracks], name, plugin, level_db} "
+            "- an FX channel fed by the first track's send, the others routed to it in one project reopen. "
+            "dry_run=true plans only. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tempo": {"type": "number", "minimum": 20, "maximum": 300},
+            "signature": {"type": "string"},
+            "sections": {"type": "array", "items": {"type": ["string", "object"]}},
+            "tracks": {"type": "array", "items": {"type": ["string", "object"]}},
+            "reverb": {"type": ["object", "array", "string"]},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_list_projects",
         description=(
             "Open Cubase projects (by window), whether the bridge is online (it only runs in the ACTIVE project) "
@@ -1465,7 +1484,7 @@ PROJECT_TOOLS = {
     "cubase_add_track", "cubase_rename_track", "cubase_duplicate_track", "cubase_remove_track", "cubase_answer_dialog",
     "cubase_create_bus", "cubase_import_audio", "cubase_import_midi", "cubase_export_mixdown",
     "cubase_snapshot_save", "cubase_snapshot_list", "cubase_snapshot_diff", "cubase_snapshot_restore",
-    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_deliver", "cubase_ride_volume", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
+    "cubase_read_arrangement", "cubase_write_midi", "cubase_export_midi", "cubase_song_form", "cubase_energy_map", "cubase_drum_fill", "cubase_transition_fx", "cubase_compare_song", "cubase_deliver", "cubase_ride_volume", "cubase_setup_song", "cubase_mix_check", "cubase_edit_midi", "cubase_edit_arrangement",
     "cubase_write_automation", "cubase_read_automation", "cubase_clear_automation",
     "cubase_read_tempo_map", "cubase_set_tempo_map", "cubase_write_chords", "cubase_read_chords",
     "cubase_render", "cubase_edit_audio", "cubase_edit_event", "cubase_set_routing",
@@ -1679,6 +1698,11 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "verify", "dry_run", "file", "controllers", "sustain", "midi_file", "midi_track", "midi_bars",
                     "bass_follow")
             return ComposeOps(pm).write(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_setup_song":
+            from cubase_ai_bridge.songsetup import SetupOps
+
+            return SetupOps(pm).run(args.get("tempo"), args.get("signature"), args.get("sections"), args.get("tracks"),
+                                    args.get("reverb"), bool(args.get("dry_run", False)))
         if name == "cubase_ride_volume":
             from cubase_ai_bridge.rider import RiderOps
 
