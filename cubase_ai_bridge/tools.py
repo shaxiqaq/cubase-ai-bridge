@@ -847,6 +847,44 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_project_report",
+        description=(
+            "Writes the session up as a Markdown file in the project folder (or `path`) - a hand-over to a mixing "
+            "engineer, a collaborator or the next session: tempo and signature (and changes), sections (cycle "
+            "markers), the chord track (chords=true, ~10 s), every track (type, events and the bars they span, fader, "
+            "pan, mute / solo, inserts with off / bypassed, sends, the channel EQ bands in use, low / high cut), the "
+            "outputs, and with mix=true the mix's loudness, true peak and tonal balance over start..end. Returns the "
+            "file. Read-only apart from the file. Zone=green."
+        ),
+        inputSchema=_schema({
+            "chords": {"type": "boolean", "default": True},
+            "mix": {"type": "boolean", "default": False},
+            "start": _POSITION, "end": _POSITION,
+            "path": {"type": "string", "description": "Where to write the .md (default: the project folder)."},
+        }),
+    ),
+    Tool(
+        name="cubase_export_chops",
+        description=(
+            "Cuts an audio event (the first on `track`, or the one at `at`) at its silences into its phrases / hits "
+            "and writes each as its own WAV in <project>/Chops (or `folder`): from 5 ms before its attack to 20 ms "
+            "after its sound, 5 ms fades, named with its number and - pitched material - its main note in Cubase's "
+            "naming (C3 = middle C): 'Vox_chop_03_A2.wav'. For a sampler: vocal chops, one-shots from a drum take. "
+            "min_silence_s (0.25) is the gap that separates, threshold_db the silence level (default: between the "
+            "noise floor and the material), min_len_s (0.12) drops shorter bits. Returns each chop's bar position, "
+            "length and note. The project is not changed. Zone=green."
+        ),
+        inputSchema=_schema({
+            "track": _CHANNEL,
+            "at": _POSITION,
+            "min_silence_s": {"type": "number", "minimum": 0.05, "maximum": 5, "default": 0.25},
+            "threshold_db": {"type": "number", "maximum": 0},
+            "min_len_s": {"type": "number", "minimum": 0.02, "maximum": 10, "default": 0.12},
+            "folder": {"type": "string"},
+            "name": {"type": "string", "description": "The file name prefix (default: the track's name)."},
+        }, ["track"]),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1858,7 +1896,7 @@ PROJECT_TOOLS = {
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
     "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track", "cubase_clean_lows", "cubase_gain_match",
-    "cubase_master_qc",
+    "cubase_master_qc", "cubase_project_report", "cubase_export_chops",
 }
 
 
@@ -2004,6 +2042,18 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_project_report":
+            from cubase_ai_bridge.report import ReportOps
+
+            return ReportOps(pm).run(bool(args.get("chords", True)), bool(args.get("mix", False)), args.get("start"),
+                                     args.get("end"), args.get("path"))
+        if name == "cubase_export_chops":
+            from cubase_ai_bridge.chops import ChopOps
+
+            thr = args.get("threshold_db")
+            return ChopOps(pm).run(str(args["track"]), args.get("at"), float(args.get("min_silence_s", 0.25)),
+                                   None if thr is None else float(thr), float(args.get("min_len_s", 0.12)),
+                                   args.get("folder"), args.get("name"))
         if name == "cubase_master_qc":
             from cubase_ai_bridge.masterqc import MasterQcOps
             from cubase_ai_bridge.mixcheck import MixCheckOps

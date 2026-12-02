@@ -84,7 +84,9 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
 9. **Deliver.** Everything at once: `cubase_deliver` (master, mix, stems, MIDI, summary). Single pieces:
    `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`; loops
    for a sample pack or another producer: `cubase_export_loop`. Before it leaves: `cubase_master_qc` (format,
-   true peak, clicks, dropouts, mono, what each platform turns it down by) - fails fixed. Save
+   true peak, clicks, dropouts, mono, what each platform turns it down by) - fails fixed. A hand-over to someone
+   else (or to the next session): `cubase_project_report mix=true`. Phrases or hits for a sampler:
+   `cubase_export_chops`. Save
    with `cubase_save_project` when the user wants it kept.
 
 ## What the descriptions do not say
