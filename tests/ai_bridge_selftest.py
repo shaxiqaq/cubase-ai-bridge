@@ -3639,7 +3639,8 @@ def test_round5() -> None:
         rms = [float(np.sqrt((fx[i * q:(i + 1) * q] ** 2).mean())) for i in range(4)]
         assert fx.shape == (96000, 2) and abs(float(np.abs(fx).max()) - 0.7) < 1e-6, kind
         assert (rms[3] > 3 * rms[0]) if kind in ("riser", "reverse_cymbal") else (rms[0] > 3 * rms[3]), (kind, rms)
-    assert float(np.abs(make("riser", 1.0)[-10:]).max()) < 0.01  # no click on the downbeat
+    tail = np.abs(make("riser", 1.0)[-240:]).max(axis=1)
+    assert tail[-1] < 1e-3 and tail[-1] <= tail[0]  # faded to silence on the downbeat: no click
     print("  round 5 OK (song map: bars, downbeat and pickup, sections, letters, energy rank; drum fill patterns; "
           "audio quantize)")
 
