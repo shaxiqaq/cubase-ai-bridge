@@ -62,7 +62,7 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_set_tempo_map` | 写速度轨和拍号（`File/Import Master Track`）：`tempo` 是一个数（整首一个速度）或 `[{bar 或 position, bpm, ramp}]`（`ramp=true` 从上一个点线性渐变到这里）；`signature` 是 `"3/4"` 或 `[{bar, signature}]`。`mode="replace"`（列表就是新的整条轨；没给第 1 小节就保留原值）或 `"merge"`（加进去，同位置的替换）。位置按新的拍号数小节。片段、音符、自动化跟着小节走；线性时间轨上的音频保持秒数（不拉伸）。写完读回核对；旧的速度轨留在轨道版本里，Edit/Undo 能撤回。约 5 秒 |
 | `cubase_write_chords` | 往和弦轨写和弦（没有和弦轨会新建；这一段原有的和弦事件被替换），和弦写法同 `cubase_write_midi`。在临时 MIDI 轨上写音符后执行 `Chords/Make Chords`，再用 `Chords to MIDI` 读回核对；Cubase 按音符识别和弦、不保留斜线低音（C/E 读回是 C，会注明）。约 20 秒｜Cubase 15 |
 | `cubase_render` | 渲染成音频（Render in Place）：整条轨，或第 `bar` 小节那个片段，渲染到新音频轨 `<名字> (R)`，原片段被 Cubase 静音。渲染方式按 Cubase 的 Render Setup（自绘窗口，改不了；默认通道设置）。耗时约等于素材长度｜Cubase 15 |
-| `cubase_edit_audio` | 改一个音频事件（`track` 上 `at` 位置的那个）：`action="fade"`（`fade_in` / `fade_out` 长度如 `"1/8"`、`"1 bar"`，`remove_fades=true`；Cubase 自己的淡入淡出，读回核对）、`"split"`（`positions` 切开）、`"delete"`，或 `"process"`：按顺序处理音频后导回原位——`gain_db`、`normalize_db`（峰值）、`reverse`、`pitch`（半音，时长不变）、`speed`（磁带式变速，0.5 = 半速降八度）、`stretch`（长度倍数，音高不变）、`lowpass_hz`、`highpass_hz`、`bitcrush`（位数）、`downsample_hz`（采样保持）、`chop` `{grid: "1/8", pattern: "1 2 3 3 - r4"}`（按编号重排切片，`-` 静音，`r` 反转）。处理后的 WAV 写进工程的 Audio 文件夹，原有淡入淡出会重新加上；`replace=false` 放到新音频轨。切开 / 删除会核对其他轨没被动过（否则自动 Edit/Undo）。15–30 秒｜Cubase 15。处理还有 `fit_bars`（N 小节，`mode` stretch 保持音高 / speed 磁带）、`fit_bpm`（音频自己的速度 → 工程速度）、`tape_stop` / `tape_start`（如 `"1/2"`）。还有 `quantize`（网格如 `"1/16"`，或 `{grid, strength, window}`：在起音处切片、移到工程网格上，报告移动前后到网格的平均距离）、`to_key`（`"A minor"`：检测音频的调性，移到目标调，-6..+5 半音，跨大小调按关系大调算）、`tune`（`"A minor"` 或 `{scale, strength}`：单声部音准修正，每个音往最近的音阶音移，报告前后平均偏差的音分）。录音清理：`denoise`（从最安静的十分之一学噪声样本做频谱门限，要有停顿；报告噪声降了多少、响的部分变了多少）、`declick`（二阶差分里孤立的尖峰用三次样条补上，鼓的起音不算；前后各数一次）、`gate`（乐句之间的安静部分压下去，阈值默认取在底噪和素材之间）。生成：`harmony`（`3` = 上三度、`-3` = 下三度，或 `{interval, scale, keep_between}`：每个音移到调内相隔那么远的音上，再检测一遍结果的音高）、`double`（缓慢游移的延时做人工双轨，几音分的失谐）；这两个默认放到新轨（`replace=true` 才原地替换） |
+| `cubase_edit_audio` | 改一个音频事件（`track` 上 `at` 位置的那个）：`action="fade"`（`fade_in` / `fade_out` 长度如 `"1/8"`、`"1 bar"`，`remove_fades=true`；Cubase 自己的淡入淡出，读回核对）、`"split"`（`positions` 切开）、`"delete"`，或 `"process"`：按顺序处理音频后导回原位——`gain_db`、`normalize_db`（峰值）、`reverse`、`pitch`（半音，时长不变）、`speed`（磁带式变速，0.5 = 半速降八度）、`stretch`（长度倍数，音高不变）、`lowpass_hz`、`highpass_hz`、`bitcrush`（位数）、`downsample_hz`（采样保持）、`chop` `{grid: "1/8", pattern: "1 2 3 3 - r4"}`（按编号重排切片，`-` 静音，`r` 反转）。处理后的 WAV 写进工程的 Audio 文件夹，原有淡入淡出会重新加上；`replace=false` 放到新音频轨。切开 / 删除会核对其他轨没被动过（否则自动 Edit/Undo）。15–30 秒｜Cubase 15。处理还有 `fit_bars`（N 小节，`mode` stretch 保持音高 / speed 磁带）、`fit_bpm`（音频自己的速度 → 工程速度）、`tape_stop` / `tape_start`（如 `"1/2"`）。还有 `quantize`（网格如 `"1/16"`，或 `{grid, strength, window}`：在起音处切片、移到工程网格上，报告移动前后到网格的平均距离）、`to_key`（`"A minor"`：检测音频的调性，移到目标调，-6..+5 半音，跨大小调按关系大调算）、`tune`（`"A minor"` 或 `{scale, strength}`：单声部音准修正，每个音往最近的音阶音移，报告前后平均偏差的音分）。录音清理：`denoise`（从最安静的十分之一学噪声样本做频谱门限，要有停顿；报告噪声降了多少、响的部分变了多少）、`declick`（二阶差分里孤立的尖峰用三次样条补上，鼓的起音不算；前后各数一次）、`gate`（乐句之间的安静部分压下去，阈值默认取在底噪和素材之间）。生成：`harmony`（`3` = 上三度、`-3` = 下三度，或 `{interval, scale, keep_between}`：每个音移到调内相隔那么远的音上，再检测一遍结果的音高）、`double`（缓慢游移的延时做人工双轨，几音分的失谐）；这两个默认放到新轨（`replace=true` 才原地替换）。人声：`deess`（`freq` 以上的频段在冒出来时压下去：超过人声响段电平 + `threshold_db`（默认 -12）的部分，最多 `reduction_db`；报告这一段最响的 1 % 前后）、`breaths`（乐句之间 0.12–1 秒、没有音高、噪声样的换气压低 `reduction_db`，默认 10 dB，带 10 ms 淡变）。`shift_ms`：整段往后（负数往前）挪几毫秒，长度不变（相位对齐用） |
 | `cubase_edit_event` | 任何轨上 `at` 位置的片段 / 事件：`mute` / `unmute`、`duplicate`（`count` 个副本紧接其后，像 Edit/Duplicate）、`move`（移到 `to`）。从导出读回核对，并比较其他轨前后有没有被动（动了就 Edit/Undo）。约 20 秒 |
 | `cubase_audio_to_midi` | 从一个音频事件里读出音符：`mode="melody"`（单声部，YIN 基频跟踪：位置、音高、时值、力度；`quantize` 吸附）或 `"chords"`（每小节 / 半小节的和弦、匹配度、级数），以及调性（按识别出的音符 / 和弦音算），或 `"drums"`（鼓 loop 的底鼓 / 军鼓 / 踩镲和力度，按每个起音的能量在哪个频段上升来分：150 Hz 以下 / 150 Hz–4 kHz / 9 kHz 以上；默认 GM 音符 C1 / D1 / F#1，`drum_notes` 可改）。`write_to=<轨>` 写过去（`new_track` + `instrument` 新建；走 `cubase_write_midi`，读回核对）。只读 WAV；约 15 秒 |
 | `cubase_drum_loop` | 用单发采样拼鼓 loop（不用鼓插件），导到音频轨（没有就新建）：`pattern` 写法同 `cubase_write_midi` 的鼓，`kit={鼓: 文件或关键词}`（没给的鼓件在采样索引里按完整词挑：kick / snare / hat / open_hat / clap / rim…，文件夹名就是鼓件名的优先，反转 / fx / loop 的排后），`repeat`、`swing`、`humanize_ms` / `humanize_velocity`、`gain_db`。每一击按速度轨定位；WAV 写进工程 Audio 文件夹，结果里列出用了哪些采样。约 15 秒 |
@@ -115,11 +115,13 @@ AI 桥接走 Cubase 官方的 MIDI Remote 接口，不依赖 Mackie Control，�
 | `cubase_set_plugin_param` | 按参数名或序号设置：0–1 原值、显示数值（如 -4.5 dB、800 Hz、25 %）或文字（如 Peak） |
 | `cubase_set_insert_state` | 插件开关、旁通 |
 | `cubase_get_channel_strip` | 一条通道的通道条：前置滤波（低切/高切的开关、频率、斜率，前级增益，反相）、通道 EQ 4 段（开关、类型、增益、频率、Q）、通道条模块（6 个槽里装了什么、开关、旁通）、发送（目标、开关、电平、推子前）和输出路由｜Cubase 15 |
-| `cubase_set_channel_filter` | 前置滤波：`low_cut`=高通（切低频，"低切/高通"），`high_cut`=低通（切高频，"高切/低通"）；`*_hz` 频率、`*_slope` 6/12/24/36/48 dB/oct。给了频率或斜率就自动打开该滤波器｜Cubase 15；`pre_gain_db` 设前级增益（插件之前：增益分级） |
+| `cubase_set_channel_filter` | 前置滤波：`low_cut`=高通（切低频，"低切/高通"），`high_cut`=低通（切高频，"高切/低通"）；`*_hz` 频率、`*_slope` 6/12/24/36/48 dB/oct。给了频率或斜率就自动打开该滤波器｜Cubase 15；`pre_gain_db` 设前级增益（插件之前：增益分级）。`phase_invert` 翻转极性 |
 | `cubase_set_channel_eq` | 通道 EQ 某一段（1–4）：`gain_db`、`freq_hz`、`q`、`type`（如 Parametric II、Low Shelf II；写错会列出可选值）、`on`。改了参数自动打开该段｜Cubase 15 |
 | `cubase_match_eq` | 按参考曲匹配 EQ：把总输出（`channel="master"`，默认）或某条独奏轨的 `start`–`end` 和参考 WAV 按响度对齐，在 1/3 倍频程上比较，平滑后取差值的 `amount`（默认 0.7，部分匹配保留自己的特点；增益不超过 `max_gain_db`），用通道 EQ 的四段（低架、峰值、高架）拟合，写入，再导出一次，按 EQ 实际起的作用修正增益（`passes=2`）。报告前后的音色误差（各频段差值的加权 RMS，dB）和各频区差值，以及原来的 EQ 设置。EQ 已在用时要 `replace=true`；`dry_run=true` 只测量和拟合。导出两三次 |
 | `cubase_unmask` | 给互相掩蔽的轨让位置：每条轨（默认所有音频 / 乐器 / 编组轨）独奏导出 `start`–`end`，按 1/3 倍频程测；每对掩蔽的轨里让一条让开——`priority` 里靠后的，没有就人声 / lead 不让，再没有就这段对它不那么要紧的那条——在空闲的通道 EQ 频段上切这一段（按宽度 2–4.5 dB，最多 `max_cut_db`；相接的切口合并，每轨最多两个；用着的频段不动）。`pan=true` 再把两条都在中间、又都不是中置声部（底鼓、贝斯、军鼓、人声、lead、主要在 160 Hz 以下）的掩蔽对分开（±`spread`）。切过的轨再导出一次：每段实测降了多少、EQ 模型预测降多少，还剩哪些掩蔽。`dry_run=true` 只测和规划 |
 | `cubase_tame_resonances` | 找出并压掉轨上固定的共振（人声 3 kHz 的尖、吉他的啸）：独奏导出，看频谱包络——音符泛音之间的“地板”，共振会抬高它、泛音不会——上比周围 1.5 个倍频程的中位数高 `min_excess_db` 以上、至少 0.08 倍频程宽、在 500 Hz–10 kHz、在至少 3/4 的响段里都在的峰。每轨最多 `max_bands` 个，每个切掉超出量的 1.5 倍（最多 `max_cut_db`），Parametric II、Q 按峰宽，放在空闲 EQ 频段；再导出一次，在每个频率上重测超出量（降 2 dB 以上算通过）。干净的合成器音（没有地板）和低中频（基频太密）不判断。`dry_run=true` 只找 |
+| `cubase_compress` | 按测量设压缩器：独奏导出这条轨，量 10 ms 电平里响的时刻（95 分位），在空闲插入槽（或已有的那个）放 Steinberg Compressor，阈值放在让这些时刻按比率压下 `target_gr_db` 的位置；`style` 给比率 / 起音 / 释放 / 检测方式（vocal 3:1 5/80 ms、drums 4:1 10/60 ms 峰值、bass 4:1 15/120 ms、bus 2:1 30/150 ms、gentle 2:1），也可单独覆盖。再导出量实际压了多少，差的按差值挪阈值再导一次（最多三次），最后把压掉的响度用 MakeUp 补回来。`dry_run=true` 只测和规划 |
+| `cubase_align_phase` | 收同一个声源的几条轨（底鼓里外、军鼓上下、DI 和箱头、吉他两支话筒）对齐到 `reference`：各自独奏导出，在 ±`max_ms` 内找互相关最大的位置和正负号——晚了多少采样、极性是否反了；把范围内的音频事件挪回来（处理音频，长度不变），极性反了就在前置滤波上翻转。再导出：剩下的延迟、相关系数、两轨相加的低频（250 Hz 以下）前后。相关低于 0.3 的不动（不是同一个声源）。`dry_run=true` 只测 |
 | `cubase_gain_stage` | 增益分级：每条轨独奏导出（推子 0 dB、插件旁通、发送和自动化读取关掉，之后都还原），测进入插件的电平，把输入增益调到 `target`（`measure="rms"` 默认 -18 dBFS，只算在演奏的段落；或 `"peak"`、`"lufs"`）。`keep_balance`（默认）把推子反向移动保持混音不变；开着自动化读取的轨不动推子，结果里给出音量自动化要移多少。`dry_run=true` 只测量。每条轨导出一次 |
 | `cubase_balance` | 按响度目标推推子：`targets={轨: LUFS}`（比如 `{"Kick": -14, "Bass": -16, "Pad": -24}`——按 LU 规划平衡，工具负责做到）。每条轨独奏导出（总输出的插件旁通，避免限制器让测量变成非线性），测综合响度，推子按差值移动，再测一次（`passes=2`：修正一次）。开着音量自动化读取的轨不动，给出自动化要移多少；推子要超过 +6 dB 时提示改输入增益。`dry_run=true` 只测量 |
 | `cubase_ride_volume` | 像工程师推推子那样跟电平（人声 rider）：这条轨在 `start`–`end` 独奏导出（插件保留，发送和自动化读取关掉），每 `step` 小节测一次响度（400 ms 窗），按 `target_lufs`（默认：在演奏段落的中位数）在当前推子上写音量自动化——±`max_db` 以内、休止处保持、平滑；再带着自动化导出一次，报告电平离散度缩小了多少。实时写入（范围多长就播多久）；`dry_run=true` 只测量和规划 |
@@ -320,6 +322,12 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - **音域折叠**：MIDI 轨 30 / 50 / 80 / 90 按大提琴折成 42 / 50 / 68 / 66，读回一致。
 - **按音色找采样**（不用 Cubase）：在用户的索引里拿 Battery 的 606 底鼓找，前 8 个全是底鼓（第一名是同一套的 606 2，相差 0.3 dB）；第一次比较 300 个文件约 3 秒，之后用存下的音色约 2 秒（主要是读索引）。
 
+## 第八轮实测（2026-12-02，测试曲02）
+
+- **相位对齐**：底鼓 Out 比 In 晚 66 个采样、过了 2 kHz 低通、极性反（合成）：测出晚 71 个采样（低通本身的群延迟也算进去），极性反；挪回并翻转后剩 0 个采样、相关 +1.0，两轨相加的低频 −18.7 → −9.7 dB。前置滤波的极性开关不在 Strip 段落里，立即生效。
+- **人声**：三个乐句（响、更响、轻）各带一次换气和两个齿音：换气 3 处全找到（0.251 / 2.549 / 4.848 s，实际 0.25 / 2.55 / 4.85 s），压 10 dB；齿音压了 2 个（轻的那句的齿音本来就低于阈值），这一段最响的 1 % −18.2 → −21.9 dB。
+- **压缩器**：人声目标 4 dB：只按 RMS 模型算的阈值实际压了 5.9 dB（软拐点、检测里的峰值成分、起音时间都让它压得更多），按差值挪一次阈值后 4.0 dB；6 dB 目标 7.9 → 6.0；底鼓 3 dB 目标 4.3 → 3.3。MakeUp 补回 3.1–4.7 dB。已经插着的 Compressor 测量时先旁通。
+
 ## 已知限制
 
 - **自动化**：
@@ -376,6 +384,9 @@ Cubase 把**快捷键命令**（加轨、删轨、保存……）发给**前台�
 - **路由在 API 里只读**：通道输出和发送目标的值是目标的总线 UID，写入无效（发送目标写 59、写"人声混响"都不变）；扫描输出参数还会把通道打到"无总线"。
   所以扫描/二分查找会拒绝这类参数。要新的发送目标或编组用 `cubase_create_bus`；接到**已有**的 FX/编组通道用 `cubase_set_routing`（改工程文件，要重开工程）。
 - **通道条模块只能控制、不能加载**：Cubase 15 默认只装了 EQ 模块，其余槽显示"未加载"；`trySetSlotPlugin` 拒绝通道条槽，可选模块列表为空。手动在 MixConsole 里加载一次后就能用 `cubase_set_strip_module` 控制。
+- **压缩器**：用 Steinberg 自带的 Compressor（插入槽），Strip 里的压缩模块 API 装不上；按整段的响时刻设，不分段落。
+- **相位对齐**：只做整体延迟和极性（不做随频率变化的相位）；处理的是音频事件，被拉伸过的事件要先渲染。
+- **去齿音 / 换气**：离线处理音频事件（不是插件），阈值相对这条轨自己的响段；很轻的句子里的齿音可能不动。
 - 通过对象树选中轨道是单选的（选一条会取消其他），`cubase_create_bus` 一次只接一条轨道。
 
 - 不会打开插件编辑器窗口（避免复古插件卡死 Cubase）。

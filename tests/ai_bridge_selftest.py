@@ -4043,11 +4043,120 @@ def test_round7() -> None:
     print("  round 7 OK (denoise, declick, gate, harmony, double, resonances, unmask, fold range, similar samples, "
           "strip section)")
 
+
+def test_round8() -> None:
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import vocal as VO
+    from cubase_ai_bridge.audioedit import process
+
+    sr = 48000
+    rng = np.random.default_rng(8)
+
+    # de-ess: sibilant bursts (5-9 kHz noise) come down, the vowels stay
+    t = np.arange(sr * 3) / sr
+    vowel = sum((0.12 / k) * np.sin(2 * np.pi * 220 * k * t) for k in range(1, 10)) * (np.sin(2 * np.pi * t) > -0.3)
+    sib = np.zeros_like(t)
+    for s0 in (0.45, 1.45, 2.45):
+        a, b = int(s0 * sr), int((s0 + 0.1) * sr)
+        sib[a:b] = rng.normal(0, 0.25, b - a) * np.hanning(b - a)
+    sib = sg.sosfilt(sg.butter(4, [5000, 9000], btype="band", fs=sr, output="sos"), sib)
+    x = np.stack([vowel + sib] * 2, axis=1)
+    y, info = VO.deess(x, sr)
+    assert info["events"] == 3 and info["band_p99_db"][0] - info["band_p99_db"][1] > 4, info
+    calm = np.abs(sib) < 1e-6
+    assert abs(20 * np.log10(np.std(y[calm, 0]) / np.std(x[calm, 0]))) < 0.2
+    for bad in ({"freq": 500}, {"threshold_db": 5}):
+        try:
+            VO.deess(x, sr, **bad)
+            raise AssertionError(bad)
+        except VO.VocalError:
+            pass
+
+    # breaths before phrases found and turned down; the 's' inside a phrase stays
+    n = int(sr * 6.0)
+    v = rng.normal(0, 0.001, n)
+    truth = []
+    for p0 in (0.6, 2.4, 4.2):
+        b0 = p0 - 0.35
+        br = sg.sosfilt(sg.butter(2, [300, 6000], btype="band", fs=sr, output="sos"), rng.normal(0, 0.05, int(0.3 * sr)))
+        v[int(b0 * sr):int(b0 * sr) + br.size] += br * np.hanning(br.size)
+        truth.append(b0)
+        tt = np.arange(int(1.2 * sr)) / sr
+        ph = sum((0.15 / k) * np.sin(2 * np.pi * 247 * k * tt) for k in range(1, 8))
+        v[int(p0 * sr):int(p0 * sr) + tt.size] += ph * np.minimum(1, tt / 0.02) * np.minimum(1, (tt[-1] - tt) / 0.05)
+        s = sg.sosfilt(sg.butter(4, [4000, 9000], btype="band", fs=sr, output="sos"), rng.normal(0, 0.15, int(0.08 * sr)))
+        v[int((p0 + 0.6) * sr):int((p0 + 0.6) * sr) + s.size] += s
+    v2 = np.stack([v, v], axis=1)
+    found = VO.find_breaths(v2, sr)
+    assert len(found) == 3 and all(abs(a - b0) < 0.05 for (a, _), b0 in zip(found, truth)), found
+    y, info = VO.reduce_breaths(v2, sr, 12)
+    a, b = int(2.1 * sr), int(2.3 * sr)
+    assert info["breaths"] == 3 and 20 * np.log10(np.std(y[a:b, 0]) / np.std(v2[a:b, 0])) < -10, info
+    a, b = int(3.0 * sr), int(3.2 * sr)  # inside a phrase, the 's' included
+    assert abs(20 * np.log10(np.std(y[a:b, 0]) / np.std(v2[a:b, 0]))) < 0.1
+
+    # through process(): deess, breaths, shift_ms
+    y, done = process(x, sr, [{"deess": True}])
+    assert done[0].startswith("de-essed") and "3 sibilant" in done[0], done
+    y, done = process(v2, sr, [{"breaths": 12}])
+    assert done[0].startswith("breaths: 3"), done
+    y, done = process(x, sr, [{"shift_ms": 1.0}])
+    assert np.allclose(y[48:, 0], x[:-48, 0]) and np.all(y[:48] == 0) and "later" in done[0], done
+
+    # phase: a kick 'out' mic 66 samples late, low-passed and reversed: found, and the sum's low end comes back
+    from cubase_ai_bridge import phase as PH
+
+    k = np.arange(int(sr * 0.5))
+    kick = np.sin(2 * np.pi * np.cumsum(50 * (1 + 2 * np.exp(-k / (sr * 0.02)))) / sr) * np.exp(-k / (sr * 0.15))
+    kin = np.zeros(sr * 3)
+    for t0 in (0.1, 0.6, 1.1, 1.6):
+        kin[int(t0 * sr):int(t0 * sr) + kick.size] += kick
+    kout = -PH.shifted(sg.sosfilt(sg.butter(2, 2000, fs=sr, output="sos"), kin)[:, None], 66)[:, 0] * 0.8
+    rows = PH.plan(np.stack([kin] * 2, axis=1), {"Kick Out": np.stack([kout] * 2, axis=1),
+                                                  "Hat": rng.normal(0, 0.05, (sr * 3, 2))}, sr, 10.0)
+    out, hat = rows
+    assert 66 <= out["late_samples"] <= 72 and out["polarity"] == "reversed" and out["shares_source"], out
+    assert out["low_sum_db"][1] > out["low_sum_db"][0] + 6, out
+    assert not hat["shares_source"], hat
+    assert PH.shifted(np.arange(5.0)[:, None], -2)[:, 0].tolist() == [2, 3, 4, 0, 0]
+
+    # compressor maths: the threshold that takes the loud moments down by the target
+    from cubase_ai_bridge import dynamics as DY
+
+    assert DY.threshold_for(-10.0, 4.0, 3.0) == -16.0 and DY.threshold_for(-10.0, 3.0, 2.0) == -16.0
+    st = DY.level_stats(np.stack([np.r_[0.5 * np.ones(sr // 2), 0.05 * np.ones(sr // 2)]] * 2, axis=1), sr)
+    assert abs(st["p95"] - 20 * np.log10(0.5)) < 0.1 and st["p50"] < st["p95"] - 5, st
+
+    # polarity on the pre-filter; the alignment flow on the fakes (every export is the same tone: nothing to move)
+    fake, ops = make(da=True)
+    r = ops.strip.set_filter("Bass", phase_invert=True)
+    assert r["changes"]["phase_invert"]["ok"] and r["after"]["phase_invert"] is True, r
+    assert ops.strip.read("Bass")["pre_filter"]["phase_invert"] is True
+    import tempfile
+
+    from cubase_ai_bridge.project import ProjectOps
+
+    fake = FakeCubase(da=True)
+    with tempfile.TemporaryDirectory() as tmp_name:
+        project = Path(tmp_name) / "AIBridge_Test"
+        project.mkdir()
+        client = BridgeClient(transport_factory=fake)
+        client.project_path = str(project / "AIBridge_Test.cpr")
+        pm = ProjectOps(client, desk=FakeMediaDesk(fake, project))
+        r = PH.PhaseOps(pm).align("Bass", ["钢琴 Piano"], 1, 3, dry_run=True)
+        row = r["tracks"][0]
+        assert row["late_samples"] == 0 and row["polarity"] == "same" and row["correlation"] > 0.99, r
+        json.dumps(r)
+    print("  round 8 OK (de-ess, breaths, shift, phase alignment, polarity, compressor maths)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t()
     print("ALL OK")
     return 0

@@ -61,13 +61,14 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    `cubase_write_automation duck={trigger: kick track}` (a plug-in side-chain needs its switch clicked once in the
    plug-in window). `cubase_mix_check` (with a reference WAV if there is one) for balance and masking; masking it
    finds: `cubase_unmask` (EQ cuts on the track that yields, `pan=true` to spread pairs); a harsh ring in a vocal or
-   guitar: `cubase_tame_resonances`. Done: the check's findings are addressed or reported.
+   guitar: `cubase_tame_resonances`. Dynamics: `cubase_compress target_gr_db=.. style=..` (measured, not guessed).
+   Several mics on one source (kick in / out, DI + amp): `cubase_align_phase` before any EQ. Done: the check's findings are addressed or reported.
 7. **Automation.** Once the arrangement stands: `cubase_write_automation` (several lanes of a track in one pass),
    `cubase_clear_automation` to start a track over. Done: every lane verified.
 8. **Audio.** `cubase_render` freezes a part or track to audio (the source gets muted); `cubase_edit_audio` fades,
    splits, deletes, or processes an event (pitch, tape speed, stretch, fit to bars / tempo, tape stop, filters,
    bit-crush, chops; `quantize` a loose loop, `to_key` a loop into the song's key, `tune` one voice). A recording
-   to clean: `declick`, `denoise`, `gate` (in that order). A vocal to thicken: `harmony` (a third up / down in the
+   to clean: `declick`, `denoise`, `gate` (in that order); a vocal: `deess`, `breaths`. A vocal to thicken: `harmony` (a third up / down in the
    key) and `double`, each onto a new track. Done: verified.
 9. **Deliver.** Everything at once: `cubase_deliver` (master, mix, stems, MIDI, summary). Single pieces:
    `cubase_master_loudness`, `cubase_export_mixdown analyze=true`, `cubase_export_stems`, `cubase_export_midi`. Save

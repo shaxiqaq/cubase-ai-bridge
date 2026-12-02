@@ -240,7 +240,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "Sets a channel's pre-filter. low_cut = high-pass filter (removes lows; 低切/高通), high_cut = low-pass "
             "filter (removes highs; 高切/低通). *_hz in Hz, *_slope 6/12/24/36/48 dB/oct. Giving a frequency or slope "
             "switches that filter on unless low_cut / high_cut is false. pre_gain_db sets the channel's input gain "
-            "(before the inserts: gain staging). Returns before/after as displayed. "
+            "(before the inserts: gain staging); phase_invert flips the polarity. Returns before/after as displayed. "
             "Cubase 15.0.20+. Zone=yellow."
         ),
         inputSchema=_schema({
@@ -252,6 +252,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "high_cut": {"type": "boolean"},
             "high_cut_hz": {"type": "number", "minimum": 20, "maximum": 20000},
             "high_cut_slope": {"type": "integer", "enum": [6, 12, 24, 36, 48]},
+            "phase_invert": {"type": "boolean"},
         }, ["channel"]),
     ),
     Tool(
@@ -584,6 +585,47 @@ BRIDGE_TOOLS: list[Tool] = [
             "max_bands": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
             "dry_run": {"type": "boolean", "default": False},
         }, ["tracks"]),
+    ),
+    Tool(
+        name="cubase_compress",
+        description=(
+            "A compressor set from measurements: the track is exported solo over start..end and its loud moments "
+            "(95th percentile of the 10 ms levels) measured; Steinberg's Compressor (on a free insert, or the one "
+            "already there) gets the threshold that turns those down by target_gr_db at the style's ratio, attack, "
+            "release and detection (vocal 3:1 5/80 ms, drums 4:1 10/60 ms peak, bass 4:1 15/120 ms, bus 2:1 30/150 ms, "
+            "gentle 2:1; ratio / attack_ms / release_ms override). Exported again: the measured reduction against "
+            "the target, then the make-up set to the loudness the compression took. dry_run=true measures and plans "
+            "only. Two exports. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "track": _CHANNEL,
+            "target_gr_db": {"type": "number", "minimum": 0.5, "maximum": 20, "default": 4},
+            "style": {"type": "string", "enum": ["vocal", "drums", "bass", "bus", "gentle"], "default": "vocal"},
+            "ratio": {"type": "number", "minimum": 1.1, "maximum": 20},
+            "attack_ms": {"type": "number", "minimum": 0.1, "maximum": 100},
+            "release_ms": {"type": "number", "minimum": 10, "maximum": 1000},
+            "start": _POSITION, "end": _POSITION,
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["track"]),
+    ),
+    Tool(
+        name="cubase_align_phase",
+        description=(
+            "Aligns tracks that picked up the same source (kick in / out, snare top / bottom, a DI and its amp, two "
+            "mics on a guitar) to a reference: each exported solo over start..end; the lag within +-max_ms and the "
+            "sign of their largest cross-correlation say how many samples a track comes late and whether its "
+            "polarity is reversed. Its audio events in the range are shifted by that (processed, length kept) and "
+            "the polarity flipped on its pre-filter. Exported again: the lag left, the correlation, and the low end "
+            "(<250 Hz) of the pair's sum before / after. Tracks that correlate below 0.3 are left (not the same "
+            "source). dry_run=true only measures. Zone=yellow (Edit/Undo for the audio; the polarity switch stays)."
+        ),
+        inputSchema=_schema({
+            "reference": _CHANNEL,
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "start": _POSITION, "end": _POSITION,
+            "max_ms": {"type": "number", "minimum": 0.5, "maximum": 50, "default": 10},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["reference", "tracks"]),
     ),
     Tool(
         name="cubase_balance",
@@ -1077,7 +1119,11 @@ BRIDGE_TOOLS: list[Tool] = [
             "interval: 3 = a third up, -3 = a third down, 2..8; or {interval, scale: 'A minor' (default: detected), "
             "keep_between 0-1}: every note of one voice shifted onto the scale tone that far away, checked by "
             "detecting the result's notes), double (true or {delay_ms, depth_ms}: an artificial double through a "
-            "wandering delay, a few cents of detune). harmony and double go to a new track unless replace=true. The "
+            "wandering delay, a few cents of detune), deess (true, a frequency, or {freq (5500), threshold_db (-12 "
+            "under the voice's loud level), reduction_db (8)}: the band above freq turned down where it pokes out), "
+            "breaths (true or reduction_db (10): unvoiced noisy stretches of 0.12-1 s between phrases turned down), "
+            "shift_ms (-100..100: the audio moved by that much, the length kept; phase alignment). harmony and "
+            "double go to a new track unless replace=true. The "
             "processed WAV goes to the project's Audio folder; fades come along. Split and delete check that no other "
             "track changed (else Edit/Undo). dry_run=true only plans. 15-30 s. Cubase 15.0.20+. Zone=yellow "
             "([DESTRUCTIVE] for delete / process with replace: Edit/Undo reverts)."
@@ -1559,7 +1605,7 @@ PROJECT_TOOLS = {
     "cubase_list_presets", "cubase_save_preset", "cubase_load_preset", "cubase_export_stems",
     "cubase_analyze_harmony", "cubase_audio_to_midi", "cubase_master_loudness", "cubase_drum_loop", "cubase_checkpoint", "cubase_project_check",
     "cubase_fx_chain", "cubase_gain_stage", "cubase_match_eq", "cubase_balance", "cubase_unmask",
-    "cubase_tame_resonances",
+    "cubase_tame_resonances", "cubase_compress", "cubase_align_phase",
 }
 
 
@@ -1705,6 +1751,17 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_compress":
+            from cubase_ai_bridge.dynamics import CompressOps
+
+            keys = ("target_gr_db", "style", "ratio", "attack_ms", "release_ms", "start", "end", "dry_run")
+            return CompressOps(pm).run(str(args["track"]), **{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_align_phase":
+            from cubase_ai_bridge.phase import PhaseOps
+
+            keys = ("start", "end", "max_ms", "dry_run")
+            return PhaseOps(pm).align(str(args["reference"]), [str(t) for t in args["tracks"]],
+                                      **{k: args[k] for k in keys if args.get(k) is not None})
         if name in ("cubase_unmask", "cubase_tame_resonances"):
             from cubase_ai_bridge.eqcarve import EqCarveOps
             from cubase_ai_bridge.mixcheck import MixCheckOps
@@ -1947,7 +2004,8 @@ def _run(name: str, args: dict[str, Any]) -> Any:
             return ops.strip.read(args["channel"])
         if name == "cubase_set_channel_filter":
             return ops.strip.set_filter(args["channel"], **{k: args.get(k) for k in (
-                "low_cut", "low_cut_hz", "low_cut_slope", "high_cut", "high_cut_hz", "high_cut_slope", "pre_gain_db")})
+                "low_cut", "low_cut_hz", "low_cut_slope", "high_cut", "high_cut_hz", "high_cut_slope", "pre_gain_db",
+                "phase_invert")})
         if name in ("cubase_set_channel_eq", "cubase_set_strip_module"):
             if name == "cubase_set_channel_eq":
                 out = ops.strip.set_eq(args["channel"], int(args["band"]), args.get("on"), args.get("type"),
