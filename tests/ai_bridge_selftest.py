@@ -3745,7 +3745,19 @@ def test_round6() -> None:
     assert [songmap.simple_chord(c) for c in ("Am7", "Fadd9", "C/E", "Bdim", "F#m7b5", "Gsus4", "Cmaj7", None)] == [
         "Am", "F", "C", "Bdim", "F#dim", "Gsus4", "C", None]
     assert songmap.progression(["Am", "Am", None, "F", "F"]) == "Am ? F"
-    print("  round 6 OK (song chords)")
+
+    # fit notes to chords: the beats onto the sounding chord's tones, the passing notes left
+    from cubase_ai_bridge.midiedit import chord_timeline, fit_to_chords, transform
+
+    tl = chord_timeline("Am F C G", 0, 4.0)
+    assert [(a, b, sorted(pcs)) for a, b, pcs in tl] == [(0, 1920, [0, 4, 9]), (1920, 3840, [0, 5, 9]),
+                                                           (3840, 5760, [0, 4, 7]), (5760, 7680, [2, 7, 11])]
+    mel = [{"start": st, "end": st + 240, "key": k, "vel": 90, "channel": 0}
+           for st, k in ((0, 71), (240, 74), (1920, 62), (3840, 65), (5760, 60), (9000, 61))]
+    assert [n["key"] for n in fit_to_chords(mel, tl)] == [72, 74, 60, 64, 59, 61]  # the last is after every chord
+    assert [n["key"] for n in transform(mel, chord_tones=tl, chords_on="all")][:2] == [72, 72]
+    assert sorted(chord_timeline("C/E", 0, 4.0)[0][2]) == [0, 4, 7]
+    print("  round 6 OK (song chords, fit to chords)")
 
 def main() -> int:
     print("ai_bridge selftest")

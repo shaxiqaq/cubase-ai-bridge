@@ -1137,7 +1137,9 @@ BRIDGE_TOOLS: list[Tool] = [
             "(set) / velocity_scale "
             "/ velocity_ramp {from, to}, scale (snap to it) / harmonize (scale degrees added), arpeggiate {rate, "
             "pattern, octaves}, double (semitone copies, e.g. [12] adds the octave above), thin {keep: 'beats' | "
-            "'offbeats' | 'every' + n, min_velocity} (fewer notes, e.g. a sparser verse), strum (ticks) / "
+            "'offbeats' | 'every' + n, min_velocity} (fewer notes, e.g. a sparser verse), fit_chords ('Am F | C G' from "
+            "from_bar, 'chord_track', or {chords, on: 'beats' (default: the notes on the beat) | 'all'}: notes moved to "
+            "the nearest tone of the chord sounding), strum (ticks) / "
             "(%) / velocity_add, humanize_timing (± ticks, 480 per quarter) / humanize_velocity (±) with seed, length "
             "('legato' or quarters) / length_scale; action='delete'; action='replace' with new={...} as for "
             "cubase_write_midi (chords, bass, drums, notes ...). controllers / sustain (as in cubase_write_midi) "
@@ -1186,6 +1188,7 @@ BRIDGE_TOOLS: list[Tool] = [
             "strum": {"type": "integer", "minimum": 0, "maximum": 240, "description": "Ticks between a chord's notes."},
             "strum_direction": {"type": "string", "enum": ["up", "down", "alternate"], "default": "up"},
             "double": {"type": "array", "items": {"type": "integer", "minimum": -36, "maximum": 36}},
+            "fit_chords": {"type": ["string", "object"]},
             "thin": {"type": "object", "properties": {"keep": {"type": "string", "enum": ["beats", "offbeats", "every"]},
                                                       "n": {"type": "integer", "minimum": 2},
                                                       "min_velocity": {"type": "integer", "minimum": 1, "maximum": 127}}},
@@ -1534,7 +1537,7 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
                     "velocity", "velocity_scale", "velocity_add", "humanize_timing", "humanize_velocity", "seed",
                     "length", "length_scale", "new", "verify", "dry_run", "controllers", "sustain", "swing",
                     "groove_from", "groove_bars", "groove_velocity", "scale", "harmonize", "velocity_ramp", "arpeggiate",
-                    "strum", "strum_direction", "double", "thin")
+                    "strum", "strum_direction", "double", "thin", "fit_chords")
             return MidiEditOps(pm).edit(str(args["track"]), int(args["from_bar"]),
                                         **{k: args[k] for k in keys if args.get(k) is not None})
         if name == "cubase_clear_automation":
