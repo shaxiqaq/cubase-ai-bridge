@@ -192,8 +192,7 @@ class MidiFileOps:
         t0 = time.monotonic()
         tmp = self.arr._temp(".mid")
         try:
-            answered = self.arr._save_as(ops, "File/Export MIDI File", tmp, "exporting the MIDI file", self.arr._valid_midi,
-                                         message_ok=True)
+            answered = self.arr.export_midi_file(ops, tmp, "exporting the MIDI file")
             if answered is None:
                 raise self.Error("Cubase has no MIDI to export: the project has no MIDI or instrument data")
             raw = tmp.read_bytes()

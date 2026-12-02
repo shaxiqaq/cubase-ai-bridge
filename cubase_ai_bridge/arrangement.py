@@ -830,8 +830,7 @@ class ArrangementOps:
             return master, "tempo track export"
         mid = self._temp(".mid")
         try:
-            if self._save_as(ops, "File/Export MIDI File", mid, "exporting the MIDI file", self._valid_midi,
-                             message_ok=True) is not None:
+            if self.export_midi_file(ops, mid, "exporting the MIDI file") is not None:
                 return read_midi_file(mid.read_bytes())["tempo"], "MIDI export"
         finally:
             try:
@@ -859,8 +858,7 @@ class ArrangementOps:
             self._save_as(ops, "Export/DAWproject", dawp, "exporting DAWproject", self._valid_dawproject)
             timings["dawproject_s"] = round(time.monotonic() - t0, 1)
             t1 = time.monotonic()
-            answered = self._save_as(ops, "File/Export MIDI File", mid, "exporting the MIDI file", self._valid_midi,
-                                     message_ok=True)
+            answered = self.export_midi_file(ops, mid, "exporting the MIDI file")
             timings["midi_file_s"] = round(time.monotonic() - t1, 1)
             with zipfile.ZipFile(dawp) as z:
                 xml = z.read("project.xml")
@@ -880,6 +878,32 @@ class ArrangementOps:
         dp = DawProject(xml, master or (midi["tempo"] if midi else None))
         return {"dp": dp, "midi": midi, "tempo": dp.tempo, "timings": timings, "audio_bytes": audio_bytes,
                 "dialogs": answered or [], "files": [str(dawp), str(mid)]}
+
+    def export_midi_file(self, ops: Any, path: Path, why: str) -> list[str] | None:
+        """File/Export MIDI File into path (None: Cubase had no MIDI data). Cubase writes the chord track's notes into
+        whichever track is selected - a MIDI track read back then holds chords it does not play - so the selection is
+        parked on a track without notes (audio, then group / FX) for the export and put back afterwards."""
+        parked = None
+        before: list[int] = []
+        if ops.direct is not None:
+            try:
+                channels = [c for c in self._channels(ops) if c["type"] != "output"]
+                before = [c["id"] for c in channels if ops.direct.flag(c["id"], 4000)]
+                spare = sorted((c for c in channels if c["type"] in ("audio", "group", "fx")),
+                               key=lambda c: ("audio", "group", "fx").index(c["type"]))
+                if spare and [c["id"] for c in spare[:1]] != before:
+                    parked = spare[0]
+                    ops.direct.set_flag(parked["id"], 4000, True)
+            except Exception:  # noqa: BLE001 - an export without parking is still an export
+                parked = None
+        try:
+            return self._save_as(ops, "File/Export MIDI File", path, why, self._valid_midi, message_ok=True)
+        finally:
+            if parked is not None and len(before) == 1:
+                try:
+                    ops.direct.set_flag(before[0], 4000, True)
+                except Exception:  # noqa: BLE001
+                    pass
 
     @staticmethod
     def _channels(ops: Any) -> list[dict[str, Any]]:

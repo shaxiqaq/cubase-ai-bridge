@@ -904,6 +904,27 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_modulate",
+        description=(
+            "A key change: the song from from_bar (to to_bar, or its end) moved by `semitones` (-12..12) - the last "
+            "chorus a step up. Every MIDI / instrument track's notes there transposed (drum tracks - by name or "
+            "channel 10 - left alone); every audio event there pitch-shifted with its formants kept, an event running "
+            "into from_bar (or past to_bar) split there first (audio=false: MIDI only; drum audio tracks by name left "
+            "alone); the chord track's chords there renamed and written back (when they start at from_bar). "
+            "`tracks` limits it. Each piece checked; a failing track does not stop the rest. dry_run=true lists what "
+            "would move. ~20 s per audio event. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "from_bar": {"type": "integer", "minimum": 1},
+            "semitones": {"type": "integer", "minimum": -12, "maximum": 12},
+            "to_bar": {"type": "integer", "minimum": 1},
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "audio": {"type": "boolean", "default": True},
+            "chord_track": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+        }, ["from_bar", "semitones"]),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1941,7 +1962,7 @@ PROJECT_TOOLS = {
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
     "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track", "cubase_clean_lows", "cubase_gain_match",
-    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan",
+    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate",
 }
 
 
@@ -2088,6 +2109,13 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_modulate":
+            from cubase_ai_bridge.modulate import ModulateOps
+
+            return ModulateOps(pm).run(int(args["from_bar"]), int(args["semitones"]),
+                                       None if args.get("to_bar") is None else int(args["to_bar"]), args.get("tracks"),
+                                       bool(args.get("audio", True)), bool(args.get("chord_track", True)),
+                                       bool(args.get("dry_run", False)))
         if name == "cubase_spread_pan":
             from cubase_ai_bridge.mixcheck import MixCheckOps
             from cubase_ai_bridge.stereo import SpreadOps

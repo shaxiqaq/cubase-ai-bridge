@@ -5088,11 +5088,56 @@ def test_round22() -> None:
     print("  round 22 OK (MIDI cleanup: doubles, overlaps, blips, stuck notes; velocity compression)")
 
 
+
+def test_round23() -> None:
+    from cubase_ai_bridge import modulate as MD
+
+    assert MD.transpose_symbol("Am7", 2) == "Bm7" and MD.transpose_symbol("F#m/C#", 1) == "Gm/D"
+    assert MD.transpose_symbol("Bb", 2) == "C" and MD.transpose_symbol("Eb7", 1) == "E7" and MD.transpose_symbol("Ab", 1) == "A"
+    assert MD.transpose_symbol("Cmaj7", 1) == "C#maj7" and MD.transpose_symbol("Cmaj7", 1, flats=True) == "Dbmaj7"
+    assert MD.transpose_symbol("G/B", -2) == "F/A" and MD.transpose_symbol("Dbm", 12) == "Dbm"
+    try:
+        MD.transpose_symbol("H7", 1)
+        raise AssertionError("not a chord")
+    except MD.ModulateError:
+        pass
+    plan = MD.plan_tracks([
+        {"name": "Piano", "type": "instrument", "notes": [{"channel": 0}]},
+        {"name": "Drums", "type": "instrument", "notes": [{"channel": 9}]},
+        {"name": "Beat", "type": "midi", "notes": [{"channel": 9}, {"channel": 9}]},
+        {"name": "Vocal", "type": "audio"}, {"name": "Drum Loop", "type": "audio"},
+        {"name": "FX", "type": "fx"}])
+    assert plan == {"midi": ["Piano"], "audio": ["Vocal"], "left_alone": ["Drums (drums)", "Beat (drums)", "Drum Loop (drums)"]}, plan
+    # the MIDI export parks the selection on a track without notes (Cubase writes the chord track's notes into
+    # the selected track) and puts it back
+    from types import SimpleNamespace
+
+    calls: list[Any] = []
+
+    class _Direct:
+        sel = {2: True}
+
+        def flag(self, i: int, tag: int) -> bool:
+            return self.sel.get(i, False)
+
+        def set_flag(self, i: int, tag: int, on: bool) -> None:
+            calls.append(i)
+            self.sel = {i: True}
+
+    arr = ArrangementOps.__new__(ArrangementOps)
+    arr._channels = lambda ops: [{"id": 1, "name": "Lead", "type": "midi"}, {"id": 2, "name": "Keys", "type": "instrument"},
+                                 {"id": 3, "name": "Vox", "type": "audio"}, {"id": 9, "name": "Stereo Out", "type": "output"}]
+    arr._save_as = lambda ops, cmd, path, why, valid, message_ok=False: calls.append(cmd) or []
+    assert arr.export_midi_file(SimpleNamespace(direct=_Direct()), Path("x.mid"), "test") == []
+    assert calls == [3, "File/Export MIDI File", 2], calls
+    print("  round 23 OK (key change: chord symbols moved, drums left alone; MIDI export away from the chord track)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
