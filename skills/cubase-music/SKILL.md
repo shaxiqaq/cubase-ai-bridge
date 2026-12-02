@@ -57,7 +57,7 @@ false, read `read_back` / `differences`, fix the cause, and only then write agai
    `cubase_compare_song` against the reference): every section should move against the one before - fix the
    ones flagged. A lift for the last chorus: `cubase_modulate from_bar=.. semitones=2`. Done: verified, and
    the flags addressed or explained.
-6. **Mix.** `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a
+6. **Mix.** Stems that came in as 'Audio 01', 'Audio 02' ...: `cubase_name_tracks` (names by content). `cubase_project_check` first, then `cubase_gain_stage` (input gain into the plug-ins). Levels as a
    plan in LUFS: `cubase_balance`. Pan, filters, EQ, sends with the channel tools; a chain that works on one track
    onto others: `cubase_fx_chain`; a first stereo picture: `cubase_spread_pan`; the tonal balance of a reference: `cubase_match_eq`. New FX / group with
    `cubase_create_bus`, routing to existing ones with `cubase_set_routing`; delays and pre-delays in time:

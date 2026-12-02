@@ -5199,11 +5199,86 @@ def test_round23b() -> None:
     print("  round 23 OK (timing against the grid and the kick; attacks; swung audio quantize grid)")
 
 
+
+def test_round24() -> None:
+    import numpy as np
+    from scipy import signal as sg
+
+    from cubase_ai_bridge import naming as NM
+
+    sr = 48000
+    rng = np.random.default_rng(24)
+    beat = 0.5
+    t = np.arange(int(sr * 8)) / sr
+
+    def at(times: list[float], y: Any) -> Any:
+        x = np.zeros(len(t))
+        for s0 in times:
+            a = int(s0 * sr)
+            b = min(len(x), a + len(y))
+            x[a:b] += y[:b - a]
+        return x
+
+    tt = np.arange(int(0.3 * sr)) / sr
+    kick = at([i * beat for i in range(16)], np.sin(2 * np.pi * (50 + 90 * np.exp(-tt * 30)) * tt) * np.exp(-tt * 9) * 0.7)
+    m = int(0.05 * sr)
+    hats = at([i * beat / 2 for i in range(32)], sg.sosfilt(sg.butter(4, 7000, "highpass", fs=sr, output="sos"), rng.normal(0, 0.3, m)) * np.exp(-np.arange(m) / sr * 70))
+    sn = (sg.sosfilt(sg.butter(2, [800, 6000], "bandpass", fs=sr, output="sos"), rng.normal(0, 0.4, len(tt))) + 0.3 * np.sin(2 * np.pi * 190 * tt)) * np.exp(-tt * 18)
+    snare = at([i * beat * 2 + beat for i in range(8)], sn)
+
+    def tone(f: float, dur: float, harm: int = 8, vib: float = 0.0, amp: float = 0.2, att: float = 0.01, rel: float = 0.05) -> Any:
+        u = np.arange(int(dur * sr)) / sr
+        ph = 2 * np.pi * np.cumsum(f * (1 + vib * np.sin(2 * np.pi * 5.5 * u))) / sr
+        return sum((amp / k) * np.sin(k * ph) for k in range(1, harm + 1)) * np.minimum(1, np.minimum(u / att, (dur - u) / rel))
+
+    def line(freqs: list[float], **kw: Any) -> Any:
+        x, pos = np.zeros(len(t)), 0.2
+        for f in freqs:
+            y = tone(f, 0.5, **kw)
+            a = int(pos * sr)
+            x[a:a + len(y)] += y[:len(x) - a]
+            pos += 0.65
+        return x
+
+    def chords(stab: bool, each: float, n: int) -> Any:
+        x = np.zeros(len(t))
+        for i in range(n):
+            for f in ([220, 277, 330], [196, 247, 294], [175, 220, 262], [196, 247, 294])[i % 4]:
+                y = tone(f, each, harm=5, amp=0.12, att=0.005 if stab else 0.3, rel=0.05 if stab else 0.3)
+                if stab:
+                    y = y * np.exp(-np.arange(len(y)) / sr * 3)
+                a = int(i * each * sr)
+                x[a:a + len(y)] += y[:len(x) - a]
+        return x
+
+    cases = {"Kick": kick, "Hats": hats, "Snare": snare, "Drums": kick + snare + hats,
+             "Bass": line([55, 55, 73.4, 65.4] * 3, harm=4, amp=0.35), "Vocal": line([220, 247, 262, 220, 196, 220] * 2, vib=0.012, harm=10),
+             "Lead": line([440, 494, 523, 440, 392, 440] * 2, harm=10), "Pad": chords(False, 2.0, 4), "Keys": chords(True, 0.5, 16),
+             "FX": sg.sosfilt(sg.butter(2, [500, 8000], "bandpass", fs=sr, output="sos"), rng.normal(0, 0.2, len(t))) * np.linspace(0.1, 1, len(t))}
+    got = {want: NM.classify_audio(NM.features(np.stack([x, x], axis=1), sr))[0] for want, x in cases.items()}
+    assert got == {k: k for k in cases}, got
+    assert NM.features(np.zeros((sr, 2)), sr) is None
+    # MIDI by its notes
+    N = lambda s0, e, k, ch=0: {"start": s0, "end": e, "key": k, "channel": ch}  # noqa: E731
+    assert NM.classify_notes([N(i * 480, i * 480 + 100, 36 + i % 3, 9) for i in range(8)])[0] == "Drums"
+    assert NM.classify_notes([N(i * 480, i * 480 + 400, 36 + i % 5) for i in range(8)])[0] == "Bass"
+    assert NM.classify_notes([N(i * 480, i * 480 + 400, 72 + i % 5) for i in range(8)])[0] == "Melody"
+    blocks = [N(i * 1920, i * 1920 + 1900, k) for i in range(4) for k in (60, 64, 67)]
+    assert NM.classify_notes(blocks)[0] == "Pad"
+    assert NM.classify_notes([N(i * 480, i * 480 + 200, k) for i in range(8) for k in (60, 64, 67)])[0] == "Chords"
+    assert NM.classify_notes([]) is None
+    # which names count as Cubase defaults; numbers for names taken
+    assert all(NM.GENERIC.match(n) for n in ("Audio 01", "音频 02", "MIDI 03", "Instrument 4", "Audio"))
+    assert not any(NM.GENERIC.match(n) for n in ("Lead Vox", "Audio Kick", "Bass 2"))
+    assert NM.unique("Keys", {"Keys", "Keys 2"}) == "Keys 3" and NM.unique("Pad", {"Keys"}) == "Pad"
+    print("  round 24 OK (tracks named by content: drums, bass, vocal, lead, pad, keys, FX; MIDI parts)")
+
+
 def main() -> int:
     print("ai_bridge selftest")
     for t in (test_protocol, test_channels, test_volume_pan_toggles, test_select_and_inserts,
               test_plugin_params, test_transport_and_commands, test_direct_plugins, test_tracks,
-              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
+              test_fx_track_starts_empty, test_channel_strip, test_untitled_channels, test_media, test_snapshots, test_arrangement, test_compose, test_midiedit, test_structure, test_automation, test_mixcheck, test_samples_and_sounds, test_analysis, test_round2, test_round3, test_round4, test_round5, test_round6, test_round7, test_round8, test_round9, test_round10, test_round10_batch, test_round11, test_round12, test_round13, test_round14, test_round15, test_round16, test_round17, test_round18, test_round19, test_round20, test_round21, test_round22, test_round23, test_round23b, test_round24, test_new_project_reports_closed, test_reload_and_timeout, test_tool_layer):
         t0 = time.monotonic()
         t()
         took = time.monotonic() - t0
