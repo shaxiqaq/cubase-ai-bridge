@@ -941,6 +941,21 @@ BRIDGE_TOOLS: list[Tool] = [
         }),
     ),
     Tool(
+        name="cubase_name_tracks",
+        description=(
+            "Names tracks by what they hold - those still called 'Audio 01', '音频 02', 'MIDI 03' ... (`tracks`, or "
+            "overwrite=true for all): audio by its sound (hits that die away: Drums / Kick / Hats / Snare / Perc; "
+            "noise: FX; one line on the harmonics of its pitch: Bass / Vocal (vibrato) / Lead; chords: Pad (slow "
+            "attacks) / Keys), MIDI by its notes (Drums on channel 10, Bass, Pad, Chords, Melody). Names already "
+            "there get a number. Each row says why; dry_run=true names nothing. Zone=yellow."
+        ),
+        inputSchema=_schema({
+            "tracks": {"type": "array", "items": {"type": "string"}},
+            "overwrite": {"type": "boolean", "default": False},
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+    ),
+    Tool(
         name="cubase_batch",
         description=(
             "Runs several cubase_* tool calls in order in one call: steps=[{tool, args}]. Stops at the first step "
@@ -1978,7 +1993,7 @@ PROJECT_TOOLS = {
     "cubase_tame_resonances", "cubase_compress", "cubase_align_phase", "cubase_follow_tempo", "cubase_drum_replace",
     "cubase_comp_takes", "cubase_mono_check", "cubase_export_loop", "cubase_check_harmony",
     "cubase_chords_from_audio", "cubase_sync_delay", "cubase_click_track", "cubase_clean_lows", "cubase_gain_match",
-    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate", "cubase_timing_check",
+    "cubase_master_qc", "cubase_project_report", "cubase_export_chops", "cubase_spread_pan", "cubase_modulate", "cubase_timing_check", "cubase_name_tracks",
 }
 
 
@@ -2125,6 +2140,10 @@ def _run_project(name: str, args: dict[str, Any]) -> Any:
 
             keys = ("reference", "channel", "start", "end", "amount", "max_gain_db", "bands", "replace", "passes", "dry_run")
             return EqMatchOps(MixCheckOps(pm)).run(**{k: args[k] for k in keys if args.get(k) is not None})
+        if name == "cubase_name_tracks":
+            from cubase_ai_bridge.naming import NamingOps
+
+            return NamingOps(pm).run(args.get("tracks"), bool(args.get("overwrite", False)), bool(args.get("dry_run", False)))
         if name == "cubase_timing_check":
             from cubase_ai_bridge.timing import TimingOps
 
