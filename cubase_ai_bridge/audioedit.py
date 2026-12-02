@@ -35,7 +35,8 @@ if TYPE_CHECKING:
 PROCESS_OPS = ("gain_db", "normalize_db", "reverse", "pitch", "speed", "stretch", "lowpass_hz", "highpass_hz",
                "bitcrush", "downsample_hz", "chop", "fit_bars", "fit_bpm", "tape_stop", "tape_start", "quantize", "to_key", "tune",
                "denoise", "declick", "gate", "harmony", "double", "deess", "breaths", "shift_ms",
-               "width", "mono_bass", "transient", "saturate", "reverse_reverb", "concert_pitch", "loudness", "formant")
+               "width", "mono_bass", "transient", "saturate", "reverse_reverb", "concert_pitch", "loudness", "formant", "dehum",
+               "wobble", "pattern_gate", "autopan")
 NEW_TRACK_OPS = ("harmony", "double", "reverse_reverb")  # a part to go beside the original: a new track unless replace=true
 ACTIONS = ("fade", "split", "delete", "process", "split_silence")
 EVENT_ACTIONS = ("mute", "unmute", "duplicate", "move")
@@ -433,6 +434,48 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
         elif name == "downsample_hz":
             y = downsample(y, rate, float(value))
             done.append(f"sample-and-hold {float(value):g} Hz")
+        elif name == "pattern_gate":
+            from cubase_ai_bridge.motion import MotionError, pattern_gate
+
+            spec = value if isinstance(value, dict) else {"pattern": value}
+            if not spec.get("pattern"):
+                raise AudioEditError("pattern_gate is {grid: '1/16', pattern: 'x-x- xx-x', depth_db: -60, fade_ms: 3}")
+            if slice_bounds is None:
+                raise AudioEditError("pattern_gate needs the tempo (its grid)")
+            try:
+                y, info = pattern_gate(y, rate, slice_bounds(spec.get("grid", "1/16"), len(y)), str(spec["pattern"]),
+                                       float(spec.get("depth_db", -60)), float(spec.get("fade_ms", 3)))
+            except MotionError as e:
+                raise AudioEditError(str(e)) from None
+            done.append(f"gated to {info['pattern']} on {spec.get('grid', '1/16')}: {info['played']} of {info['steps']} "
+                        f"steps played, the rest {float(spec.get('depth_db', -60)):g} dB")
+        elif name == "autopan":
+            from cubase_ai_bridge.motion import MotionError, autopan
+
+            spec = value if isinstance(value, dict) else ({} if value is None or value is True else {"rate": value})
+            if slice_bounds is None:
+                raise AudioEditError("autopan needs the tempo (its cycle is a note length)")
+            cycle = str(spec.get("rate", "1 bar"))
+            b = slice_bounds(cycle, len(y))
+            try:
+                y, info = autopan(y, rate, b[1] - b[0], float(spec.get("depth", 0.6)), str(spec.get("shape", "sine")),
+                                  float(spec.get("phase_deg", 0)))
+            except MotionError as e:
+                raise AudioEditError(str(e)) from None
+            done.append(f"auto-panned: one {info['shape']} cycle every {cycle} ({info['period_s']:g} s), "
+                        f"{100 * info['depth']:g} % of the way out, the level kept")
+        elif name == "wobble":
+            from cubase_ai_bridge.motion import MotionError, wobble
+
+            spec = value if isinstance(value, dict) else ({} if value is None or value is True else {"wow_cents": value})
+            try:
+                y, info = wobble(y, rate, float(spec.get("wow_cents", 15)), float(spec.get("wow_hz", 0.6)),
+                                 float(spec.get("flutter_cents", 4)), float(spec.get("flutter_hz", 8)),
+                                 float(spec.get("drift", 0.5)))
+            except MotionError as e:
+                raise AudioEditError(str(e)) from None
+            done.append(f"wow and flutter: the pitch sways up to {info['peak_cents']:g} cents "
+                        f"({info['wow_hz']:g} Hz wow, {info['flutter_hz']:g} Hz flutter), the length kept")
         elif name == "chop":
             if not isinstance(value, dict) or "pattern" not in value:
                 raise AudioEditError("chop is {grid: '1/8', pattern: '1 2 3 3 - r4'}")
@@ -612,6 +655,17 @@ def process(x: Any, rate: int, operations: list[dict[str, Any]], slice_bounds: A
                     done.append(f"reverse reverb: a {secs:g} s swell into the sound, starting {info['lead_s']} s earlier")
             except SH.ShapingError as e:
                 raise AudioEditError(str(e)) from None
+        elif name == "dehum":
+            from cubase_ai_bridge.hum import HumError, remove_hum
+
+            base = None if value is None or value is True or value == "auto" else value
+            try:
+                y, info = remove_hum(y, rate, None if base is None else float(base))
+            except (HumError, ValueError) as e:
+                raise AudioEditError(str(e)) from None
+            gone = ", ".join(f"{h['hz']:g}" for h in info["harmonics"])
+            done.append(f"{info['mains']:g} Hz hum (at {info['hum_hz']:g} Hz) notched out at {gone} Hz: "
+                        f"{info['removed']} of {len(info['harmonics'])} lines gone")
         elif name == "formant":
             from cubase_ai_bridge.shaping import ShapingError, formant_shift
 
