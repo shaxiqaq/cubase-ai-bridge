@@ -12,8 +12,12 @@ needs Cubase, not at start-up.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import os
+import sys
+from io import TextIOWrapper
+from typing import Any, BinaryIO
 
+import anyio
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
@@ -37,8 +41,28 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
     return await handle_bridge_tool(name, arguments or {})
 
 
+def own_stdin() -> BinaryIO:
+    """The client's pipe on a handle of our own; the process' standard input becomes the null device.
+
+    The server spends its life in a blocking read on that pipe. On Windows a pending read keeps every other
+    use of the same handle waiting, and the start-up code of a DLL looks at the standard handles: the first
+    `import numpy` of a process (the first audio analysis) never came back, and with the worker thread stuck
+    every later call timed out. Reading from a duplicate leaves nothing for a DLL - or a child process, which
+    would inherit the protocol stream - to wait on.
+    """
+    fd = sys.stdin.fileno()
+    pipe = os.fdopen(os.dup(fd), "rb")
+    nul = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(nul, fd)
+    finally:
+        os.close(nul)
+    return pipe
+
+
 async def serve() -> None:
-    async with stdio_server() as (read_stream, write_stream):
+    stdin = anyio.wrap_file(TextIOWrapper(own_stdin(), encoding="utf-8", errors="replace"))
+    async with stdio_server(stdin=stdin) as (read_stream, write_stream):
         await app.run(read_stream, write_stream, app.create_initialization_options())
 
 

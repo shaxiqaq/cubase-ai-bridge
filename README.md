@@ -212,7 +212,7 @@ tests/                   自测试（模拟 Cubase）和服务冒烟测试
 
 ```powershell
 & .\.venv\Scripts\python.exe -m tests.ai_bridge_selftest     # 模拟 Cubase，不用 MIDI 端口（约 6 分钟，超过 5 秒的测试会打印用时）
-& .\.venv\Scripts\python.exe -m tests.server_smoketest       # 通过 stdio 启动服务，列出全部工具
+& .\.venv\Scripts\python.exe -m tests.server_smoketest       # 通过 stdio 启动服务，列出全部工具，做一次离线音频分析
 node tests\ai_bridge_js_harness.js                            # 离线检查 MIDI Remote 脚本
 ```
 
