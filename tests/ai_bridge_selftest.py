@@ -525,7 +525,10 @@ class FakeDirect:
         if obj in self.slot_kind:
             inst = self.instances.get(obj)
             return [inst["id"]] if inst else []
-        return self.nodes[obj]["children"] if obj in self.nodes else []
+        kids = self.nodes[obj]["children"] if obj in self.nodes else []
+        if obj == 199 and getattr(self, "dup_last_child", False) and kids:
+            return kids + kids[-1:]  # Cubase after a MIDI import: the newest channel listed twice
+        return kids
 
     def _row(self, obj: int, parent: int, depth: int) -> dict:
         inst = next((v for v in self.instances.values() if v["id"] == obj), None)
@@ -2209,6 +2212,11 @@ def test_compose() -> None:
         # a second write lands next to the first; the tempo map now comes from the MIDI export
         r = ops.write("Drums", bar=7, drums={"kick": "x...x...x...x..."}, verify=True)
         assert r["verified"] and r["tempo_map"] == "MIDI export" and r["notes"][0][0] == "7. 1. 1.  0" and len(desk.notes("Drums")) == 14, r
+        # Cubase listing the imported track twice is still one new track
+        fake.direct.dup_last_child = True
+        r = ops.write("Drums", bar=9, notes=[[74, 0, 1, 40]], verify=True)
+        assert r["ok"] and r["verified"] and len(desk.notes("Drums")) == 15 and "ai_write" not in " ".join(fake.tracks), r
+        fake.direct.dup_last_child = False
         # a new instrument track
         r = ops.write("AI 鼓", new_track="instrument", drums={"hat": "x.x."}, verify=False)
         assert r["ok"] and r["steps"][0] == "added instrument track 'AI 鼓'" and "AI 鼓" in fake.tracks and "verified" not in r, r

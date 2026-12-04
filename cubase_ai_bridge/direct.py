@@ -85,7 +85,16 @@ class DirectOps:
         return self.c.request("da", d="mix", fn=fn, a=list(args), timeout=timeout)["r"]
 
     def tree(self, obj: int, depth: int = 1, max_rows: int = 400) -> list[dict[str, Any]]:
-        return self.c.rows("datree", d="mix", obj=obj, depth=depth, max=max_rows, timeout=15)
+        # Right after a MIDI import Cubase can hand out the new channel twice (getChildObjectID gives the same id at
+        # two indexes), so a diff of the mixer saw two new tracks where there was one: keep each object once.
+        rows = self.c.rows("datree", d="mix", obj=obj, depth=depth, max=max_rows, timeout=15)
+        seen: set[int] = set()
+        out = []
+        for r in rows:
+            if r["id"] not in seen:
+                seen.add(r["id"])
+                out.append(r)
+        return out
 
     def params(self, obj: int, query: str | None = None) -> list[dict[str, Any]]:
         # Script 1.3+ filters by title itself (q); older scripts ignore q and send everything.
